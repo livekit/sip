@@ -526,6 +526,18 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		return nil
 	}
 
+	// New dialogs only: reject while draining / overloaded so graceful shutdown
+	// and OPTIONS-based load balancers stop sending fresh calls here (#764).
+	// In-dialog re-INVITEs for active calls were handled above.
+	if h := cm.mon.Health(); h != stats.HealthOK {
+		log.Infow("rejecting new invite, node not ready", "health", h.String())
+		cmon := cm.mon.NewCall(stats.Inbound, cc.From().Host, cc.To().Host)
+		cmon.InviteReq()
+		cmon.InviteErrorShort(stats.ServerError("not-ready"))
+		cc.RespondAndDrop(sip.StatusServiceUnavailable, "Service Unavailable")
+		return psrpc.NewErrorf(psrpc.Unavailable, "sip node health: %s", h.String())
+	}
+
 	from, to := cc.From(), cc.To()
 
 	cmon := cm.mon.NewCall(stats.Inbound, from.Host, to.Host)
@@ -705,6 +717,14 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) HandleOptions(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction) {
+	// SIP proxies often probe backends with OPTIONS and remove unhealthy
+	// destinations from the pool. Mirror CreateSIPParticipant / HTTP health:
+	// only answer 200 when the node is ready to take new work (#764).
+	if h := cm.mon.Health(); h != stats.HealthOK {
+		log.Debug("OPTIONS rejected", "health", h.String())
+		_ = tx.Respond(newResponse(req, sip.StatusServiceUnavailable, "Service Unavailable", nil))
+		return
+	}
 	_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
 }
 
