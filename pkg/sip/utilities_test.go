@@ -424,6 +424,16 @@ func (r *testRoom) getInboundDTMFOpts() func() []lksdk.DataPublishOption {
 	return r.inboundDTMFOpts
 }
 
+// trackSamples reports the samples delivered to the participant track so far,
+// so tests can assert that audio actually reaches the room. It is 0 until the
+// call publishes its track.
+func (r *testRoom) trackSamples() uint64 {
+	if w := r.getInboundAudio(); w != nil {
+		return uint64(w.totalSamples())
+	}
+	return 0
+}
+
 func (r *testRoom) NewTrack() *mixer.Input {
 	return r.room.NewTrack()
 }
