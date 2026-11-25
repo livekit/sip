@@ -27,6 +27,8 @@ RUN apt-get update && apt-get install -y pkg-config libopus-dev libopusfile-dev 
 # download go modules
 COPY go.mod .
 COPY go.sum .
+# vendored media-sdk fork (go.mod replace)
+COPY third_party/ third_party/
 RUN go mod download
 
 # copy source

@@ -177,6 +177,41 @@ func TestMediaPortCodecSet(t *testing.T) {
 		assert.Equal(t, g711.ALawSDPNameAndRate, answerCodec(t, answerData))
 	})
 
+	t.Run("answer rejects video and BFCP m-lines with port 0", func(t *testing.T) {
+		m := newLocked(t, g711.ALawSDPNameOnly)
+
+		// Video endpoints (Cisco, Poly) offer audio, main video, slides video and BFCP.
+		// RFC 3264 §6: the answer keeps every m-line in order, rejecting the unsupported ones with port 0.
+		offer := sdpWithMedia("m=audio 5004 RTP/AVP 8",
+			"a=rtpmap:8 PCMA/8000",
+			"m=video 5006 RTP/AVP 97",
+			"a=rtpmap:97 H264/90000",
+			"a=content:main",
+			"m=video 5008 RTP/AVP 97",
+			"a=rtpmap:97 H264/90000",
+			"a=content:slides",
+			"m=application 5070 UDP/BFCP *",
+			"a=floorctrl:c-s",
+		)
+		answerData, err := m.GenerateAnswer(offer)
+		require.NoError(t, err)
+		assert.Equal(t, g711.ALawSDPNameAndRate, answerCodec(t, answerData))
+
+		ans := string(answerData)
+		var mlines []string
+		for _, l := range strings.Split(ans, "\r\n") {
+			if strings.HasPrefix(l, "m=") {
+				mlines = append(mlines, l)
+			}
+		}
+		require.Len(t, mlines, 4)
+		assert.True(t, strings.HasPrefix(mlines[0], "m=audio "))
+		assert.NotContains(t, mlines[0], "m=audio 0 ")
+		assert.Equal(t, "m=video 0 RTP/AVP 97", mlines[1])
+		assert.Equal(t, "m=video 0 RTP/AVP 97", mlines[2])
+		assert.Equal(t, "m=application 0 UDP/BFCP *", mlines[3])
+	})
+
 	t.Run("offer without an enabled codec is rejected", func(t *testing.T) {
 		m := newLocked(t, g711.ALawSDPNameOnly)
 
