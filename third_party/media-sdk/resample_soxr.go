@@ -145,6 +145,10 @@ func soxrErr(e C.soxr_error_t) error {
 	return errors.New(estr)
 }
 
+// soxrCreateMu serializes soxr_create. libsoxr fills shared DFT tables the first time a filter
+// size is used, without locking, so concurrent creates (two calls starting at once) can crash.
+var soxrCreateMu sync.Mutex
+
 func newSoxr(dstRate, srcRate, channels int, quality int) (*soxrResampler, error) {
 	ic := C.soxr_io_spec(C.SOXR_INT16_I, C.SOXR_INT16_I)
 	qc := C.soxr_quality_spec(C.ulong(quality), 0)
@@ -153,7 +157,9 @@ func newSoxr(dstRate, srcRate, channels int, quality int) (*soxrResampler, error
 	// 512 points halves that with the same filter.
 	rc.log2_min_dft_size = 9
 	var e C.soxr_error_t
+	soxrCreateMu.Lock()
 	p := C.soxr_create(C.double(srcRate), C.double(dstRate), C.uint(channels), &e, &ic, &qc, &rc)
+	soxrCreateMu.Unlock()
 	err := soxrErr(e)
 	if err != nil {
 		return nil, err
