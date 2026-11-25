@@ -52,6 +52,8 @@ type VideoWriter interface {
 type VideoPort interface {
 	// Config returns the negotiated video configuration.
 	Config() *VideoConfig
+	// Options returns the call's video options.
+	Options() *VideoOptions
 	// WriteInboundVideoTo sets where the SIP endpoint's video goes. It returns the previous writer.
 	WriteInboundVideoTo(w VideoWriter) VideoWriter
 	// RequestKeyframe asks the SIP endpoint for a keyframe. Requests are rate-limited.
@@ -176,6 +178,8 @@ func (v *videoPort) applyAnswer(sess *psdp.SessionDescription, m *psdp.MediaDesc
 	}
 	return conf
 }
+
+func (v *videoPort) Options() *VideoOptions { return v.opts }
 
 func (v *videoPort) Config() *VideoConfig {
 	v.mu.Lock()

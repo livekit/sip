@@ -30,6 +30,8 @@ import (
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/media-sdk/srtp"
+
+	"github.com/livekit/sip/pkg/videomix"
 )
 
 const (
@@ -56,7 +58,19 @@ type VideoOptions struct {
 	ReportInterval time.Duration
 	// KeyframeMinInterval rate-limits keyframe requests to the peer. Zero uses the rtcp package default.
 	KeyframeMinInterval time.Duration
+	// Layout selects forwarded or composed room video; see config.VideoConfig.Layout.
+	Layout VideoLayout
+	// Mixer configures composed video.
+	Mixer videomix.Config
 }
+
+// VideoLayout is what SIP endpoints see of the room.
+type VideoLayout string
+
+const (
+	VideoLayoutSpeaker VideoLayout = "speaker"
+	VideoLayoutGrid    VideoLayout = "grid"
+)
 
 func (o *VideoOptions) bitrateKbps() int {
 	if o == nil || o.MaxBitrateKbps <= 0 {

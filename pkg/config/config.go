@@ -173,6 +173,23 @@ type VideoConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// MaxBitrateKbps is the most video bitrate we ask SIP endpoints to send (b=AS / b=TIAS). Default 2048.
 	MaxBitrateKbps int `yaml:"max_bitrate_kbps"`
+	// Layout is what SIP endpoints see of the room:
+	//   "speaker" (default): the active speaker's camera, forwarded without transcoding.
+	//   "grid": every camera composed into one picture (needs a build with the gst tag).
+	// Endpoints limited to H.264 packetization mode 0 cannot take forwarded video: they get the grid
+	// in either layout, when available.
+	Layout string `yaml:"layout"`
+	// Composite configures the grid picture.
+	Composite VideoCompositeConfig `yaml:"composite"`
+}
+
+// VideoCompositeConfig configures composed (grid) video.
+type VideoCompositeConfig struct {
+	Width  int `yaml:"width"`  // default 1280
+	Height int `yaml:"height"` // default 720
+	FPS    int `yaml:"fps"`    // default 15
+	// HWAccel is "auto" (default), "vaapi", "nvenc" or "none".
+	HWAccel string `yaml:"hw_accel"`
 }
 
 func NewConfig(confString string) (*Config, error) {

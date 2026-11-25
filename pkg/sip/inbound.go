@@ -1966,6 +1966,7 @@ func (c *inboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 }
 
 func (c *inboundCall) closeMedia() {
+	c.video.close()
 	c.lkRoom.Close()
 	c.mmu.Lock()
 	defer c.mmu.Unlock()

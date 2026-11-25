@@ -445,6 +445,7 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 		// attributes_to_headers mapping in the setHeaders callback.
 		// See: https://github.com/livekit/sip/issues/404
 		c.stopSIP(ctx, end.Term, end.Headers)
+		c.video.close()
 		if c.media != nil {
 			c.media.Close()
 		}

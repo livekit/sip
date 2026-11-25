@@ -385,13 +385,13 @@ type gstGroup struct {
 	teePad  *gst.Pad
 	enc     *gst.Element
 
-	mu       sync.Mutex
-	subs     map[uint64]func(*rtp.Packet)
-	pk       *h264Packetizer
-	pkts     []*rtp.Packet
-	lastKF   time.Time
-	nextSub  atomic.Uint64
-	frames   atomic.Uint64
+	mu      sync.Mutex
+	subs    map[uint64]func(*rtp.Packet)
+	pk      *h264Packetizer
+	pkts    []*rtp.Packet
+	lastKF  time.Time
+	nextSub atomic.Uint64
+	frames  atomic.Uint64
 }
 
 func (m *gstMixer) AddOutput(spec OutputSpec, onPacket func(*rtp.Packet)) (Output, error) {
@@ -601,7 +601,7 @@ type gstOutput struct {
 	once sync.Once
 }
 
-func (o *gstOutput) Spec() OutputSpec  { return o.g.spec }
+func (o *gstOutput) Spec() OutputSpec { return o.g.spec }
 func (o *gstOutput) RequestKeyframe() { o.g.forceKeyframe(false) }
 func (o *gstOutput) Close()           { o.once.Do(func() { o.g.removeSub(o.id) }) }
 

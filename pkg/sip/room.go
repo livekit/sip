@@ -256,6 +256,8 @@ type Room struct {
 	stats          *RoomStats
 	// videoOut picks the room video sent to the SIP endpoint; nil if the call sends no video.
 	videoOut atomic.Pointer[roomVideoOut]
+	// hubTarget is where composed video for this room comes from; set on Connect.
+	hubTarget atomic.Pointer[videoHubTarget]
 }
 
 type ParticipantConfig struct {
@@ -449,6 +451,13 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 		return err
 	}
 	r.room.Store(room)
+	r.hubTarget.Store(&videoHubTarget{
+		WsURL:     rconf.WsUrl,
+		Room:      room.Name(),
+		APIKey:    conf.ApiKey,
+		APISecret: conf.ApiSecret,
+		NodeID:    conf.NodeID,
+	})
 	r.setParticipantFromRoom()
 	p := r.Participant()
 	r.log = r.log.WithValues("room", room.Name(), "roomID", room.SID(), "participant", p.Identity, "participantID", p.ID)

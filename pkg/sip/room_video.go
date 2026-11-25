@@ -28,6 +28,7 @@ import (
 	lksdk "github.com/livekit/server-sdk-go/v2"
 
 	"github.com/livekit/sip/pkg/config"
+	"github.com/livekit/sip/pkg/videomix"
 )
 
 // h264TrackCodec is how the SIP endpoint's video is published: H.264 packetization mode 1,
@@ -104,22 +105,47 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 	if !enabled {
 		return nil
 	}
-	return &VideoOptions{MaxBitrateKbps: conf.Video.MaxBitrateKbps}
+	layout := VideoLayout(conf.Video.Layout)
+	if layout != VideoLayoutGrid {
+		layout = VideoLayoutSpeaker
+	}
+	c := conf.Video.Composite
+	return &VideoOptions{
+		MaxBitrateKbps: conf.Video.MaxBitrateKbps,
+		Layout:         layout,
+		Mixer: videomix.Config{
+			Width:   c.Width,
+			Height:  c.Height,
+			FPS:     c.FPS,
+			HWAccel: videomix.HWAccel(c.HWAccel),
+		},
+	}
 }
 
-// videoPublisher is a room that can publish SIP video. *Room implements it.
+// videoPublisher is a room that can publish SIP video and send room video to SIP. *Room implements it.
 type videoPublisher interface {
 	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
 	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality) *videoForwarder
+	videoHubTarget() (videoHubTarget, bool)
 }
 
 var _ videoPublisher = (*Room)(nil)
+
+func (r *Room) videoHubTarget() (videoHubTarget, bool) {
+	t := r.hubTarget.Load()
+	if t == nil || t.WsURL == "" || t.Room == "" {
+		return videoHubTarget{}, false
+	}
+	return *t, true
+}
 
 // callVideo connects a call's video to the room once: when media is connected at call setup,
 // or later, when a re-INVITE adds video to a call that started audio-only.
 type callVideo struct {
 	ready     atomic.Bool // the call's audio is connected to the room
 	connected atomic.Bool
+	mu        sync.Mutex
+	release   func()
 }
 
 // connect is called when the call's media is connected to the room.
@@ -140,22 +166,37 @@ func (cv *callVideo) try(log logger.Logger, media MediaPort, room RoomInterface,
 		return
 	}
 	if cv.connected.CompareAndSwap(false, true) {
-		connectVideo(log, media, room, infoKeyframe)
+		release := connectVideo(log, media, room, infoKeyframe)
+		cv.mu.Lock()
+		cv.release = release
+		cv.mu.Unlock()
+	}
+}
+
+// close releases what the call holds on the room's video (its composition hub, if any).
+func (cv *callVideo) close() {
+	cv.mu.Lock()
+	release := cv.release
+	cv.release = nil
+	cv.mu.Unlock()
+	if release != nil {
+		release()
 	}
 }
 
 // connectVideo connects the call's video to the room in both directions, as negotiated:
-// the SIP endpoint's camera is published into the room, and the active speaker's video is
-// forwarded to the endpoint. infoKeyframe sends SIP INFO keyframe requests to endpoints without
-// RTCP feedback. Video problems never fail the call.
-func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKeyframe func()) {
+// the SIP endpoint's camera is published into the room, and room video is sent to the endpoint,
+// forwarded or composed depending on the layout. infoKeyframe sends SIP INFO keyframe requests to
+// endpoints without RTCP feedback. It returns a release function, or nil. Video problems never
+// fail the call.
+func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKeyframe func()) func() {
 	v := media.Video()
 	if v == nil {
-		return
+		return nil
 	}
 	pub, ok := room.(videoPublisher)
 	if !ok {
-		return
+		return nil
 	}
 	v.SetSignalingKeyframeRequest(infoKeyframe)
 	conf := v.Config()
@@ -167,18 +208,64 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 			_ = old.Close()
 		}
 	}
-	if conf.PeerReceives() {
-		if conf.Params.PacketizationMode != 1 {
-			// Room video uses FU-A/STAP-A packets, which a mode 0 endpoint cannot receive.
-			// Sending to it needs re-encoding (composite mode).
-			log.Infow("SIP endpoint only accepts H.264 packetization mode 0, not forwarding room video")
-			return
-		}
-		quality := videoQualityFor(conf)
-		fw := pub.SetVideoOutput(v, quality)
-		v.OnKeyframeRequest(fw.RequestKeyframe)
-		log.Infow("forwarding room video to SIP", "quality", quality.String())
+	if !conf.PeerReceives() {
+		return nil
 	}
+	opts := v.Options()
+	mode1 := conf.Params.PacketizationMode == 1
+	wantGrid := opts != nil && opts.Layout == VideoLayoutGrid || !mode1
+	if wantGrid {
+		if release, err := connectComposite(log, v, pub, opts); err == nil {
+			return release
+		} else if mode1 {
+			log.Infow("composed video unavailable, forwarding the active speaker", "reason", err)
+		} else {
+			// Room video uses FU-A/STAP-A packets, which a mode 0 endpoint cannot receive.
+			log.Infow("SIP endpoint only accepts H.264 packetization mode 0 and composed video is unavailable, not sending room video", "reason", err)
+			return nil
+		}
+	}
+	quality := videoQualityFor(conf)
+	fw := pub.SetVideoOutput(v, quality)
+	v.OnKeyframeRequest(fw.RequestKeyframe)
+	log.Infow("forwarding room video to SIP", "quality", quality.String())
+	return nil
+}
+
+// connectComposite sends the room's composed video to the call, through the room's shared hub.
+func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions) (func(), error) {
+	if !videomix.Available() {
+		return nil, videomix.ErrUnavailable
+	}
+	target, ok := pub.videoHubTarget()
+	if !ok {
+		return nil, errRoomClosed
+	}
+	var mconf videomix.Config
+	maxKbps := defaultVideoBitrateKbps
+	if opts != nil {
+		mconf = opts.Mixer
+		maxKbps = opts.bitrateKbps()
+	}
+	hub, releaseHub, err := defaultVideoHubs.acquire(log, target, mconf)
+	if err != nil {
+		return nil, err
+	}
+	spec := compositeSpec(v.Config(), maxKbps)
+	out, err := hub.mixer.AddOutput(spec, func(p *rtp.Packet) {
+		_ = v.WriteRTP(&p.Header, p.Payload)
+	})
+	if err != nil {
+		releaseHub()
+		return nil, err
+	}
+	v.OnKeyframeRequest(out.RequestKeyframe)
+	log.Infow("sending composed room video to SIP", "spec", out.Spec().String())
+	return func() {
+		v.OnKeyframeRequest(nil)
+		out.Close()
+		releaseHub()
+	}, nil
 }
 
 // SetVideoOutput starts sending room video to the SIP endpoint through out, following the
