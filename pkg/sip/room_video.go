@@ -109,27 +109,90 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 // videoPublisher is a room that can publish SIP video. *Room implements it.
 type videoPublisher interface {
 	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
+	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality) *videoForwarder
 }
 
 var _ videoPublisher = (*Room)(nil)
 
-// connectVideo publishes the SIP endpoint's video into the room, if the call negotiated video
-// and the endpoint sends it. Video problems never fail the call.
+// connectVideo connects the call's video to the room in both directions, as negotiated:
+// the SIP endpoint's camera is published into the room, and the active speaker's video is
+// forwarded to the endpoint. Video problems never fail the call.
 func connectVideo(log logger.Logger, media MediaPort, room RoomInterface) {
 	v := media.Video()
-	if v == nil || !v.Config().PeerSends() {
+	if v == nil {
 		return
 	}
 	pub, ok := room.(videoPublisher)
 	if !ok {
 		return
 	}
-	w, err := pub.NewVideoTrack(v.RequestKeyframe)
-	if err != nil {
-		log.Warnw("cannot publish SIP video, continuing audio-only", err)
+	conf := v.Config()
+	if conf.PeerSends() {
+		w, err := pub.NewVideoTrack(v.RequestKeyframe)
+		if err != nil {
+			log.Warnw("cannot publish SIP video", err)
+		} else if old := v.WriteInboundVideoTo(w); old != nil {
+			_ = old.Close()
+		}
+	}
+	if conf.PeerReceives() {
+		if conf.Params.PacketizationMode != 1 {
+			// Room video uses FU-A/STAP-A packets, which a mode 0 endpoint cannot receive.
+			// Sending to it needs re-encoding (composite mode).
+			log.Infow("SIP endpoint only accepts H.264 packetization mode 0, not forwarding room video")
+			return
+		}
+		quality := videoQualityFor(conf)
+		fw := pub.SetVideoOutput(v, quality)
+		v.OnKeyframeRequest(fw.RequestKeyframe)
+		log.Infow("forwarding room video to SIP", "quality", quality.String())
+	}
+}
+
+// SetVideoOutput starts sending room video to the SIP endpoint through out, following the
+// active speaker. It returns the forwarder, whose RequestKeyframe should be called when the
+// SIP endpoint asks for a keyframe.
+func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality) *videoForwarder {
+	vo := newRoomVideoOut(r.log, out, quality)
+	if old := r.videoOut.Swap(vo); old != nil {
+		old.close()
+	}
+	// Tracks published before this call; later ones arrive through subscribeTo.
+	if room := r.room.Load(); room != nil && r.subscribe.Load() {
+		for _, rp := range room.GetRemoteParticipants() {
+			for _, pub := range rp.TrackPublications() {
+				if rpub, ok := pub.(*lksdk.RemoteTrackPublication); ok && rpub.Kind() == lksdk.TrackKindVideo {
+					vo.addTrack(rpub, rp.Identity())
+				}
+			}
+		}
+	}
+	return vo.fw
+}
+
+// forwardVideo reads a subscribed room video track and offers its packets to the forwarder.
+func (r *Room) forwardVideo(log logger.Logger, track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+	vo := r.videoOut.Load()
+	if vo == nil {
 		return
 	}
-	if old := v.WriteInboundVideoTo(w); old != nil {
-		_ = old.Close()
+	sid := pub.SID()
+	ssrc := track.SSRC()
+	vo.trackSubscribed(sid, func() { rp.WritePLI(ssrc) })
+	log.Debugw("forwarding room video to SIP", "codec", track.Codec().MimeType)
+
+	buf := make([]byte, videoMaxPacket)
+	var pkt rtp.Packet
+	for {
+		n, _, err := track.Read(buf)
+		if err != nil {
+			return
+		}
+		if err := pkt.Unmarshal(buf[:n]); err != nil {
+			continue
+		}
+		if err := vo.fw.WriteRTP(sid, &pkt); err != nil {
+			log.Debugw("cannot forward room video", "error", err)
+		}
 	}
 }

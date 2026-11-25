@@ -254,6 +254,8 @@ type Room struct {
 	stopped        core.Fuse
 	closed         core.Fuse
 	stats          *RoomStats
+	// videoOut picks the room video sent to the SIP endpoint; nil if the call sends no video.
+	videoOut atomic.Pointer[roomVideoOut]
 }
 
 type ParticipantConfig struct {
@@ -366,10 +368,20 @@ func (r *Room) participantJoin(rp *lksdk.RemoteParticipant) {
 func (r *Room) participantLeft(rp *lksdk.RemoteParticipant) {
 	log := r.roomLog.WithValues("participant", rp.Identity(), "participantID", rp.SID())
 	log.Debugw("participant left")
+	if vo := r.videoOut.Load(); vo != nil {
+		vo.removeParticipant(rp.Identity())
+	}
 }
 
 func (r *Room) subscribeTo(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 	log := r.roomLog.WithValues("participant", rp.Identity(), "participantID", rp.SID(), "trackID", pub.SID(), "trackName", pub.Name())
+	if pub.Kind() == lksdk.TrackKindVideo {
+		// Video is subscribed on demand: only the track shown to the SIP endpoint.
+		if vo := r.videoOut.Load(); vo != nil {
+			vo.addTrack(pub, rp.Identity())
+		}
+		return
+	}
 	if pub.Kind() != lksdk.TrackKindAudio {
 		log.Debugw("skipping non-audio track")
 		return
@@ -501,6 +513,10 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 						return
 					}
 					defer func() { log.Infow("track closed", "closedAt", time.Now().UnixMilli()) }()
+					if track.Kind() == webrtc.RTPCodecTypeVideo {
+						r.forwardVideo(log, track, pub, rp)
+						return
+					}
 
 					mTrack := r.NewTrack()
 					if mTrack == nil {
@@ -579,6 +595,11 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 					}
 				}
 			},
+			OnTrackUnpublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+				if vo := r.videoOut.Load(); vo != nil && pub.Kind() == lksdk.TrackKindVideo {
+					vo.removeTrack(pub.SID())
+				}
+			},
 			OnTrackUnsubscribed: func(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				r.roomLog.Infow("track unsubscribed", "participant", rp.Identity(), "participantID", rp.SID(), "trackID", track.ID(), "trackName", pub.Name())
 			},
@@ -597,6 +618,19 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 		},
 		OnDisconnected: func() {
 			r.stopped.Break()
+		},
+		OnActiveSpeakersChanged: func(speakers []lksdk.Participant) {
+			vo := r.videoOut.Load()
+			if vo == nil {
+				return
+			}
+			ids := make([]string, 0, len(speakers))
+			for _, p := range speakers {
+				if _, remote := p.(*lksdk.RemoteParticipant); remote {
+					ids = append(ids, p.Identity())
+				}
+			}
+			vo.activeSpeakers(ids)
 		},
 		OnDisconnectedWithReason: func(reason lksdk.DisconnectionReason) {
 			// OnDisconnected fires first and owns the teardown. This only
@@ -764,6 +798,9 @@ func (r *Room) CloseWithReason(reason livekit.DisconnectReason) error {
 	var errs []error
 	r.closed.Once(func() {
 		defer r.stats.Closed.Store(true)
+		if vo := r.videoOut.Swap(nil); vo != nil {
+			vo.close()
+		}
 
 		r.subscribe.Store(false)
 		errs = append(errs, r.outboundAudio.Close())
