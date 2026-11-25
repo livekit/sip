@@ -70,8 +70,9 @@ func RejectMedia(offer *sdp.MediaDescription) *sdp.MediaDescription {
 
 // AnswerMediaLines builds the answer m-lines for an offer (RFC 3264 §6).
 // The answer has the same number of m-lines as the offer, in the same order.
-// The m-line at index active is replaced by accepted, and every other one is rejected with port 0.
-func AnswerMediaLines(offer []*sdp.MediaDescription, active int, accepted *sdp.MediaDescription) []*sdp.MediaDescription {
+// The m-line at index active is replaced by accepted. Every other m-line is passed to other, if set,
+// and rejected with port 0 if other is nil or returns nil.
+func AnswerMediaLines(offer []*sdp.MediaDescription, active int, accepted *sdp.MediaDescription, other MediaAnswerer) []*sdp.MediaDescription {
 	if active < 0 || active >= len(offer) {
 		return []*sdp.MediaDescription{accepted}
 	}
@@ -79,9 +80,15 @@ func AnswerMediaLines(offer []*sdp.MediaDescription, active int, accepted *sdp.M
 	for i, m := range offer {
 		if i == active {
 			out[i] = accepted
-		} else {
-			out[i] = RejectMedia(m)
+			continue
 		}
+		if other != nil && m.MediaName.Port.Value != 0 {
+			if a := other(i, m); a != nil {
+				out[i] = a
+				continue
+			}
+		}
+		out[i] = RejectMedia(m)
 	}
 	return out
 }

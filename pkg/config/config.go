@@ -157,11 +157,22 @@ type Config struct {
 	// Init; the zero value is a no-op.
 	LoggerTee zaputil.Tee `yaml:"-"`
 
+	// Video configures SIP video. It is off by default; the "sip.video" feature flag overrides it per call.
+	Video VideoConfig `yaml:"video"`
+
 	// Experimental, these option might go away without notice.
 	Experimental struct {
 		// InboundWaitACK forces SIP to wait for an ACK to 200 OK before proceeding with the call.
 		InboundWaitACK bool `yaml:"inbound_wait_ack"`
 	} `yaml:"experimental"`
+}
+
+// VideoConfig configures SIP video calls.
+type VideoConfig struct {
+	// Enabled offers and accepts H.264 video on SIP calls.
+	Enabled bool `yaml:"enabled"`
+	// MaxBitrateKbps is the most video bitrate we ask SIP endpoints to send (b=AS / b=TIAS). Default 2048.
+	MaxBitrateKbps int `yaml:"max_bitrate_kbps"`
 }
 
 func NewConfig(confString string) (*Config, error) {

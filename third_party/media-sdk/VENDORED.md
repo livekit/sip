@@ -9,6 +9,8 @@ This is a fork of `github.com/livekit/media-sdk`, wired in through a `replace` i
 - `sdp`: the answer keeps every offered m-line, in order. Anything we don't support (video, slides, BFCP, application) is rejected with port 0, per RFC 3264 §6.
   - Added `GetAudioIndex`, `RejectMedia`, `AnswerMediaLines`, and `Description.AudioIndex`.
   - Tests: `sdp/offer_mlines_test.go`.
+  - `WithExtraMedia` appends m-lines (such as `m=video`) to an offer.
+  - `WithMediaAnswerer` lets the caller accept offered non-audio m-lines. Anything not accepted gets port 0.
 - `rtcp` (new package): RTCP for SIP media legs.
   - `Demuxer`: splits one socket into RTP and RTCP connections, for `a=rtcp-mux` (RFC 5761).
   - `NewTransport` / `NewSRTCPTransport`: plain RTCP or SRTCP (RFC 3711), keyed from the m-line's SDES config.

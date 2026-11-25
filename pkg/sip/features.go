@@ -7,6 +7,8 @@ const (
 	outboundRouteHeadersFeatureFlag = "sip.outbound_route_headers"
 	lateOfferFeatureFlag            = "sip.late_offer"
 	outboundPreferSRVFeatureFlag    = "sip.outbound_prefer_srv"
+	// videoFeatureFlag turns SIP video on ("true") or off ("false") for a call, overriding config.
+	videoFeatureFlag = "sip.video"
 )
 
 // featureFlagEnabled reports whether a boolean feature flag is set to true.

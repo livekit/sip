@@ -281,6 +281,29 @@ type Answer Description
 
 type Options struct {
 	Srtp srtp.Options
+	// ExtraMedia is appended to an offer after the audio m-line.
+	ExtraMedia []*sdp.MediaDescription
+	// MediaAnswerer, if set, is asked to accept each offered m-line other than the negotiated audio.
+	// It returns the answer m-line, or nil to reject the stream with port 0.
+	MediaAnswerer MediaAnswerer
+}
+
+// MediaAnswerer answers an offered m-line other than the negotiated audio.
+// index is the m-line position in the offer. Return nil to reject the stream.
+type MediaAnswerer func(index int, offered *sdp.MediaDescription) *sdp.MediaDescription
+
+// WithExtraMedia appends m-lines (for example m=video) to an offer, after the audio m-line.
+func WithExtraMedia(media ...*sdp.MediaDescription) NegotiationOption {
+	return func(o *Options) {
+		o.ExtraMedia = append(o.ExtraMedia, media...)
+	}
+}
+
+// WithMediaAnswerer lets the caller accept offered m-lines other than the negotiated audio.
+func WithMediaAnswerer(fn MediaAnswerer) NegotiationOption {
+	return func(o *Options) {
+		o.MediaAnswerer = fn
+	}
 }
 
 type NegotiationOption func(*Options)
@@ -296,6 +319,10 @@ func WithLocalProfiles(profiles []srtp.Profile) NegotiationOption {
 // NewOfferWith creates a new SDP offer with a given codec set, public IP address and listening port.
 func NewOfferWith(s *media.CodecSet, publicIp netip.Addr, rtpListenerPort int, encrypted Encryption, opts ...NegotiationOption) (*Offer, error) {
 	sessId := newSessionID()
+	opt := &Options{}
+	for _, o := range opts {
+		o(opt)
+	}
 
 	m, mediaDesc, err := OfferMediaWith(s, rtpListenerPort, encrypted, opts...)
 	if err != nil {
@@ -325,7 +352,7 @@ func NewOfferWith(s *media.CodecSet, publicIp netip.Addr, rtpListenerPort int, e
 				},
 			},
 		},
-		MediaDescriptions: []*sdp.MediaDescription{mediaDesc},
+		MediaDescriptions: append([]*sdp.MediaDescription{mediaDesc}, opt.ExtraMedia...),
 	}
 	return &Offer{
 		SDP:       offer,
@@ -396,7 +423,7 @@ func (d *Offer) Answer(publicIp netip.Addr, rtpListenerPort int, enc Encryption,
 			},
 		},
 		// RFC 3264 §6: answer every offered m-line, in order; streams other than audio are rejected with port 0.
-		MediaDescriptions: AnswerMediaLines(d.SDP.MediaDescriptions, d.AudioIndex, mediaDesc),
+		MediaDescriptions: AnswerMediaLines(d.SDP.MediaDescriptions, d.AudioIndex, mediaDesc, opt.MediaAnswerer),
 	}
 	src := netip.AddrPortFrom(publicIp, uint16(rtpListenerPort))
 	var dataCodecs []CodecInfo

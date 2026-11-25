@@ -162,6 +162,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		Codecs:               sipConf.mediaConfig.Codecs,
 		Encryption:           sipConf.mediaConfig.Encryption,
 		DropAudioDuringDTMF:  sipConf.mediaConfig.DropAudioDuringDTMF,
+		Video:                videoOptions(conf, sipConf.featureFlags),
 	}, RoomSampleRate)
 	if err != nil {
 		call.close(ctx, EndCall{
@@ -641,6 +642,7 @@ func (c *outboundCall) connectMedia() {
 		old.Close()
 		c.log().Warnw("media port has unexpected inbound DTMF writer", nil)
 	}
+	connectVideo(c.log(), c.media, c.lkRoom)
 }
 
 type sipRespFunc func(code sip.StatusCode, hdrs Headers)

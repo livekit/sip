@@ -1,0 +1,135 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// 	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sip
+
+import (
+	"strconv"
+	"sync"
+
+	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
+
+	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
+	lksdk "github.com/livekit/server-sdk-go/v2"
+
+	"github.com/livekit/sip/pkg/config"
+)
+
+// h264TrackCodec is how the SIP endpoint's video is published: H.264 packetization mode 1,
+// the format LiveKit and browsers negotiate. The endpoint's bitstream is forwarded as is;
+// browsers decode Baseline, Main and High profiles alike.
+var h264TrackCodec = webrtc.RTPCodecCapability{
+	MimeType:    webrtc.MimeTypeH264,
+	ClockRate:   h264ClockRate,
+	SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=" + defaultProfileLevelID,
+}
+
+// NewVideoTrack publishes the SIP endpoint's camera video into the room, without transcoding.
+// onKeyframe is called when room subscribers ask for a keyframe (PLI or FIR from the SFU).
+func (r *Room) NewVideoTrack(onKeyframe func()) (VideoWriter, error) {
+	track, err := lksdk.NewLocalTrack(h264TrackCodec, lksdk.WithRTCPHandler(func(p rtcp.Packet) {
+		switch p.(type) {
+		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+			if onKeyframe != nil {
+				onKeyframe()
+			}
+		}
+	}))
+	if err != nil {
+		return nil, err
+	}
+	room := r.room.Load()
+	if room == nil {
+		return nil, errRoomClosed
+	}
+	p := room.LocalParticipant
+	pub, err := p.PublishTrack(track, &lksdk.TrackPublicationOptions{
+		Name:   p.Identity() + " video",
+		Source: livekit.TrackSource_CAMERA,
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.log.Infow("published SIP video track", "trackID", pub.SID())
+	return &videoTrackWriter{log: r.log, track: track, lp: p, sid: pub.SID()}, nil
+}
+
+type videoTrackWriter struct {
+	log   logger.Logger
+	track *lksdk.LocalTrack
+	lp    *lksdk.LocalParticipant
+	sid   string
+	once  sync.Once
+}
+
+func (w *videoTrackWriter) WriteRTP(p *rtp.Packet) error {
+	return w.track.WriteRTP(p, nil)
+}
+
+func (w *videoTrackWriter) Close() error {
+	var err error
+	w.once.Do(func() {
+		err = w.lp.UnpublishTrack(w.sid)
+		if err != nil {
+			w.log.Debugw("cannot unpublish SIP video track", "error", err)
+		}
+	})
+	return err
+}
+
+// videoOptions returns the video options for a call, or nil if video is off.
+// The "sip.video" feature flag overrides the static config either way.
+func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
+	enabled := conf.Video.Enabled
+	if v, ok := flags[videoFeatureFlag]; ok {
+		if b, err := strconv.ParseBool(v); err == nil {
+			enabled = b
+		}
+	}
+	if !enabled {
+		return nil
+	}
+	return &VideoOptions{MaxBitrateKbps: conf.Video.MaxBitrateKbps}
+}
+
+// videoPublisher is a room that can publish SIP video. *Room implements it.
+type videoPublisher interface {
+	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
+}
+
+var _ videoPublisher = (*Room)(nil)
+
+// connectVideo publishes the SIP endpoint's video into the room, if the call negotiated video
+// and the endpoint sends it. Video problems never fail the call.
+func connectVideo(log logger.Logger, media MediaPort, room RoomInterface) {
+	v := media.Video()
+	if v == nil || !v.Config().PeerSends() {
+		return
+	}
+	pub, ok := room.(videoPublisher)
+	if !ok {
+		return
+	}
+	w, err := pub.NewVideoTrack(v.RequestKeyframe)
+	if err != nil {
+		log.Warnw("cannot publish SIP video, continuing audio-only", err)
+		return
+	}
+	if old := v.WriteInboundVideoTo(w); old != nil {
+		_ = old.Close()
+	}
+}

@@ -387,7 +387,8 @@ type MediaOptions struct {
 	Codecs               *msdk.CodecSet
 	Encryption           sdp.Encryption
 	DTMFAudio            bool
-	DropAudioDuringDTMF  bool // stop sending audio RTP while DTMF is sent
+	DropAudioDuringDTMF  bool          // stop sending audio RTP while DTMF is sent
+	Video                *VideoOptions // enables SIP video; nil keeps the call audio-only
 }
 
 func (o *MediaOptions) ApplyDefaults() {
@@ -460,6 +461,9 @@ type MediaPort interface {
 	// REQUIRES: The caller should not mutate the returned audio config.
 	NegotiatedAudio() *sdp.AudioConfig
 
+	// Video returns the negotiated video stream, or nil if the call has no video.
+	Video() VideoPort
+
 	// SetTimeout resets the media timeout with the given values.
 	//
 	// NOTE: This method is likely to go through additional changes.
@@ -512,6 +516,16 @@ func NewMediaPortWith(log logger.Logger, mon *stats.CallMonitor, conn UDPConn, o
 	p.dtmfIn = msdk.NewWriteCloserSwitch[string](0)
 	p.dtmfOut = msdk.NewWriteCloserSwitch[string](0)
 
+	if opts.Video != nil {
+		vp, err := newVideoPort(log, opts)
+		if err != nil {
+			// Video is optional: continue audio-only.
+			log.Warnw("cannot allocate video port, continuing without video", err)
+		} else {
+			p.video = vp
+		}
+	}
+
 	p.port.startDiscarding()
 	p.timeoutInitial.Store(&opts.MediaTimeoutInitial)
 	p.timeoutGeneral.Store(&opts.MediaTimeout)
@@ -543,6 +557,7 @@ type mediaPort struct {
 	codecs           *msdk.CodecSet
 	encryption       sdp.Encryption
 	localCrypto      []srtp.Profile // our SRTP material, generated once per port
+	video            *videoPort     // nil if video is disabled
 
 	mu         sync.RWMutex
 	pipeline   *mediaPortPipeline
@@ -720,6 +735,10 @@ func (p *mediaPort) Close() {
 			logError("conn", conn.Close())
 		}
 
+		if p.video != nil {
+			p.video.Close()
+		}
+
 		logError("audioIn", p.audioIn.Close())   // Propagate Close() to onwards to room
 		logError("dtmfIn", p.dtmfIn.Close())     // Propagate Close() to onwards to room
 		logError("audioOut", p.audioOut.Close()) // No-op, but do anyway
@@ -789,7 +808,11 @@ func (p *mediaPort) GenerateOffer() ([]byte, error) {
 		return p.offer.SDP.Marshal()
 	}
 
-	offer, err := sdp.NewOfferWith(p.codecs, p.externalIP, p.Port(), p.encryption, sdp.WithLocalProfiles(p.localCrypto))
+	opts := []sdp.NegotiationOption{sdp.WithLocalProfiles(p.localCrypto)}
+	if p.video != nil {
+		opts = append(opts, sdp.WithExtraMedia(p.video.offerMedia()))
+	}
+	offer, err := sdp.NewOfferWith(p.codecs, p.externalIP, p.Port(), p.encryption, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -810,7 +833,20 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	isReinvite := p.negotiated != nil
 	p.mu.RUnlock()
 	p.reportPeerCodecs(offer.MediaDesc, isReinvite)
-	answer, mc, err := offer.Answer(p.externalIP, p.Port(), p.encryption, sdp.WithLocalProfiles(p.localCrypto))
+	opts := []sdp.NegotiationOption{sdp.WithLocalProfiles(p.localCrypto)}
+	var videoConf *VideoConfig
+	if p.video != nil {
+		// Accept the first camera video stream; presentation (a=content:slides), BFCP and others get port 0.
+		opts = append(opts, sdp.WithMediaAnswerer(func(_ int, m *psdp.MediaDescription) *psdp.MediaDescription {
+			if videoConf != nil || !isMainVideo(m) {
+				return nil
+			}
+			answer, conf := p.video.answerMedia(&offer.SDP, m, p.encryption)
+			videoConf = conf
+			return answer
+		}))
+	}
+	answer, mc, err := offer.Answer(p.externalIP, p.Port(), p.encryption, opts...)
 	if err != nil {
 		return nil, SDPError{Err: err}
 	}
@@ -823,6 +859,7 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.startVideo(videoConf)
 	return answerData, nil
 }
 
@@ -847,6 +884,19 @@ func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 	if err != nil {
 		return SDPError{Err: err}
 	}
+	var videoConf *VideoConfig
+	if p.video != nil {
+		// Our offer has audio first and video second; the answer keeps that order (RFC 3264 §6).
+		offered := p.video.offerMedia()
+		if ms := answer.SDP.MediaDescriptions; len(ms) > 1 {
+			videoConf = p.video.applyAnswer(&answer.SDP, ms[1], p.encryption)
+		}
+		if videoConf != nil {
+			localSDP.MediaDescriptions = append(localSDP.MediaDescriptions, offered)
+		} else {
+			localSDP.MediaDescriptions = append(localSDP.MediaDescriptions, sdp.RejectMedia(offered))
+		}
+	}
 
 	localSDPBytes, err := localSDP.Marshal()
 	if err != nil {
@@ -857,8 +907,26 @@ func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 	if err != nil {
 		return err
 	}
+	p.startVideo(videoConf)
 	p.SetTimeout(p.opts.MediaTimeoutInitial, p.opts.MediaTimeout)
 	return nil
+}
+
+// startVideo starts the video stream once audio is configured. Video failures never fail the call.
+func (p *mediaPort) startVideo(conf *VideoConfig) {
+	if p.video == nil || conf == nil {
+		return
+	}
+	if err := p.video.start(conf); err != nil {
+		p.log.Warnw("cannot start video, continuing audio-only", err)
+	}
+}
+
+func (p *mediaPort) Video() VideoPort {
+	if p.video == nil || !p.video.started() {
+		return nil
+	}
+	return p.video
 }
 
 func (p *mediaPort) GetLocalSDP() ([]byte, error) {

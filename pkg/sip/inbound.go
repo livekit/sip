@@ -1421,6 +1421,7 @@ func (c *inboundCall) createMediaPort(mconf *sipMediaConfig, conf *config.Config
 		Encryption:           mconf.Encryption,
 		DTMFAudio:            conf.AudioDTMF,
 		DropAudioDuringDTMF:  mconf.DropAudioDuringDTMF,
+		Video:                videoOptions(conf, featureFlags),
 	}, RoomSampleRate)
 	if err != nil {
 		return err
@@ -1994,6 +1995,7 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate)); old != nil {
 		old.Close() // Can be pinDTMFWriter
 	}
+	connectVideo(c.log(), c.media, c.lkRoom)
 	return nil
 }
 
