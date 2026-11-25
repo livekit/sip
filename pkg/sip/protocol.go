@@ -307,8 +307,10 @@ func byeSucceeded(res *sip.Response, err error) bool {
 	return err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300
 }
 
-func NewReferRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader, referToUrl string, headers map[string]string) *sip.Request {
-	req := sip.NewRequest(sip.REFER, inviteRequest.Recipient)
+// newInDialogRequest builds a request within the dialog of an INVITE, from the INVITE's point of
+// view: callers swap source and destination for requests sent by the UAS.
+func newInDialogRequest(method sip.RequestMethod, inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader) *sip.Request {
+	req := sip.NewRequest(method, inviteRequest.Recipient)
 
 	req.SipVersion = inviteRequest.SipVersion
 	sip.CopyHeaders("Via", inviteRequest, req)
@@ -356,16 +358,21 @@ func NewReferRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, c
 
 	cseq := req.CSeq()
 	cseq.SeqNo = cseq.SeqNo + 1
-	cseq.MethodName = sip.REFER
+	cseq.MethodName = method
+
+	req.SetTransport(inviteRequest.Transport())
+	req.SetSource(inviteRequest.Source())
+	req.SetDestination(inviteRequest.Destination())
+	return req
+}
+
+func NewReferRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader, referToUrl string, headers map[string]string) *sip.Request {
+	req := newInDialogRequest(sip.REFER, inviteRequest, inviteResponse, contactHeader)
 
 	// Set Refer-To header
 	referTo := sip.NewHeader("Refer-To", referToUrl)
 	req.AppendHeader(referTo)
 	req.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, REFER, MESSAGE, OPTIONS, INFO, SUBSCRIBE"))
-
-	req.SetTransport(inviteRequest.Transport())
-	req.SetSource(inviteRequest.Source())
-	req.SetDestination(inviteRequest.Destination())
 
 	for k, v := range headers {
 		req.AppendHeader(sip.NewHeader(k, v))
@@ -906,4 +913,50 @@ func ParseReasonHeader(header string) (ReasonHeader, error) {
 		}
 	}
 	return r, nil
+}
+
+// mediaControlContentType is the SIP INFO body type for video fast update requests (RFC 5168).
+const mediaControlContentType = "application/media_control+xml"
+
+// pictureFastUpdateBody asks the receiver for a full video frame (RFC 5168 §5).
+const pictureFastUpdateBody = `<?xml version="1.0" encoding="utf-8" ?>
+<media_control>
+  <vc_primitive>
+    <to_encoder>
+      <picture_fast_update/>
+    </to_encoder>
+  </vc_primitive>
+</media_control>
+`
+
+// isPictureFastUpdate reports whether a SIP INFO request asks for a video keyframe (RFC 5168).
+func isPictureFastUpdate(req *sip.Request) bool {
+	ct := req.ContentType()
+	if ct == nil || !strings.Contains(strings.ToLower(ct.Value()), "media_control+xml") {
+		return false
+	}
+	return strings.Contains(string(req.Body()), "picture_fast_update")
+}
+
+// newPictureFastUpdateRequest adds the RFC 5168 body to an in-dialog INFO request.
+func setPictureFastUpdateBody(req *sip.Request) {
+	req.AppendHeader(sip.NewHeader("Content-Type", mediaControlContentType))
+	req.SetBody([]byte(pictureFastUpdateBody))
+}
+
+// sendInfo sends an in-dialog INFO request and waits for its final response.
+func sendInfo(ctx context.Context, c Signaling, req *sip.Request, stop <-chan struct{}) error {
+	tx, err := c.Transaction(req)
+	if err != nil {
+		return err
+	}
+	defer tx.Terminate()
+	resp, _, err := sipResponse(context.WithoutCancel(ctx), tx, stop, nil)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &livekit.SIPStatus{Code: livekit.SIPStatusCode(resp.StatusCode), Status: resp.Reason}
+	}
+	return nil
 }

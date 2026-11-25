@@ -17,6 +17,7 @@ package sip
 import (
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -114,10 +115,40 @@ type videoPublisher interface {
 
 var _ videoPublisher = (*Room)(nil)
 
+// callVideo connects a call's video to the room once: when media is connected at call setup,
+// or later, when a re-INVITE adds video to a call that started audio-only.
+type callVideo struct {
+	ready     atomic.Bool // the call's audio is connected to the room
+	connected atomic.Bool
+}
+
+// connect is called when the call's media is connected to the room.
+func (cv *callVideo) connect(log logger.Logger, media MediaPort, room RoomInterface, infoKeyframe func()) {
+	cv.ready.Store(true)
+	cv.try(log, media, room, infoKeyframe)
+}
+
+// renegotiated is called after a re-INVITE, which may have added video.
+func (cv *callVideo) renegotiated(log logger.Logger, media MediaPort, room RoomInterface, infoKeyframe func()) {
+	if cv.ready.Load() {
+		cv.try(log, media, room, infoKeyframe)
+	}
+}
+
+func (cv *callVideo) try(log logger.Logger, media MediaPort, room RoomInterface, infoKeyframe func()) {
+	if media == nil || room == nil || media.Video() == nil {
+		return
+	}
+	if cv.connected.CompareAndSwap(false, true) {
+		connectVideo(log, media, room, infoKeyframe)
+	}
+}
+
 // connectVideo connects the call's video to the room in both directions, as negotiated:
 // the SIP endpoint's camera is published into the room, and the active speaker's video is
-// forwarded to the endpoint. Video problems never fail the call.
-func connectVideo(log logger.Logger, media MediaPort, room RoomInterface) {
+// forwarded to the endpoint. infoKeyframe sends SIP INFO keyframe requests to endpoints without
+// RTCP feedback. Video problems never fail the call.
+func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKeyframe func()) {
 	v := media.Video()
 	if v == nil {
 		return
@@ -126,6 +157,7 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface) {
 	if !ok {
 		return
 	}
+	v.SetSignalingKeyframeRequest(infoKeyframe)
 	conf := v.Config()
 	if conf.PeerSends() {
 		w, err := pub.NewVideoTrack(v.RequestKeyframe)

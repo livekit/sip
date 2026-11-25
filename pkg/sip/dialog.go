@@ -287,3 +287,10 @@ func (c *sipOutbound) acceptedReinvite(req *sip.Request, remote, local []byte) {
 		c.localSDP = slices.Clone(local)
 	}
 }
+
+// lastLocalSDP returns the SDP this side answered the last accepted re-INVITE with, or nil.
+func (c *sipOutbound) lastLocalSDP() []byte {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.localSDP
+}

@@ -315,6 +315,7 @@ func (s *Server) Start(agent *sipgo.UserAgent, sc *ServiceConfig, tlsConf *tls.C
 	s.sipSrv.OnCancel(s.wrapHandler(manager.HandleCancel))
 	s.sipSrv.OnBye(s.wrapHandler(manager.HandleBye))
 	s.sipSrv.OnNotify(s.wrapHandler(manager.HandleNotify))
+	s.sipSrv.OnInfo(s.wrapHandler(manager.HandleInfo))
 	s.sipSrv.OnNoRoute(s.wrapHandler(manager.HandleNoRoute))
 
 	listenIP := s.conf.ListenIP

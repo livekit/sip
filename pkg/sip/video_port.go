@@ -58,6 +58,12 @@ type VideoPort interface {
 	RequestKeyframe()
 	// OnKeyframeRequest sets the callback for keyframe requests from the SIP endpoint.
 	OnKeyframeRequest(fn func())
+	// KeyframeRequested reports a keyframe request the SIP endpoint sent through signaling
+	// (SIP INFO picture_fast_update, RFC 5168) rather than RTCP.
+	KeyframeRequested()
+	// SetSignalingKeyframeRequest sets how to ask the SIP endpoint for a keyframe through signaling
+	// (SIP INFO). It is used when the endpoint negotiated no RTCP keyframe feedback.
+	SetSignalingKeyframeRequest(fn func())
 	// WriteRTP sends one RTP packet of video to the SIP endpoint (LiveKit -> SIP).
 	// SSRC and payload type are rewritten to the negotiated ones.
 	WriteRTP(h *rtp.Header, payload []byte) error
@@ -103,9 +109,12 @@ type videoPort struct {
 	wbuf []byte
 	ebuf []byte
 
-	sink       atomic.Pointer[videoWriterBox]
-	peerSSRC   atomic.Uint32
-	onKeyframe atomic.Pointer[func()]
+	sink        atomic.Pointer[videoWriterBox]
+	peerSSRC    atomic.Uint32
+	onKeyframe  atomic.Pointer[func()]
+	sigKeyframe atomic.Pointer[func()]
+	// lastSigKeyframe is when SIP INFO last asked for a keyframe (UnixNano).
+	lastSigKeyframe atomic.Int64
 
 	closed core.Fuse
 	wg     sync.WaitGroup
@@ -360,6 +369,59 @@ func (v *videoPort) WriteInboundVideoTo(w VideoWriter) VideoWriter {
 	return old.w
 }
 
+func (v *videoPort) KeyframeRequested() {
+	if fn := v.onKeyframe.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
+func (v *videoPort) SetSignalingKeyframeRequest(fn func()) {
+	if fn == nil {
+		v.sigKeyframe.Store(nil)
+		return
+	}
+	v.sigKeyframe.Store(&fn)
+}
+
+// update applies a re-negotiated configuration to the running stream (re-INVITE).
+// Destinations, direction (hold), bandwidth and feedback follow the new SDP. Codec, crypto and
+// rtcp-mux changes would need a new stream, which is not supported: those are kept as they are.
+// A nil conf means the peer removed or rejected video: we stop sending.
+func (v *videoPort) update(conf *VideoConfig) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	cur := v.conf
+	if cur == nil {
+		return
+	}
+	next := *cur
+	if conf == nil {
+		next.PeerDirection = psdp.DirectionInactive
+		v.conf = &next
+		v.log.Infow("peer stopped video")
+		return
+	}
+	if conf.PayloadType != cur.PayloadType || conf.RTCPMux != cur.RTCPMux || (conf.Crypto == nil) != (cur.Crypto == nil) {
+		v.log.Infow("ignoring video codec or transport change in re-negotiation",
+			"payloadType", conf.PayloadType, "rtcpMux", conf.RTCPMux, "srtp", conf.Crypto != nil)
+	}
+	next.PeerDirection = conf.PeerDirection
+	next.PeerBitrate = conf.PeerBitrate
+	next.Feedback = conf.Feedback
+	if conf.Remote.IsValid() && conf.Remote != cur.Remote {
+		next.Remote = conf.Remote
+		v.rtpConn.SetDst(conf.Remote)
+	}
+	if !cur.RTCPMux && conf.RemoteRTCP.IsValid() && conf.RemoteRTCP != cur.RemoteRTCP {
+		next.RemoteRTCP = conf.RemoteRTCP
+		v.rtcpConn.SetDst(conf.RemoteRTCP)
+	}
+	if next.PeerDirection != cur.PeerDirection {
+		v.log.Infow("video direction changed", "peerDirection", next.PeerDirection.String())
+	}
+	v.conf = &next
+}
+
 func (v *videoPort) OnKeyframeRequest(fn func()) {
 	if fn == nil {
 		v.onKeyframe.Store(nil)
@@ -375,12 +437,20 @@ func (v *videoPort) RequestKeyframe() {
 	conf, sess := v.conf, v.rtcp
 	v.mu.Unlock()
 	ssrc := v.peerSSRC.Load()
-	if conf == nil || sess == nil || ssrc == 0 {
+	if conf == nil || sess == nil {
 		return
 	}
 	method := mrtcp.KeyframePLI
 	if conf.Feedback.FIR {
 		method = mrtcp.KeyframeFIR
+	}
+	if !conf.Feedback.FIR && !conf.Feedback.PLI {
+		// No RTCP keyframe feedback negotiated: legacy endpoints (older Polycom, Tandberg, softphones)
+		// expect SIP INFO picture_fast_update (RFC 5168). PLI is still sent below; most honour it anyway.
+		v.signalingKeyframe()
+	}
+	if ssrc == 0 {
+		return // no packets yet: RTCP feedback needs the endpoint's SSRC
 	}
 	switch err := sess.RequestKeyframe(ssrc, method); {
 	case err == nil:
@@ -389,6 +459,22 @@ func (v *videoPort) RequestKeyframe() {
 	default:
 		v.log.Debugw("cannot request keyframe", "error", err)
 	}
+}
+
+// sigKeyframeMinInterval rate-limits SIP INFO keyframe requests, which cost a SIP transaction each.
+const sigKeyframeMinInterval = time.Second
+
+func (v *videoPort) signalingKeyframe() {
+	fn := v.sigKeyframe.Load()
+	if fn == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := v.lastSigKeyframe.Load()
+	if now-last < int64(sigKeyframeMinInterval) || !v.lastSigKeyframe.CompareAndSwap(last, now) {
+		return
+	}
+	(*fn)()
 }
 
 func (v *videoPort) WriteRTP(h *rtp.Header, payload []byte) error {

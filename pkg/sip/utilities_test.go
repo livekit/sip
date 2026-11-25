@@ -990,6 +990,8 @@ func (h *testSIPHarness) dispatch(req *sip.Request, tx sip.ServerTransaction) {
 		h.manager.HandleBye(log, req, tx)
 	case sip.NOTIFY:
 		h.manager.HandleNotify(log, req, tx)
+	case sip.INFO:
+		h.manager.HandleInfo(log, req, tx)
 	case sip.OPTIONS:
 		h.manager.HandleOptions(log, req, tx)
 	default:

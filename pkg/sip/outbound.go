@@ -68,6 +68,7 @@ type sipOutboundConfig struct {
 }
 
 type outboundCall struct {
+	video     callVideo // connects negotiated video to the room
 	cm        *callManager
 	tid       traceid.ID
 	logPtr    atomic.Pointer[logger.Logger]
@@ -594,7 +595,9 @@ func (c *outboundCall) dialSIP(ctx context.Context) error {
 	return nil
 }
 
-func (c *outboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies a re-INVITE offer to the media and returns the generated answer,
+// or nil if there is nothing to answer (no media yet, or an offerless re-INVITE).
+func (c *outboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mu.Lock()
@@ -602,10 +605,22 @@ func (c *outboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	answer, err := mp.GenerateAnswer(body)
+	if len(body) == 0 {
+		answer = nil
+	}
+	return answer, err
+}
+
+// infoKeyframe asks the SIP endpoint for a video keyframe with SIP INFO (RFC 5168).
+func (c *outboundCall) infoKeyframe() {
+	go func() {
+		if err := c.cc.sendPictureFastUpdate(context.Background()); err != nil {
+			c.log().Debugw("cannot send picture fast update", "error", err)
+		}
+	}()
 }
 
 func (c *outboundCall) connectMedia() {
@@ -642,7 +657,7 @@ func (c *outboundCall) connectMedia() {
 		old.Close()
 		c.log().Warnw("media port has unexpected inbound DTMF writer", nil)
 	}
-	connectVideo(c.log(), c.media, c.lkRoom)
+	c.video.connect(c.log(), c.media, c.lkRoom, c.infoKeyframe)
 }
 
 type sipRespFunc func(code sip.StatusCode, hdrs Headers)
@@ -1508,6 +1523,20 @@ func (c *sipOutbound) Drop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.drop()
+}
+
+// sendPictureFastUpdate asks the callee for a video keyframe with SIP INFO (RFC 5168).
+func (c *sipOutbound) sendPictureFastUpdate(ctx context.Context) error {
+	c.mu.Lock()
+	if c.invite == nil || c.inviteOk == nil || c.closing.IsBroken() {
+		c.mu.Unlock()
+		return errors.New("call not established")
+	}
+	req := newInDialogRequest(sip.INFO, c.invite, c.inviteOk, c.contact)
+	c.setCSeq(req)
+	c.mu.Unlock()
+	setPictureFastUpdateBody(req)
+	return sendInfo(ctx, c, req, c.closing.Watch())
 }
 
 func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, headers map[string]string, callDone <-chan struct{}) error {

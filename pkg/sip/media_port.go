@@ -912,9 +912,18 @@ func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 	return nil
 }
 
-// startVideo starts the video stream once audio is configured. Video failures never fail the call.
+// startVideo starts the video stream once audio is configured, or applies a re-negotiation
+// to the running stream. A nil conf on a running stream means the peer removed video.
+// Video failures never fail the call.
 func (p *mediaPort) startVideo(conf *VideoConfig) {
-	if p.video == nil || conf == nil {
+	if p.video == nil {
+		return
+	}
+	if p.video.started() {
+		p.video.update(conf)
+		return
+	}
+	if conf == nil {
 		return
 	}
 	if err := p.video.start(conf); err != nil {

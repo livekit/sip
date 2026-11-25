@@ -52,6 +52,7 @@ type CallManager interface {
 	HandleCancel(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 	HandleBye(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 	HandleNotify(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
+	HandleInfo(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 	HandleOptions(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 	HandleNoRoute(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 

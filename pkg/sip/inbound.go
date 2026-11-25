@@ -474,14 +474,18 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			return nil
 		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update inbound call SDP", err)
 			return nil
 		}
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(existing.cc.OwnSDP())
+		// Answer every m-line of the new offer (RFC 3264 §8), keeping the running audio.
+		reply := reinviteAnswer(existing.cc.OwnSDP(), answer)
+		existing.cc.SetOwnSDP(reply)
+		cc.AcceptAsKeepAlive(reply)
 		existing.cc.acceptedReinvite(req, cc.InviteCSeq(), sdpBodyFromRequest(req))
 		existing.state.EmitDialog(existing.cc.Dialog())
+		existing.video.renegotiated(existing.log(), existing.media, existing.lkRoom, existing.infoKeyframe)
 		return nil
 	}
 
@@ -500,15 +504,22 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			return nil
 		}
 		oc.log().Infow("accepting reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update outbound call SDP", err)
 			return nil
 		}
 		oc.cc.RecordInvite(newCSeq)
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(localSDP)
-		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), localSDP)
+		prev := oc.cc.lastLocalSDP()
+		if len(prev) == 0 {
+			prev = localSDP
+		}
+		// Answer every m-line of the new offer (RFC 3264 §8), keeping the running audio.
+		reply := reinviteAnswer(prev, answer)
+		cc.AcceptAsKeepAlive(reply)
+		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), reply)
 		oc.state.EmitDialog(oc.cc.Dialog())
+		oc.video.renegotiated(oc.log(), oc.media, oc.lkRoom, oc.infoKeyframe)
 		return nil
 	}
 
@@ -793,6 +804,49 @@ func (cm *callManager) HandleNoRoute(log *slog.Logger, req *sip.Request, tx sip.
 	tx.Respond(newResponse(req, 405, "", nil))
 }
 
+// HandleInfo handles in-dialog SIP INFO. The only package supported is the video fast update
+// request (RFC 5168), which asks us for a video keyframe.
+func (cm *callManager) HandleInfo(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction) {
+	tag, err := GetLocalTagUAS(req)
+	if err != nil {
+		_ = tx.Respond(newResponse(req, sip.StatusBadRequest, "", nil))
+		return
+	}
+	cm.cmu.RLock()
+	ic := cm.byLocalTag[tag]
+	oc := cm.activeCalls[tag]
+	cm.cmu.RUnlock()
+
+	var media MediaPort
+	switch {
+	case ic != nil:
+		ic.mmu.Lock()
+		media = ic.media
+		ic.mmu.Unlock()
+	case oc != nil:
+		oc.mu.Lock()
+		media = oc.media
+		oc.mu.Unlock()
+	default:
+		_ = tx.Respond(newResponse(req, sip.StatusCallTransactionDoesNotExists, "", nil))
+		return
+	}
+
+	if !isPictureFastUpdate(req) {
+		// INFO packages we do not handle, such as dtmf-relay (RFC 3261 §21.4.13).
+		r := newResponse(req, sip.StatusUnsupportedMediaType, "", nil)
+		r.AppendHeader(sip.NewHeader("Accept", mediaControlContentType))
+		_ = tx.Respond(r)
+		return
+	}
+	if media != nil {
+		if v := media.Video(); v != nil {
+			v.KeyframeRequested()
+		}
+	}
+	_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
+}
+
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) HandleNotify(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction) {
 	tag, err := GetLocalTagUAS(req)
@@ -821,6 +875,7 @@ func (cm *callManager) HandleNotify(log *slog.Logger, req *sip.Request, tx sip.S
 }
 
 type inboundCall struct {
+	video             callVideo // connects negotiated video to the room
 	cm                *callManager
 	tid               traceid.ID
 	logPtr            atomic.Pointer[logger.Logger]
@@ -1891,7 +1946,9 @@ func (c *inboundCall) Shutdown(ctx context.Context) {
 	c.closeWithTerm(ctx, stats.ServerError("shutdown"))
 }
 
-func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies a re-INVITE offer to the media and returns the generated answer,
+// or nil if there is nothing to answer (no media yet, or an offerless re-INVITE).
+func (c *inboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mmu.Lock()
@@ -1899,10 +1956,13 @@ func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mmu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	answer, err := mp.GenerateAnswer(body)
+	if len(body) == 0 {
+		answer = nil
+	}
+	return answer, err
 }
 
 func (c *inboundCall) closeMedia() {
@@ -1995,8 +2055,17 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate)); old != nil {
 		old.Close() // Can be pinDTMFWriter
 	}
-	connectVideo(c.log(), c.media, c.lkRoom)
+	c.video.connect(c.log(), c.media, c.lkRoom, c.infoKeyframe)
 	return nil
+}
+
+// infoKeyframe asks the SIP endpoint for a video keyframe with SIP INFO (RFC 5168).
+func (c *inboundCall) infoKeyframe() {
+	go func() {
+		if err := c.cc.sendPictureFastUpdate(context.Background()); err != nil {
+			c.log().Debugw("cannot send picture fast update", "error", err)
+		}
+	}()
 }
 
 func (c *inboundCall) joinRoom(ctx context.Context, rconf RoomConfig, status CallStatus) error {
@@ -2838,6 +2907,21 @@ func (c *sipInbound) newReferReq(transferTo string, headers map[string]string) (
 	}
 	c.referCseq = cseq.SeqNo
 	return req, nil
+}
+
+// sendPictureFastUpdate asks the caller for a video keyframe with SIP INFO (RFC 5168).
+func (c *sipInbound) sendPictureFastUpdate(ctx context.Context) error {
+	c.mu.Lock()
+	if c.invite == nil || c.inviteOk == nil {
+		c.mu.Unlock()
+		return errors.New("call not established")
+	}
+	req := newInDialogRequest(sip.INFO, c.invite, c.inviteOk, c.contact)
+	c.setCSeq(req)
+	c.swapSrcDst(req)
+	c.mu.Unlock()
+	setPictureFastUpdateBody(req)
+	return sendInfo(ctx, c, req, c.cm.closing.Watch())
 }
 
 func (c *sipInbound) TransferCall(ctx context.Context, transferTo string, headers map[string]string, callDone <-chan struct{}) error {
