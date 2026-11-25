@@ -5,6 +5,7 @@ go 1.26.8
 require (
 	github.com/at-wat/ebml-go v0.19.4
 	github.com/frostbyte73/core v0.1.1
+	github.com/go-gst/go-gst v1.4.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/icholy/digest v1.2.0
 	github.com/livekit/mageutil v0.0.0-20250511045019-0f1ff63f7731
@@ -30,7 +31,9 @@ require (
 )
 
 require (
+	github.com/go-gst/go-glib v1.4.0 // indirect
 	github.com/jfreymuth/oggvorbis v1.0.5 // indirect
+	github.com/mattn/go-pointer v0.0.1 // indirect
 	github.com/petermattis/goid v0.0.0-20260918085751-abfca077860b // indirect
 	github.com/pion/dtls/v4 v4.0.0-rc.8 // indirect
 	github.com/pion/stun/v4 v4.0.1 // indirect
@@ -105,9 +108,9 @@ require (
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/mdns/v2 v2.2.2 // indirect
 	github.com/pion/randutil v0.1.0 // indirect
-	github.com/pion/rtcp v1.2.20 // indirect
+	github.com/pion/rtcp v1.2.20
 	github.com/pion/sctp v1.12.0 // indirect
-	github.com/pion/srtp/v3 v3.1.3 // indirect
+	github.com/pion/srtp/v3 v3.1.3
 	github.com/pion/stun/v3 v3.1.7 // indirect
 	github.com/pion/transport/v4 v4.1.0 // indirect
 	github.com/pion/turn/v5 v5.1.3 // indirect

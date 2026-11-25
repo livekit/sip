@@ -1,0 +1,300 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// 	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build gst
+
+package videomix
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/go-gst/go-gst/gst"
+	"github.com/go-gst/go-gst/gst/app"
+	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/livekit/protocol/logger"
+)
+
+// rtpSource generates live H.264 RTP like a room publisher: videotestsrc ! x264enc ! rtph264pay ! appsink.
+func rtpSource(t *testing.T, ctx context.Context, pattern string, w, h int, out func(*rtp.Packet)) {
+	t.Helper()
+	initGst()
+	desc := fmt.Sprintf("videotestsrc is-live=true pattern=%s ! video/x-raw,width=%d,height=%d,framerate=15/1 ! "+
+		"x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! video/x-h264,profile=constrained-baseline ! "+
+		"rtph264pay config-interval=-1 mtu=1200 pt=96 ! appsink name=sink sync=false", pattern, w, h)
+	pipeline, err := gst.NewPipelineFromString(desc)
+	require.NoError(t, err)
+	sinkEl, err := pipeline.GetElementByName("sink")
+	require.NoError(t, err)
+	sink := app.SinkFromElement(sinkEl)
+	sink.SetCallbacks(&app.SinkCallbacks{NewSampleFunc: func(s *app.Sink) gst.FlowReturn {
+		sample := s.PullSample()
+		if sample == nil {
+			return gst.FlowEOS
+		}
+		var p rtp.Packet
+		if err := p.Unmarshal(sample.GetBuffer().Bytes()); err == nil {
+			out(&p)
+		}
+		return gst.FlowOK
+	}})
+	require.NoError(t, pipeline.SetState(gst.StatePlaying))
+	go func() {
+		<-ctx.Done()
+		_ = pipeline.SetState(gst.StateNull)
+	}()
+}
+
+// decodedFrames decodes an output's RTP stream and reports decoded frame sizes.
+type decodedFrames struct {
+	mu     sync.Mutex
+	dep    codecs.H264Packet
+	au     []byte
+	src    *app.Source
+	frames int
+	width  int
+	height int
+}
+
+func newDecoder(t *testing.T, ctx context.Context) *decodedFrames {
+	t.Helper()
+	d := &decodedFrames{}
+	pipeline, err := gst.NewPipelineFromString("appsrc name=src is-live=true format=time do-timestamp=true " +
+		"caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! avdec_h264 ! appsink name=sink sync=false")
+	require.NoError(t, err)
+	srcEl, err := pipeline.GetElementByName("src")
+	require.NoError(t, err)
+	d.src = app.SrcFromElement(srcEl)
+	sinkEl, err := pipeline.GetElementByName("sink")
+	require.NoError(t, err)
+	app.SinkFromElement(sinkEl).SetCallbacks(&app.SinkCallbacks{NewSampleFunc: func(s *app.Sink) gst.FlowReturn {
+		sample := s.PullSample()
+		if sample == nil {
+			return gst.FlowEOS
+		}
+		st := sample.GetCaps().GetStructureAt(0)
+		w, _ := st.GetValue("width")
+		h, _ := st.GetValue("height")
+		d.mu.Lock()
+		d.frames++
+		d.width, _ = w.(int)
+		d.height, _ = h.(int)
+		d.mu.Unlock()
+		return gst.FlowOK
+	}})
+	require.NoError(t, pipeline.SetState(gst.StatePlaying))
+	go func() {
+		<-ctx.Done()
+		_ = pipeline.SetState(gst.StateNull)
+	}()
+	return d
+}
+
+func (d *decodedFrames) writeRTP(p *rtp.Packet) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	b, err := d.dep.Unmarshal(p.Payload)
+	if err == nil {
+		d.au = append(d.au, b...)
+	}
+	if p.Marker && len(d.au) > 0 {
+		d.src.PushBuffer(gst.NewBufferFromBytes(d.au))
+		d.au = nil
+	}
+}
+
+func (d *decodedFrames) stats() (frames, w, h int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.frames, d.width, d.height
+}
+
+func newTestMixer(t *testing.T) Mixer {
+	t.Helper()
+	require.True(t, Available(), "GStreamer elements missing")
+	m, err := New(Config{Width: 640, Height: 360, FPS: 15, HWAccel: HWAccelNone, Log: logger.NewTestLogger(t)})
+	require.NoError(t, err)
+	t.Cleanup(m.Close)
+	return m
+}
+
+func TestMixerComposesAndEncodes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newTestMixer(t)
+
+	for i, pattern := range []string{"smpte", "ball"} {
+		in, err := m.AddInput(fmt.Sprintf("track-%d", i), CodecH264)
+		require.NoError(t, err)
+		rtpSource(t, ctx, pattern, 320, 180, func(p *rtp.Packet) { _ = in.WriteRTP(p) })
+	}
+
+	full := newDecoder(t, ctx)
+	small := newDecoder(t, ctx)
+	o1, err := m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 800, PacketizationMode: 1}, full.writeRTP)
+	require.NoError(t, err)
+	o2, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 300, PacketizationMode: 1}, small.writeRTP)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		f1, _, _ := full.stats()
+		f2, _, _ := small.stats()
+		return f1 >= 10 && f2 >= 10
+	}, 15*time.Second, 50*time.Millisecond, "both outputs decode")
+
+	_, w, h := full.stats()
+	assert.Equal(t, [2]int{640, 360}, [2]int{w, h})
+	_, w, h = small.stats()
+	assert.Equal(t, [2]int{320, 180}, [2]int{w, h})
+
+	st := m.Stats()
+	assert.Equal(t, Stats{Inputs: 2, Groups: 2, Outputs: 2}, st)
+
+	// A third call with the same capabilities shares the first encoder.
+	shared := newDecoder(t, ctx)
+	o3, err := m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 820, PacketizationMode: 1}, shared.writeRTP)
+	require.NoError(t, err)
+	assert.Equal(t, 2, m.Stats().Groups, "encode once per group")
+	require.Eventually(t, func() bool { f, _, _ := shared.stats(); return f >= 5 }, 10*time.Second, 50*time.Millisecond,
+		"the late joiner gets a keyframe and decodes")
+
+	o3.RequestKeyframe()
+	o2.Close()
+	require.Eventually(t, func() bool { return m.Stats().Groups == 1 }, 5*time.Second, 20*time.Millisecond, "last subscriber stops the encoder")
+
+	m.RemoveInput("track-1")
+	assert.Equal(t, 1, m.Stats().Inputs)
+	before, _, _ := full.stats()
+	require.Eventually(t, func() bool { f, _, _ := full.stats(); return f > before+5 }, 10*time.Second, 50*time.Millisecond,
+		"output keeps running after an input leaves")
+	o1.Close()
+	o3.Close()
+}
+
+func TestMixerPacketizationMode0(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newTestMixer(t)
+	in, err := m.AddInput("track", CodecH264)
+	require.NoError(t, err)
+	rtpSource(t, ctx, "smpte", 640, 360, func(p *rtp.Packet) { _ = in.WriteRTP(p) })
+
+	dec := newDecoder(t, ctx)
+	var mu sync.Mutex
+	var bad, total int
+	_, err = m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 1500, PacketizationMode: 0}, func(p *rtp.Packet) {
+		mu.Lock()
+		total++
+		typ := p.Payload[0] & 0x1f
+		if typ < 1 || typ > 23 || len(p.Payload) > rtpMTU {
+			bad++
+		}
+		mu.Unlock()
+		dec.writeRTP(p)
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { f, _, _ := dec.stats(); return f >= 10 }, 15*time.Second, 50*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Zero(t, bad, "every packet is a single NAL unit within the MTU")
+	assert.Greater(t, total, 10)
+}
+
+func TestMixerEmptyRoomSendsBlack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newTestMixer(t)
+	dec := newDecoder(t, ctx)
+	_, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 256, PacketizationMode: 1}, dec.writeRTP)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { f, _, _ := dec.stats(); return f >= 5 }, 10*time.Second, 50*time.Millisecond,
+		"the endpoint gets video even before anyone publishes")
+}
+
+func cpuTime() time.Duration {
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+// TestMixerCPU reports the CPU cost of composition. Run with VIDEOMIX_CPU=1.
+// The test publishers (x264 encoders) run in the same process, so their cost is measured
+// alone first and subtracted.
+func TestMixerCPU(t *testing.T) {
+	if os.Getenv("VIDEOMIX_CPU") == "" {
+		t.Skip("set VIDEOMIX_CPU=1 to measure")
+	}
+	const window = 10 * time.Second
+	measure := func(run func()) float64 {
+		run()
+		time.Sleep(2 * time.Second) // warm up
+		start, wall := cpuTime(), time.Now()
+		time.Sleep(window)
+		return float64(cpuTime()-start) / float64(time.Since(wall)) * 100
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var inputs []func(*rtp.Packet)
+	var mu sync.Mutex
+	sources := measure(func() {
+		for i := range 4 {
+			rtpSource(t, ctx, []string{"smpte", "ball", "snow", "pinwheel"}[i], 640, 360, func(p *rtp.Packet) {
+				mu.Lock()
+				defer mu.Unlock()
+				if i < len(inputs) && inputs[i] != nil {
+					inputs[i](p)
+				}
+			})
+		}
+	})
+	t.Logf("4 test publishers alone: %.0f%% CPU", sources)
+
+	m := newTestMixer(t)
+	mu.Lock()
+	for i := range 4 {
+		in, err := m.AddInput(fmt.Sprintf("t%d", i), CodecH264)
+		require.NoError(t, err)
+		inputs = append(inputs, func(p *rtp.Packet) { _ = in.WriteRTP(p) })
+	}
+	mu.Unlock()
+
+	var outs []Output
+	for _, calls := range []int{1, 3, 10} {
+		cpu := measure(func() {
+			for len(outs) < calls {
+				// Alternate between two endpoint types: 720p-class and 360p-class.
+				spec := OutputSpec{Width: 640, Height: 360, BitrateKbps: 1024, PacketizationMode: 1}
+				if len(outs)%2 == 1 {
+					spec = OutputSpec{Width: 320, Height: 180, BitrateKbps: 384, PacketizationMode: 1}
+				}
+				o, err := m.AddOutput(spec, func(*rtp.Packet) {})
+				require.NoError(t, err)
+				outs = append(outs, o)
+			}
+		})
+		mix := cpu - sources
+		t.Logf("4 inputs -> %2d calls (%d encoders): %.0f%% CPU for composition, %.1f%% per call",
+			calls, m.Stats().Groups, mix, mix/float64(calls))
+	}
+	cancel()
+}
