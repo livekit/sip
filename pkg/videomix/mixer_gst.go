@@ -217,7 +217,8 @@ func (m *gstMixer) watchBus() {
 		}
 		switch msg.Type() {
 		case gst.MessageError:
-			m.log.Warnw("video mixer error", msg.ParseError(), "source", msg.Source())
+			gerr := msg.ParseError()
+			m.log.Warnw("video mixer error", gerr, "source", msg.Source(), "debug", gerr.DebugString())
 		case gst.MessageWarning:
 			m.log.Debugw("video mixer warning", "warning", msg.ParseWarning().Error(), "source", msg.Source())
 		}
@@ -299,6 +300,7 @@ func (m *gstMixer) AddInput(id string, codec Codec) (Input, error) {
 		_ = m.pipeline.RemoveMany(chain...)
 		return nil, fmt.Errorf("cannot link input: %v", r)
 	}
+	m.guardTimestamps(id, queue.GetStaticPad("src"))
 	for _, e := range chain {
 		e.SyncStateWithParent()
 	}
@@ -308,6 +310,38 @@ func (m *gstMixer) AddInput(id string, codec Codec) (Input, error) {
 	m.relayoutLocked()
 	m.log.Debugw("video mixer input added", "id", id, "codec", codec, "decoder", dec)
 	return in, nil
+}
+
+// guardTimestamps keeps one input's untimestamped frame from stopping the whole mixer.
+// The compositor fails with "Need timestamped buffers!" on a frame with no PTS, and the
+// error stops every input. A decoder fed live WebRTC H.264 can emit such a frame, so a
+// frame without a PTS is stamped with the current running time, which is what
+// do-timestamp would have given it in a live pipeline. A frame that can't be changed
+// in place is dropped.
+func (m *gstMixer) guardTimestamps(id string, pad *gst.Pad) {
+	var stamped, dropped atomic.Uint64
+	pad.AddProbe(gst.PadProbeTypeBuffer, func(_ *gst.Pad, info *gst.PadProbeInfo) gst.PadProbeReturn {
+		buf := info.GetBuffer()
+		if buf == nil || buf.PresentationTimestamp() != gst.ClockTimeNone {
+			return gst.PadProbeOK
+		}
+		clock := m.pipeline.GetClock()
+		if clock == nil || !buf.IsWritable() {
+			if n := dropped.Add(1); n == 1 || n%300 == 0 {
+				m.log.Infow("video mixer dropped frame without timestamp", "id", id, "count", n)
+			}
+			return gst.PadProbeDrop
+		}
+		now, base := clock.GetTime(), m.pipeline.GetBaseTime()
+		if now < base {
+			return gst.PadProbeDrop
+		}
+		buf.SetPresentationTimestamp(now - base)
+		if n := stamped.Add(1); n == 1 || n%300 == 0 {
+			m.log.Infow("video mixer stamped frame without timestamp", "id", id, "count", n)
+		}
+		return gst.PadProbeOK
+	})
 }
 
 func (in *gstInput) WriteRTP(p *rtp.Packet) error {
