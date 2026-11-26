@@ -1,0 +1,614 @@
+# SIP Video: Build, Configure and Deploy
+
+This guide covers deploying LiveKit SIP with video support, as a Docker container or a Kubernetes pod.
+It describes what the branch `sip-video/sdp-mline-answer` adds, every new configuration option,
+the network setup video needs, and how to check that it works.
+
+Contents:
+
+1. [What this branch adds](#1-what-this-branch-adds)
+2. [Choosing a build](#2-choosing-a-build)
+3. [Building the image](#3-building-the-image)
+4. [Configuration](#4-configuration)
+5. [Network and ports](#5-network-and-ports)
+6. [LiveKit side requirements](#6-livekit-side-requirements)
+7. [Running with Docker](#7-running-with-docker)
+8. [Running on Kubernetes](#8-running-on-kubernetes)
+9. [Hardware acceleration](#9-hardware-acceleration)
+10. [Sizing](#10-sizing)
+11. [Checking that it works](#11-checking-that-it-works)
+12. [Known limitations](#12-known-limitations)
+
+---
+
+## 1. What this branch adds
+
+Video is **off by default**. With it off, the service behaves as before: the SDP it sends is byte-for-byte what
+it sent before, and no extra ports are opened.
+
+| Commit | What it does |
+|---|---|
+| `144c3aa` | Vendors `livekit/media-sdk` into `third_party/media-sdk` (wired in with a `go.mod` `replace`). SDP answers now keep every offered m-line in order, and reject unsupported streams with port 0 (RFC 3264). This fixes audio-only calls from Cisco and Poly endpoints that offer video, slides and BFCP. |
+| `5f87ca4` | New `rtcp` package: RTP/RTCP on one port (`rtcp-mux`) or separate ports, SRTCP, sender/receiver reports, PLI and FIR keyframe requests, and TMMBR/TMMBN bandwidth limits. |
+| `7a4eadc` | H.264 video negotiation. The SIP endpoint's camera is published into the room **without transcoding**, and keyframe requests travel both ways. |
+| `0fcbeac` | The **active speaker's** video is forwarded to the SIP endpoint, also without transcoding. Switches happen at keyframes, with continuous sequence numbers and timestamps. |
+| `306da7d` | Correct re-INVITE answers, so video can be added, held or removed mid-call. Adds SIP INFO `picture_fast_update` (RFC 5168) in both directions. |
+| `f4cf87b` | `pkg/videomix`: a GStreamer engine that composes the room's cameras into one **grid**. It is shared per room, and encodes once per group of similar endpoints. |
+| `fb4edd6` | Fix for a crash that was already on `main`: concurrent `soxr_create` calls could segfault the service when two calls start at once. |
+| `643f3ee` | Room hub for the grid (a hidden LiveKit participant per room), the `video.layout` setting, and the `ENABLE_VIDEO_COMPOSITE` image build. |
+
+How video flows:
+
+```
+SIP endpoint ──H.264 RTP──► LiveKit SIP ──► camera track in the room       (no transcoding)
+
+Room ─► layout "speaker": active speaker's H.264 track ─► SIP endpoint      (no transcoding)
+     └► layout "grid":    all cameras ─► one composer per room ─► one encoder per
+                          endpoint group ─► SIP endpoints                    (GStreamer)
+```
+
+Standards and endpoint behaviour supported:
+
+- **H.264:** packetization modes 1 and 0, Constrained Baseline, level and `max-fs` handling (RFC 6184).
+- **RTCP:** on its own port (port + 1), which Cisco CE uses, or muxed with RTP (`rtcp-mux`, RFC 5761).
+- **Keyframe requests:** PLI and FIR (RFC 4585, RFC 5104), plus SIP INFO fast update for legacy Polycom and Tandberg.
+- **Bandwidth:** `b=AS` / `b=TIAS` are sent and honoured.
+- **SRTP:** SDES keys per m-line.
+- **Presentation:** slides (`a=content:slides`) and BFCP are **declined** (port 0), so calls continue with main video only.
+
+---
+
+## 2. Choosing a build
+
+| | Default image | Image with `ENABLE_VIDEO_COMPOSITE=1` |
+|---|---|---|
+| Layout `speaker` (active speaker) | yes | yes |
+| Layout `grid` (all cameras composed) | no, falls back to `speaker` | yes |
+| Endpoints that only accept packetization mode 0 | get no room video | get the grid |
+| Rooms whose browsers publish VP8 only | the endpoint gets no room video | the grid decodes VP8 |
+| CPU per call | very low (packet forwarding) | see [Sizing](#10-sizing) |
+| Image size | small (Debian slim + libopus/soxr) | ~1.2 GB (GStreamer plugin sets) |
+
+**Recommendation:**
+- Use the **composite image** if you have Cisco or Poly room systems, or browsers you can't switch to H.264.
+- Otherwise use the **default image** with `layout: speaker`. It's the cheapest option and has the lowest latency.
+
+---
+
+## 3. Building the image
+
+Run these from the repository root.
+
+```bash
+# Default image (no GStreamer)
+docker build -f build/sip/Dockerfile -t <registry>/livekit-sip:video .
+```
+
+```bash
+# With grid composition (GStreamer, x264, VA-API, libav)
+docker build -f build/sip/Dockerfile --build-arg ENABLE_VIDEO_COMPOSITE=1 \
+  -t <registry>/livekit-sip:video-composite .
+```
+
+```bash
+# Multi-arch, pushed to your registry
+docker buildx build --platform linux/amd64,linux/arm64 -f build/sip/Dockerfile \
+  --build-arg ENABLE_VIDEO_COMPOSITE=1 -t <registry>/livekit-sip:video-composite --push .
+```
+
+The vendored media-sdk in `third_party/` is copied in by the Dockerfile; no extra steps are needed.
+
+For development, `build/video-dev/Dockerfile` is the build image plus GStreamer development files. Use it to run
+the composite tests:
+
+```bash
+docker build -t livekit-sip-video-dev build/video-dev
+```
+
+```bash
+docker run --rm -v "$PWD":/src -v livekit-sip-gomod:/go/pkg/mod -w /src livekit-sip-video-dev \
+  go test -tags gst ./pkg/videomix/...
+```
+
+---
+
+## 4. Configuration
+
+The service reads YAML from `SIP_CONFIG_FILE` (a path) or `SIP_CONFIG_BODY` (the YAML itself).
+`api_key`, `api_secret` and `ws_url` can also come from the `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` and
+`LIVEKIT_WS_URL` environment variables.
+
+### 4.1 Complete example
+
+```yaml
+# --- LiveKit connection (required) ---
+api_key: APIxxxxxxxx              # or env LIVEKIT_API_KEY
+api_secret: xxxxxxxxxxxxxxxx      # or env LIVEKIT_API_SECRET
+ws_url: wss://livekit.example.com # or env LIVEKIT_WS_URL. The grid hub also joins rooms through this URL.
+redis:
+  address: redis.example.internal:6379   # the same Redis as your LiveKit server
+  # username: ...
+  # password: ...
+  # db: 0
+
+# --- SIP signaling ---
+sip_port: 5060                    # UDP and TCP
+# tls:                            # SIP over TLS (Cisco CUCM/Expressway trunks usually use it)
+#   port: 5061
+#   certs:
+#     - cert_file: /sip/tls/tls.crt
+#       key_file: /sip/tls/tls.key
+#   min_version: tls1.2
+
+# --- Media ---
+rtp_port: 10000-20000             # UDP range for RTP/RTCP. Video calls use 3 ports each (see 5.2).
+use_external_ip: true             # advertise the public IP in SDP (discovered with STUN)
+# nat_1_to_1_ip: 203.0.113.10     # or set the public IP yourself (static NAT)
+# media_nat_1_to_1_ip: 203.0.113.11  # if media leaves from a different public IP than signaling
+# symmetric_rtp: true             # send media back to where it comes from (helps with NAT'd endpoints)
+
+# --- Operations ---
+health_port: 8080                 # GET / -> 200 OK, 429 under load, 503 otherwise
+prometheus_port: 6789
+max_cpu_utilization: 0.8          # above this the node reports "under load" (429) and takes fewer calls
+logging:
+  level: info
+
+# --- Video (new) ---
+video:
+  enabled: true                   # off by default
+  max_bitrate_kbps: 2048          # most video we ask SIP endpoints to send (b=AS / b=TIAS)
+  layout: speaker                 # "speaker" (default) or "grid" (needs the composite image)
+  composite:                      # used by "grid", and for mode-0-only endpoints
+    width: 1280                   # size of the composed picture (default 1280x720)
+    height: 720
+    fps: 15                       # default 15; 30 roughly doubles encoder CPU
+    hw_accel: auto                # auto | vaapi | nvenc | none
+```
+
+### 4.2 Video options
+
+| Key | Default | Meaning |
+|---|---|---|
+| `video.enabled` | `false` | Offer and accept H.264 video on SIP calls. When `false`, nothing about calls changes. |
+| `video.max_bitrate_kbps` | `2048` | The most video bitrate we ask the SIP endpoint to send us, advertised as `b=AS` and `b=TIAS`. Composed video sent to an endpoint is also capped by this value and by the endpoint's own `b=TIAS`. |
+| `video.layout` | `speaker` | `speaker`: the active speaker's camera, forwarded without transcoding. `grid`: all cameras composed into one picture; needs the composite image, and falls back to `speaker` otherwise. Unknown values mean `speaker`. |
+| `video.composite.width` / `height` | `1280` / `720` | Size of the composed picture. Each endpoint gets it scaled to what it can receive: 1280×720, 768×432, 640×360 or 320×180, depending on its `max-fs` or level. |
+| `video.composite.fps` | `15` | Frame rate of the grid. |
+| `video.composite.hw_accel` | `auto` | `auto` uses VA-API (if `/dev/dri/renderD128` exists) or NVENC (if the plugin loads), otherwise x264. `none` forces software. Mode-0 endpoints always use x264, since hardware encoders can't limit slice size. |
+
+### 4.3 Per-call switch: the `sip.video` feature flag
+
+A call's feature flag `sip.video` (`"true"` or `"false"`) overrides `video.enabled` for that call.
+Feature flags come from LiveKit server's dispatch response. A self-hosted LiveKit server has no API for
+setting them, so **in a self-hosted deployment `video.enabled` is the on/off switch.**
+
+To serve audio-only and video trunks differently, run two SIP deployments with different configs, and point
+each trunk's SIP traffic at the matching deployment.
+
+---
+
+## 5. Network and ports
+
+### 5.1 Ports to open
+
+| Port | Protocol | Purpose |
+|---|---|---|
+| 5060 | UDP + TCP | SIP signaling (`sip_port`) |
+| 5061 | TCP | SIP over TLS (`tls.port`), if used |
+| 10000–20000 | UDP | RTP and RTCP for audio and video (`rtp_port`) |
+| 8080 | TCP | health checks (`health_port`); internal only |
+| 6789 | TCP | Prometheus metrics (`prometheus_port`); internal only |
+
+Outbound, the service needs to reach `ws_url` (wss, normally 443), the LiveKit server's WebRTC media
+(UDP 50000–60000 or TURN by default) and Redis. With `layout: grid`, the hub also connects to every room that
+uses it, through the same `ws_url`.
+
+### 5.2 Port budget
+
+- **Audio-only calls** use 1 RTP port.
+- **Video calls** use 3 ports: 1 for audio, plus an even/odd pair for video RTP and RTCP. Cisco CE sends RTCP on
+  the next port when `rtcp-mux` isn't negotiated, so the pair is always reserved.
+- **Closed calls** keep their port briefly while draining (`rtp_draining_*`).
+
+A range of 10000–20000 (10,001 ports) therefore allows roughly 3,000 concurrent video calls per node.
+Widen the range if you need more.
+
+### 5.3 NAT and public IPs
+
+SIP endpoints send media to the IP address in our SDP, so it must be the address they can reach:
+
+- **Public cloud VM or node with a public IP:** `use_external_ip: true`.
+- **Behind a static 1:1 NAT:** `nat_1_to_1_ip: <public IP>`, plus `media_nat_1_to_1_ip` if media leaves from a
+  different IP.
+- **Endpoints behind NAT:** `symmetric_rtp: true` sends media to wherever the endpoint's packets come from.
+  That's usually right for remote video endpoints.
+
+**Do not put RTP behind a load balancer or Kubernetes Service:** the IP in the SDP must be the node itself.
+That's why the pod uses host networking (see section 8).
+
+### 5.4 Firewall
+
+Allow UDP 10000–20000 inbound from your SIP providers or endpoints (or from anywhere, for internet endpoints),
+plus the SIP ports. Video needs no extra rules beyond the RTP range.
+
+---
+
+## 6. LiveKit side requirements
+
+1. **Trunks and dispatch rules** work as before (`lk sip inbound create`, `lk sip dispatch create`, and so on). Video needs no new SIP resources.
+2. **Browsers should publish H.264** for `layout: speaker`, because the active speaker is forwarded without transcoding. In the LiveKit JS SDK:
+   ```js
+   room.localParticipant.publishTrack(track, { videoCodec: 'h264' })
+   // or keep VP8/VP9/AV1 and add an H.264 backup:
+   // { videoCodec: 'vp9', backupCodec: { codec: 'h264' } }
+   ```
+   Tracks that aren't H.264 are skipped by `speaker`. The `grid` layout decodes both H.264 and VP8.
+3. **Simulcast** should stay on (the default). The service picks the layer from the endpoint's capabilities,
+   instead of always taking the lowest layer.
+4. The SIP endpoint's camera appears in the room as a **camera track** named `<participant identity> video`.
+5. The grid hub joins each room it serves as a **hidden** participant named `sip-video-<node id>`. It can only
+   subscribe and is invisible to other participants. Its token is signed with this service's `api_key` and
+   `api_secret`.
+
+---
+
+## 7. Running with Docker
+
+The container needs **host networking**: Docker can't publish a 10,000-port UDP range efficiently, and the SDP
+must carry the host's IP.
+
+```bash
+docker run -d --name livekit-sip --restart unless-stopped \
+  --network host \
+  -v /etc/livekit-sip/config.yaml:/sip/config.yaml:ro \
+  <registry>/livekit-sip:video-composite
+```
+
+The image's entrypoint already reads `/sip/config.yaml`. With VA-API hardware encoding, also pass the GPU:
+
+```bash
+docker run -d --name livekit-sip --restart unless-stopped \
+  --network host \
+  --device /dev/dri:/dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  -v /etc/livekit-sip/config.yaml:/sip/config.yaml:ro \
+  <registry>/livekit-sip:video-composite
+```
+
+### docker-compose
+
+```yaml
+services:
+  sip:
+    image: <registry>/livekit-sip:video-composite
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET}
+      SIP_CONFIG_BODY: |
+        ws_url: wss://livekit.example.com
+        redis:
+          address: redis.example.internal:6379
+        sip_port: 5060
+        rtp_port: 10000-20000
+        use_external_ip: true
+        health_port: 8080
+        prometheus_port: 6789
+        logging:
+          level: info
+        video:
+          enabled: true
+          max_bitrate_kbps: 2048
+          layout: grid
+          composite:
+            width: 1280
+            height: 720
+            fps: 15
+            hw_accel: auto
+    # devices: ["/dev/dri:/dev/dri"]   # VA-API
+```
+
+---
+
+## 8. Running on Kubernetes
+
+Notes on this design:
+- **`hostNetwork: true`** is required, for the same reasons as Docker: the RTP range, and SDP carrying the node's IP.
+- Run **one pod per node**, because two pods on one node would fight over port 5060 and the RTP range. A
+  `DaemonSet` on dedicated nodes does that naturally. A `Deployment` with pod anti-affinity works too.
+- **SIP providers and endpoints address the nodes directly** (DNS A/SRV records listing the node IPs, or
+  `externalIPs`). A Kubernetes `Service` is not used for SIP or RTP.
+
+### 8.1 Namespace, Secret and ConfigMap
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: livekit-sip
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: livekit-sip-keys
+  namespace: livekit-sip
+type: Opaque
+stringData:
+  LIVEKIT_API_KEY: APIxxxxxxxx
+  LIVEKIT_API_SECRET: xxxxxxxxxxxxxxxx
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: livekit-sip-config
+  namespace: livekit-sip
+data:
+  config.yaml: |
+    ws_url: wss://livekit.example.com
+    redis:
+      address: redis.livekit.svc.cluster.local:6379
+    sip_port: 5060
+    rtp_port: 10000-20000
+    use_external_ip: true          # or nat_1_to_1_ip per node, see 8.4
+    health_port: 8080
+    prometheus_port: 6789
+    max_cpu_utilization: 0.8
+    logging:
+      level: info
+    video:
+      enabled: true
+      max_bitrate_kbps: 2048
+      layout: grid                 # "speaker" with the default image
+      composite:
+        width: 1280
+        height: 720
+        fps: 15
+        hw_accel: auto
+```
+
+### 8.2 DaemonSet (one pod per SIP node)
+
+Label the nodes that should run SIP: `kubectl label node <node> livekit-sip=true`.
+
+```yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: livekit-sip
+  namespace: livekit-sip
+spec:
+  selector:
+    matchLabels: {app: livekit-sip}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 1}
+  template:
+    metadata:
+      labels: {app: livekit-sip}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "6789"
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet   # still resolve cluster DNS (Redis) with host networking
+      nodeSelector:
+        livekit-sip: "true"
+      # Calls in progress are dropped on shutdown; give them time to end during rollouts.
+      terminationGracePeriodSeconds: 3600
+      containers:
+        - name: sip
+          image: <registry>/livekit-sip:video-composite   # entrypoint reads /sip/config.yaml
+          envFrom:
+            - secretRef: {name: livekit-sip-keys}
+          ports:
+            - {name: sip-udp, containerPort: 5060, protocol: UDP}
+            - {name: sip-tcp, containerPort: 5060, protocol: TCP}
+            - {name: health, containerPort: 8080, protocol: TCP}
+            - {name: metrics, containerPort: 6789, protocol: TCP}
+          volumeMounts:
+            - {name: config, mountPath: /sip/config.yaml, subPath: config.yaml, readOnly: true}
+          readinessProbe:       # 429 (under load) takes the pod out of rotation
+            httpGet: {path: /, port: health}
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /, port: health}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            failureThreshold: 6  # tolerate short "under load" spells
+          resources:
+            requests: {cpu: "4", memory: 2Gi}
+            limits: {memory: 4Gi}  # no CPU limit: throttling causes audio/video glitches
+      volumes:
+        - name: config
+          configMap: {name: livekit-sip-config}
+```
+
+The liveness probe treats `429 Under load` as a failure. If your nodes run hot for long periods, increase
+`failureThreshold`, or use a `tcpSocket` liveness probe on the health port instead.
+
+### 8.3 Deployment alternative
+
+If you prefer a `Deployment`, keep `hostNetwork: true` and make sure two pods never share a node:
+
+```yaml
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}   # a new pod needs the node's ports to be free
+  template:
+    spec:
+      hostNetwork: true
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: livekit-sip}
+              topologyKey: kubernetes.io/hostname
+      # ...same container spec as the DaemonSet
+```
+
+### 8.4 Public IP per node
+
+`use_external_ip: true` discovers each node's public IP with STUN, which works on most clouds.
+If nodes sit behind static NAT and STUN isn't possible, give each node its IP through the environment and
+build the config at start-up:
+
+```yaml
+          env:
+            - name: NODE_PUBLIC_IP
+              valueFrom: {fieldRef: {fieldPath: status.hostIP}}  # or an annotation or label holding the public IP
+          command: ["sh", "-c"]
+          args:
+            - |
+              sed "s/__PUBLIC_IP__/${NODE_PUBLIC_IP}/" /sip/config.tmpl > /tmp/config.yaml &&
+              exec livekit-sip --config=/tmp/config.yaml
+```
+
+The ConfigMap key `config.tmpl` then contains `nat_1_to_1_ip: __PUBLIC_IP__` in place of `use_external_ip`.
+
+### 8.5 Network policy and cloud firewall
+
+`hostNetwork` pods bypass most `NetworkPolicy` implementations, so open the ports from
+[section 5.1](#51-ports-to-open) in the **cloud security group or firewall** of the SIP nodes.
+
+---
+
+## 9. Hardware acceleration
+
+Hardware acceleration applies to the composite image with `layout: grid` (and to mode-0 endpoints) only.
+Speaker forwarding does no decoding or encoding.
+
+### VA-API (Intel iGPU / Arc, AMD)
+
+The image includes the VA-API GStreamer plugin (`gstreamer1.0-plugins-bad`). It needs:
+
+- **Docker:** `--device /dev/dri`, and a group that can open `/dev/dri/renderD128`.
+- **Kubernetes:** the Intel GPU device plugin, with `resources.limits: {gpu.intel.com/i915: 1}`. For AMD, use
+  the AMD GPU device plugin, or mount `/dev/dri` with `hostPath` and add `securityContext.supplementalGroups`
+  with the render group.
+- **Driver in the image:** the image does not include the VA driver itself. Add `intel-media-va-driver`
+  (newer Intel) or `mesa-va-drivers` (AMD) to the runtime stage of `build/sip/Dockerfile`.
+
+With `hw_accel: auto`, VA-API is used when `/dev/dri/renderD128` exists. `hw_accel: vaapi` forces it.
+
+### NVENC (NVIDIA)
+
+- **Runtime:** NVIDIA container toolkit / GPU operator, with `resources.limits: {nvidia.com/gpu: 1}` and
+  `NVIDIA_DRIVER_CAPABILITIES=video,compute,utility`.
+- **Plugin:** `nvh264enc` and `nvh264dec` are in `gstreamer1.0-plugins-bad` (`nvcodec`). They load at runtime
+  when the driver libraries are present.
+- Set `hw_accel: nvenc`, or leave it on `auto`.
+
+### Software only
+
+`hw_accel: none` uses x264 (ultrafast, zerolatency) for encoding and libav for decoding. That's what the
+measurements below use.
+
+---
+
+## 10. Sizing
+
+**Layout `speaker`.** Per video call, the cost is RTP header rewriting and SRTP, a small fraction of a core:
+
+| Item | Cost |
+|---|---|
+| Room subscriptions per call | 1 video track (2 during a speaker switch) |
+| Bandwidth | about `max_bitrate_kbps` each way, per call |
+
+**Layout `grid`.** The cost depends on the number of **rooms** and **encoder groups**, not the number of calls:
+
+- **Per room:** decode each camera (at a simulcast layer sized to its tile) plus compose the picture.
+- **Per room, per group:** one encode. A group is resolution × bitrate tier × packetization mode. Typical rooms
+  have 1–3 groups.
+
+Measured with software codecs (x264), 4 inputs composed at 640×360 and 15 fps, on 4 cores of an arm64 Docker VM.
+Percentages are of one core:
+
+| Calls in the room | Encoders | Mixer CPU (total) |
+|---|---|---|
+| 1 | 1 | 26% |
+| 3 | 2 | 29% |
+| 10 | 2 | 32% |
+
+A 1280×720 composite has not been measured yet; it costs several times more than 640×360. Measure on your
+own hardware before committing to capacity. Re-run the measurement in the dev image with:
+
+```bash
+docker run --rm --cpus=4 -e VIDEOMIX_CPU=1 -v "$PWD":/src -v livekit-sip-gomod:/go/pkg/mod -w /src \
+  livekit-sip-video-dev go test -tags gst -run TestMixerCPU -v ./pkg/videomix/
+```
+
+`max_cpu_utilization` (default 0.9) makes a node report itself as under load before it saturates.
+The readiness probe then takes it out of rotation.
+
+---
+
+## 11. Checking that it works
+
+### Logs
+
+Search the logs for these messages, in roughly this order for a working video call:
+
+| Message | Meaning |
+|---|---|
+| `video started` | Video was negotiated. The log line includes the payload type, `profileLevelID`, `packetizationMode`, `rtcpMux`, `srtp`, `fir`/`pli`, `peerBitrate` and `peerDirection`. |
+| `published SIP video track` | The endpoint's camera is in the room. |
+| `forwarding room video to SIP` | Layout `speaker` is active (includes the chosen simulcast quality). |
+| `switching SIP video` | Active speaker switch (track and participant). |
+| `sending composed room video to SIP` | Layout `grid` is active for the call (includes the output spec). |
+| `video composition joined room` / `video mixer encoder started` | The grid hub is running. |
+| `rejecting video` | Video was declined; the log line says why: codec, crypto or transport. The call continues audio-only. |
+| `cannot allocate video port, continuing without video` | The RTP range is exhausted. |
+| `SIP endpoint only accepts H.264 packetization mode 0 and composed video is unavailable` | Deploy the composite image for this endpoint. |
+| `composed video unavailable, forwarding the active speaker` | `layout: grid` on the default image. |
+
+Set `logging.level: debug` to also see keyframe requests (`requested keyframe`), RTCP problems, and
+`peer limits video bitrate` (TMMBR).
+
+### Smoke tests
+
+1. **Audio still works with video off.** Set `video.enabled: false` and place a call: the answer has the same m-lines, with video at port 0.
+2. **Softphone.** Use Linphone or MicroSIP with H.264 enabled. Call into a room where a browser publishes H.264.
+   Each side should see the other within about 1–2 seconds. If either side stays black, look for
+   `requested keyframe` in debug logs and check that UDP reaches the RTP range.
+3. **Cisco/Poly.** Call from the room system. Check `video started` for `fir=true` and `rtcpMux=false` (Cisco CE).
+   The slides and BFCP lines should be answered with port 0.
+4. **Grid.** With `layout: grid` and three browsers in a room, the endpoint should see a 2×2 grid. Calls from
+   other endpoints in the same room share one `video mixer encoder started` line per group.
+
+### Metrics
+
+The existing Prometheus metrics (calls, packets, errors) cover video calls as well. There are no video-specific
+metrics yet; see the limitations below.
+
+---
+
+## 12. Known limitations
+
+These are not done yet, so plan around them:
+
+- **Not tested against real endpoints or a live LiveKit server.** Everything is covered by unit tests, loopback
+  tests over real UDP and SRTP, and GStreamer tests in Docker. The first real calls should be tested before a
+  production rollout:
+  - a softphone (Linphone, MicroSIP);
+  - a Cisco endpoint;
+  - a Poly endpoint;
+  - a LiveKit room with browsers publishing H.264.
+- **Presentation (BFCP, slides)** is declined. Screen shares in the room are not sent to SIP endpoints, and
+  endpoints' content shares don't reach the room.
+- **Session timers (RFC 4028)** are not implemented. We never advertise them, which the RFC allows, and CUCM then
+  doesn't require refreshes. `UPDATE` requests are not handled.
+- **Mid-call codec, crypto or rtcp-mux changes** in a re-INVITE are ignored; the original video stream continues.
+  Direction (hold), destination and bandwidth changes are applied.
+- **Grid layout:**
+  - It is a plain grid: no active-speaker emphasis and no name labels.
+  - Each endpoint also sees its own camera in the grid, because the picture is shared by every call in the room.
+- **H.265 and VP8 to SIP:** SIP endpoints get H.264 only.
+- **No video-specific Prometheus metrics yet**, for example forwarded packets, encoder groups or keyframe requests.
+- **Composite image size** is about 1.2 GB, mostly from the GStreamer plugin sets. It can be trimmed to the
+  plugins actually used.
+- **Flaky test under load:** `TestTransfer` (`bye_after_success`) fails intermittently when the machine is busy.
+  It does so at the same rate on `main` and on this branch.
