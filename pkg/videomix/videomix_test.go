@@ -57,6 +57,46 @@ func TestGridLayout(t *testing.T) {
 	}
 }
 
+func TestViewLayout(t *testing.T) {
+	cam := func(id, owner string) layoutInput {
+		return layoutInput{ID: id, Owner: owner, Kind: InputCamera, Visible: true}
+	}
+	screen := func(id, owner string) layoutInput {
+		return layoutInput{ID: id, Owner: owner, Kind: InputScreen, Visible: true}
+	}
+	full := Rect{0, 0, 1280, 720}
+
+	t.Run("grid of cameras", func(t *testing.T) {
+		got := viewLayout([]layoutInput{cam("a", "pa"), cam("b", "pb")}, "", 1280, 720)
+		assert.Equal(t, map[string]Rect{"a": gridLayout(2, 1280, 720)[0], "b": gridLayout(2, 1280, 720)[1]}, got)
+	})
+	t.Run("excluded owner", func(t *testing.T) {
+		got := viewLayout([]layoutInput{cam("a", "poly"), cam("b", "web")}, "poly", 1280, 720)
+		assert.Equal(t, map[string]Rect{"b": full}, got, "the other camera fills the picture")
+		assert.Empty(t, viewLayout([]layoutInput{cam("a", "poly")}, "poly", 1280, 720), "nothing else: black")
+	})
+	t.Run("hidden input", func(t *testing.T) {
+		b := cam("b", "pb")
+		b.Visible = false
+		got := viewLayout([]layoutInput{cam("a", "pa"), b}, "", 1280, 720)
+		assert.Equal(t, map[string]Rect{"a": full}, got)
+	})
+	t.Run("screen share alone", func(t *testing.T) {
+		got := viewLayout([]layoutInput{cam("a", "pa"), screen("s", "pb"), cam("c", "pc")}, "pa", 1280, 720)
+		assert.Equal(t, map[string]Rect{"s": full}, got, "cameras are hidden while sharing")
+	})
+	t.Run("latest screen share wins", func(t *testing.T) {
+		got := viewLayout([]layoutInput{screen("s1", "pa"), screen("s2", "pb")}, "", 1280, 720)
+		assert.Equal(t, map[string]Rect{"s2": full}, got)
+	})
+	t.Run("hidden screen share", func(t *testing.T) {
+		s := screen("s", "pb")
+		s.Visible = false
+		got := viewLayout([]layoutInput{cam("a", "pa"), s}, "", 1280, 720)
+		assert.Equal(t, map[string]Rect{"a": full}, got, "the grid comes back")
+	})
+}
+
 func TestOutputSpecNormalize(t *testing.T) {
 	max := Config{Width: 1280, Height: 720}
 	s := OutputSpec{Width: 641, Height: 361, BitrateKbps: 900, PacketizationMode: 1}.normalize(max)

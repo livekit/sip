@@ -118,10 +118,19 @@ func (r *videoHubs) count() int {
 	return len(r.hubs)
 }
 
+// hubPub is the part of *lksdk.RemoteTrackPublication the hub keeps.
+type hubPub interface {
+	SID() string
+	SetVideoQuality(livekit.VideoQuality) error
+}
+
 // hubTrack is a room video track fed to the mixer.
 type hubTrack struct {
-	pub    *lksdk.RemoteTrackPublication
+	pub    hubPub
+	kind   videomix.InputKind
+	muted  bool
 	lastKF time.Time
+	pli    func() // asks the publisher for a keyframe; set once the track is fed
 }
 
 // videoHub composes one room's video: a hidden subscriber feeding a videomix.Mixer.
@@ -195,6 +204,12 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 			OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				h.trackPublished(pub)
 			},
+			OnTrackMuted: func(pub lksdk.TrackPublication, _ lksdk.Participant) {
+				h.trackMuted(pub.SID(), true)
+			},
+			OnTrackUnmuted: func(pub lksdk.TrackPublication, _ lksdk.Participant) {
+				h.trackMuted(pub.SID(), false)
+			},
 			OnTrackSubscribed: func(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				go h.feed(track, pub, rp)
 			},
@@ -220,22 +235,35 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 	return room, nil
 }
 
-// composableCodec returns the mixer codec of a room track, or "" if it is not composed.
-func composableCodec(kind lksdk.TrackKind, source livekit.TrackSource, mime string) videomix.Codec {
-	if kind != lksdk.TrackKindVideo || source != livekit.TrackSource_CAMERA {
-		return ""
+// composableCodec returns the mixer codec and kind of a room track. ok is false if it is not composed:
+// only camera and screen share video in H.264, VP8 or VP9 is.
+func composableCodec(kind lksdk.TrackKind, source livekit.TrackSource, mime string) (videomix.Codec, videomix.InputKind, bool) {
+	if kind != lksdk.TrackKindVideo {
+		return "", 0, false
+	}
+	var ik videomix.InputKind
+	switch source {
+	case livekit.TrackSource_CAMERA:
+		ik = videomix.InputCamera
+	case livekit.TrackSource_SCREEN_SHARE:
+		ik = videomix.InputScreen
+	default:
+		return "", 0, false
 	}
 	switch strings.ToLower(mime) {
 	case "video/h264":
-		return videomix.CodecH264
+		return videomix.CodecH264, ik, true
 	case "video/vp8":
-		return videomix.CodecVP8
+		return videomix.CodecVP8, ik, true
+	case "video/vp9":
+		return videomix.CodecVP9, ik, true
 	}
-	return ""
+	return "", 0, false
 }
 
 func (h *videoHub) trackPublished(pub *lksdk.RemoteTrackPublication) {
-	if composableCodec(pub.Kind(), pub.Source(), pub.MimeType()) == "" {
+	_, kind, ok := composableCodec(pub.Kind(), pub.Source(), pub.MimeType())
+	if !ok {
 		return
 	}
 	h.mu.Lock()
@@ -243,10 +271,28 @@ func (h *videoHub) trackPublished(pub *lksdk.RemoteTrackPublication) {
 		h.mu.Unlock()
 		return
 	}
-	h.tracks[pub.SID()] = &hubTrack{pub: pub}
+	h.tracks[pub.SID()] = &hubTrack{pub: pub, kind: kind, muted: pub.IsMuted()}
 	h.mu.Unlock()
 	if err := pub.SetSubscribed(true); err != nil {
 		h.log.Warnw("cannot subscribe to room video", err, "trackID", pub.SID())
+	}
+	h.updateQuality()
+}
+
+// trackMuted shows or hides a track when its publisher turns it off or on.
+func (h *videoHub) trackMuted(sid string, muted bool) {
+	h.mu.Lock()
+	t := h.tracks[sid]
+	if t == nil || t.muted == muted {
+		h.mu.Unlock()
+		return
+	}
+	t.muted = muted
+	pli := t.pli
+	h.mu.Unlock()
+	h.mixer.SetInputVisible(sid, !muted)
+	if !muted && pli != nil {
+		pli() // the decoder resumes at a keyframe
 	}
 	h.updateQuality()
 }
@@ -275,27 +321,56 @@ func gridQuality(n int) livekit.VideoQuality {
 	}
 }
 
+// trackQualities picks the simulcast layer of each track: a visible screen share is shown
+// alone at full size, hiding the cameras, which then only need their smallest layer.
+// Otherwise cameras get the layer for the grid size of the visible cameras.
+func trackQualities(tracks map[string]*hubTrack) map[string]livekit.VideoQuality {
+	sharing, cams := false, 0
+	for _, t := range tracks {
+		switch {
+		case t.muted:
+		case t.kind == videomix.InputScreen:
+			sharing = true
+		default:
+			cams++
+		}
+	}
+	camQ := gridQuality(cams)
+	if sharing {
+		camQ = livekit.VideoQuality_LOW
+	}
+	out := make(map[string]livekit.VideoQuality, len(tracks))
+	for sid, t := range tracks {
+		if t.kind == videomix.InputScreen {
+			out[sid] = livekit.VideoQuality_HIGH
+		} else {
+			out[sid] = camQ
+		}
+	}
+	return out
+}
+
 func (h *videoHub) updateQuality() {
 	h.mu.Lock()
-	q := gridQuality(len(h.tracks))
-	pubs := make([]*lksdk.RemoteTrackPublication, 0, len(h.tracks))
-	for _, t := range h.tracks {
-		pubs = append(pubs, t.pub)
+	qs := trackQualities(h.tracks)
+	pubs := make(map[string]hubPub, len(h.tracks))
+	for sid, t := range h.tracks {
+		pubs[sid] = t.pub
 	}
 	h.mu.Unlock()
-	for _, p := range pubs {
-		_ = p.SetVideoQuality(q)
+	for sid, p := range pubs {
+		_ = p.SetVideoQuality(qs[sid])
 	}
 }
 
 // feed decodes a subscribed room track into the mixer until the track ends.
 func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
-	codec := composableCodec(pub.Kind(), pub.Source(), track.Codec().MimeType)
-	if codec == "" {
+	codec, kind, ok := composableCodec(pub.Kind(), pub.Source(), track.Codec().MimeType)
+	if !ok {
 		return
 	}
 	sid := pub.SID()
-	in, err := h.mixer.AddInput(sid, codec)
+	in, err := h.mixer.AddInput(sid, videomix.InputInfo{Owner: rp.Identity(), Kind: kind, Codec: codec})
 	if err != nil {
 		h.log.Warnw("cannot compose room video", err, "trackID", sid)
 		return
@@ -312,6 +387,16 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		t.lastKF = now
 		h.mu.Unlock()
 		rp.WritePLI(ssrc)
+	}
+	h.mu.Lock()
+	muted := false
+	if t := h.tracks[sid]; t != nil {
+		t.pli = pli
+		muted = t.muted
+	}
+	h.mu.Unlock()
+	if muted {
+		h.mixer.SetInputVisible(sid, false)
 	}
 	pli() // the decoder starts at a keyframe
 

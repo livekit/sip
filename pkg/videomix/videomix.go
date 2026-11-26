@@ -15,9 +15,11 @@
 // Package videomix composes the video of a room into one picture for SIP endpoints, which
 // receive a single video stream.
 //
-// One Mixer serves every SIP call in a room on this node. Room tracks are decoded once each,
-// composed into a grid, and encoded once per output group: calls whose endpoints accept the
-// same resolution, bitrate and packetization mode share an encoder. Decoding, scaling,
+// One Mixer serves every SIP call in a room on this node. Room tracks are decoded once each
+// and composed into a grid, or a screen share alone, once per view: a view leaves out one
+// participant's tracks, so a SIP endpoint never sees its own camera. Each view is encoded
+// once per output group: calls whose endpoints accept the same resolution, bitrate and
+// packetization mode share an encoder. Decoding, scaling,
 // composition and encoding run inside GStreamer, so raw frames never cross into Go: only RTP
 // packets go in and encoded access units come out.
 //
@@ -45,7 +47,25 @@ type Codec string
 const (
 	CodecH264 Codec = "H264"
 	CodecVP8  Codec = "VP8"
+	CodecVP9  Codec = "VP9"
 )
+
+// InputKind is what a room track shows.
+type InputKind int
+
+const (
+	InputCamera InputKind = iota
+	InputScreen           // a screen share: while one is visible, it fills the picture alone
+)
+
+// InputInfo describes a room track fed to the mixer.
+type InputInfo struct {
+	// Owner is the identity of the participant that publishes the track. Outputs that
+	// exclude this identity never show it.
+	Owner string
+	Kind  InputKind
+	Codec Codec
+}
 
 // HWAccel selects hardware video acceleration.
 type HWAccel string
@@ -171,6 +191,42 @@ func gridLayout(n, w, h int) []Rect {
 	return out
 }
 
+// layoutInput is an input as the layout sees it.
+type layoutInput struct {
+	ID      string
+	Owner   string
+	Kind    InputKind
+	Visible bool
+}
+
+// viewLayout places the inputs of one view, given in the order they were added. Inputs that
+// are hidden, or owned by exclude, are left out. While a screen share is visible, the most
+// recently added one fills the picture alone; otherwise the cameras share a grid.
+// Inputs missing from the result are not shown.
+func viewLayout(inputs []layoutInput, exclude string, w, h int) map[string]Rect {
+	shown := make([]layoutInput, 0, len(inputs))
+	screen := ""
+	for _, in := range inputs {
+		if !in.Visible || (exclude != "" && in.Owner == exclude) {
+			continue
+		}
+		if in.Kind == InputScreen {
+			screen = in.ID
+			continue
+		}
+		shown = append(shown, in)
+	}
+	if screen != "" {
+		return map[string]Rect{screen: {0, 0, w, h}}
+	}
+	rects := gridLayout(len(shown), w, h)
+	out := make(map[string]Rect, len(shown))
+	for i, in := range shown {
+		out[in.ID] = rects[i]
+	}
+	return out
+}
+
 // Input receives the RTP packets of one room video track.
 type Input interface {
 	WriteRTP(p *rtp.Packet) error
@@ -187,14 +243,22 @@ type Output interface {
 }
 
 // Mixer composes room video for SIP calls.
+//
+// Each room track is decoded once. Outputs that exclude the same participant share a view
+// (one composed picture), and outputs of a view with equal specs share an encoder.
 type Mixer interface {
-	// AddInput adds a room track to the composition. id identifies it in RemoveInput.
-	AddInput(id string, codec Codec) (Input, error)
+	// AddInput adds a room track to the composition. id identifies it in SetInputVisible
+	// and RemoveInput. A new input is visible.
+	AddInput(id string, info InputInfo) (Input, error)
+	// SetInputVisible shows or hides an input, e.g. when its camera is turned off or on.
+	SetInputVisible(id string, visible bool)
 	RemoveInput(id string)
-	// AddOutput subscribes a call to the composed video. onPacket receives RTP packets with a
-	// continuous sequence and timeline; the caller rewrites SSRC and payload type.
-	AddOutput(spec OutputSpec, onPacket func(p *rtp.Packet)) (Output, error)
-	// Stats reports the current inputs and encoder groups.
+	// AddOutput subscribes a call to the composed video. The picture leaves out the inputs
+	// owned by exclude, typically the call's own participant ("" leaves out nothing).
+	// onPacket receives RTP packets with a continuous sequence and timeline; the caller
+	// rewrites SSRC and payload type.
+	AddOutput(spec OutputSpec, exclude string, onPacket func(p *rtp.Packet)) (Output, error)
+	// Stats reports the current inputs, views and encoder groups.
 	Stats() Stats
 	Close()
 }
@@ -202,6 +266,7 @@ type Mixer interface {
 // Stats describes a mixer's load.
 type Stats struct {
 	Inputs  int
+	Views   int
 	Groups  int
 	Outputs int
 }

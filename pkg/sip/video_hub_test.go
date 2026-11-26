@@ -27,6 +27,7 @@ import (
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	lksdk "github.com/livekit/server-sdk-go/v2"
 
 	"github.com/livekit/sip/pkg/config"
 	"github.com/livekit/sip/pkg/videomix"
@@ -34,11 +35,27 @@ import (
 
 type fakeMixer struct {
 	closed atomic.Bool
+
+	mu     sync.Mutex
+	hidden map[string]bool
 }
 
-func (m *fakeMixer) AddInput(string, videomix.Codec) (videomix.Input, error) { return nil, nil }
-func (m *fakeMixer) RemoveInput(string)                                     {}
-func (m *fakeMixer) AddOutput(spec videomix.OutputSpec, _ func(*rtp.Packet)) (videomix.Output, error) {
+func (m *fakeMixer) AddInput(string, videomix.InputInfo) (videomix.Input, error) { return nil, nil }
+func (m *fakeMixer) RemoveInput(string)                                          {}
+func (m *fakeMixer) SetInputVisible(id string, visible bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hidden == nil {
+		m.hidden = make(map[string]bool)
+	}
+	m.hidden[id] = !visible
+}
+func (m *fakeMixer) isHidden(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hidden[id]
+}
+func (m *fakeMixer) AddOutput(videomix.OutputSpec, string, func(*rtp.Packet)) (videomix.Output, error) {
 	return nil, nil
 }
 func (m *fakeMixer) Stats() videomix.Stats { return videomix.Stats{} }
@@ -90,7 +107,11 @@ func TestVideoHubsShareAndRelease(t *testing.T) {
 	assert.False(t, mixers[0].closed.Load(), "still used by the second call")
 	rel2()
 	assert.True(t, mixers[0].closed.Load(), "last call closes the hub")
-	require.Eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return rooms[0].disconnected.Load() || rooms[1].disconnected.Load() }, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return rooms[0].disconnected.Load() || rooms[1].disconnected.Load()
+	}, time.Second, 5*time.Millisecond)
 	assert.Equal(t, 1, hubs.count())
 
 	rel3()
@@ -177,4 +198,72 @@ func TestConnectCompositeWithoutGStreamer(t *testing.T) {
 	}
 	_, err := connectComposite(logger.NewTestLogger(t), nil, nil, nil)
 	assert.ErrorIs(t, err, videomix.ErrUnavailable, "callers fall back to forwarding")
+}
+
+func TestComposableCodec(t *testing.T) {
+	video := lksdk.TrackKindVideo
+	for _, c := range []struct {
+		source livekit.TrackSource
+		mime   string
+		codec  videomix.Codec
+		kind   videomix.InputKind
+	}{
+		{livekit.TrackSource_CAMERA, "video/H264", videomix.CodecH264, videomix.InputCamera},
+		{livekit.TrackSource_CAMERA, "video/VP8", videomix.CodecVP8, videomix.InputCamera},
+		{livekit.TrackSource_SCREEN_SHARE, "video/VP9", videomix.CodecVP9, videomix.InputScreen},
+		{livekit.TrackSource_SCREEN_SHARE, "video/h264", videomix.CodecH264, videomix.InputScreen},
+	} {
+		codec, kind, ok := composableCodec(video, c.source, c.mime)
+		assert.True(t, ok, c.mime)
+		assert.Equal(t, c.codec, codec)
+		assert.Equal(t, c.kind, kind)
+	}
+	_, _, ok := composableCodec(video, livekit.TrackSource_CAMERA, "video/AV1")
+	assert.False(t, ok, "no AV1 decoder")
+	_, _, ok = composableCodec(lksdk.TrackKindAudio, livekit.TrackSource_MICROPHONE, "audio/opus")
+	assert.False(t, ok)
+	_, _, ok = composableCodec(video, livekit.TrackSource_SCREEN_SHARE_AUDIO, "video/H264")
+	assert.False(t, ok)
+}
+
+func TestTrackQualities(t *testing.T) {
+	cam := func() *hubTrack { return &hubTrack{kind: videomix.InputCamera} }
+	tracks := map[string]*hubTrack{"a": cam(), "b": cam()}
+	assert.Equal(t, map[string]livekit.VideoQuality{"a": livekit.VideoQuality_MEDIUM, "b": livekit.VideoQuality_MEDIUM}, trackQualities(tracks))
+
+	tracks["b"].muted = true
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackQualities(tracks)["a"], "one camera on fills the picture")
+
+	tracks["s"] = &hubTrack{kind: videomix.InputScreen}
+	q := trackQualities(tracks)
+	assert.Equal(t, livekit.VideoQuality_HIGH, q["s"], "the share is shown full size")
+	assert.Equal(t, livekit.VideoQuality_LOW, q["a"], "cameras are hidden while sharing")
+
+	tracks["s"].muted = true
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackQualities(tracks)["a"], "a paused share does not hide cameras")
+}
+
+func TestVideoHubTrackMuted(t *testing.T) {
+	mixer := &fakeMixer{}
+	h := &videoHub{
+		log:    logger.NewTestLogger(t),
+		mixer:  mixer,
+		tracks: make(map[string]*hubTrack),
+		done:   make(chan struct{}),
+	}
+	pub := camera("TR_cam")
+	plis := 0
+	h.tracks["TR_cam"] = &hubTrack{pub: pub, kind: videomix.InputCamera, pli: func() { plis++ }}
+
+	h.trackMuted("TR_cam", true)
+	assert.True(t, mixer.isHidden("TR_cam"), "a camera turned off leaves the picture")
+	assert.Zero(t, plis)
+
+	h.trackMuted("TR_cam", false)
+	assert.False(t, mixer.isHidden("TR_cam"))
+	assert.Equal(t, 1, plis, "turned back on, it is decoded from a keyframe")
+	assert.Equal(t, livekit.VideoQuality_HIGH, pub.quality)
+
+	h.trackMuted("TR_unknown", true)
+	assert.False(t, mixer.isHidden("TR_unknown"))
 }

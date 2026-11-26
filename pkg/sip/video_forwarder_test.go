@@ -183,6 +183,7 @@ type fakeVideoPub struct {
 	sid    string
 	mime   string
 	source livekit.TrackSource
+	muted  bool
 
 	mu         sync.Mutex
 	subscribed bool
@@ -192,6 +193,7 @@ type fakeVideoPub struct {
 func (p *fakeVideoPub) SID() string                 { return p.sid }
 func (p *fakeVideoPub) MimeType() string            { return p.mime }
 func (p *fakeVideoPub) Source() livekit.TrackSource { return p.source }
+func (p *fakeVideoPub) IsMuted() bool               { return p.muted }
 
 func (p *fakeVideoPub) SetSubscribed(v bool) error {
 	p.mu.Lock()
@@ -219,7 +221,7 @@ func camera(sid string) *fakeVideoPub {
 
 func TestRoomVideoOutFollowsSpeaker(t *testing.T) {
 	out := &fakeVideoOut{}
-	vo := newRoomVideoOut(logger.NewTestLogger(t), out, livekit.VideoQuality_MEDIUM)
+	vo := newRoomVideoOut(logger.NewTestLogger(t), out, livekit.VideoQuality_MEDIUM, nil)
 	now := time.Unix(1000, 0)
 	vo.now = func() time.Time { return now }
 	vo.dwell = time.Hour // dwell is exercised separately; here switches are immediate when time moves on
@@ -288,7 +290,7 @@ func TestRoomVideoOutFollowsSpeaker(t *testing.T) {
 }
 
 func TestRoomVideoOutDwell(t *testing.T) {
-	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH)
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, nil)
 	vo.dwell = 500 * time.Millisecond
 	defer vo.close()
 
@@ -322,4 +324,145 @@ func TestVideoQualityFor(t *testing.T) {
 	assert.Equal(t, livekit.VideoQuality_MEDIUM, videoQualityFor(conf("42e01f", 0, 512_000)), "bandwidth-limited")
 	assert.Equal(t, livekit.VideoQuality_LOW, videoQualityFor(conf("42e00d", 0, 0)), "level 1.3 = CIF")
 	assert.Equal(t, livekit.VideoQuality_LOW, videoQualityFor(conf("42e01f", 0, 128_000)))
+}
+
+// fakeComposite stands in for the room's composed picture.
+type fakeComposite struct {
+	mu       sync.Mutex
+	starts   int
+	stops    int
+	onPacket func(*rtp.Packet)
+}
+
+func (c *fakeComposite) start(onPacket func(*rtp.Packet)) (func(), func(), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.starts++
+	c.onPacket = onPacket
+	return func() {}, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.stops++
+	}, nil
+}
+
+func (c *fakeComposite) counts() (starts, stops int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.starts, c.stops
+}
+
+// keyframe sends a composed keyframe, so a pending switch to the composite takes effect.
+func (c *fakeComposite) keyframe(seq uint16) {
+	c.mu.Lock()
+	fn := c.onPacket
+	c.mu.Unlock()
+	fn(vpkt(seq, uint32(seq)*3000, testKeyframe))
+}
+
+func pending(vo *roomVideoOut) string {
+	_, p := vo.fw.Current()
+	return p
+}
+
+func current(vo *roomVideoOut) string {
+	c, _ := vo.fw.Current()
+	return c
+}
+
+func TestRoomVideoOutCameraOffAndScreenShare(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, comp.start)
+	now := time.Unix(1000, 0)
+	vo.now = func() time.Time { return now }
+	vo.dwell = time.Hour
+	vo.linger = 50 * time.Millisecond
+	defer vo.close()
+
+	alice, bob := camera("TR_alice"), camera("TR_bob")
+	vo.addTrack(alice, "alice")
+	vo.addTrack(bob, "bob")
+	require.NoError(t, vo.fw.WriteRTP("TR_alice", vpkt(1, 0, testKeyframe)))
+	now = now.Add(2 * time.Hour)
+	vo.activeSpeakers([]string{"bob"})
+	require.NoError(t, vo.fw.WriteRTP("TR_bob", vpkt(1, 0, testKeyframe)))
+	require.Equal(t, "TR_bob", current(vo))
+
+	// Bob turns his camera off: alice, whose camera is on, is shown right away (no dwell).
+	vo.setMuted("TR_bob", true)
+	assert.Equal(t, "TR_alice", pending(vo))
+	assert.True(t, alice.isSubscribed())
+	require.NoError(t, vo.fw.WriteRTP("TR_alice", vpkt(2, 3000, testKeyframe)))
+	assert.Equal(t, "TR_alice", current(vo))
+
+	// Bob is still the latest speaker, but with his camera off he is not chosen.
+	vo.activeSpeakers([]string{"bob"})
+	assert.Equal(t, "TR_alice", current(vo))
+	assert.Empty(t, pending(vo))
+
+	// Every camera off: the composed picture (black) replaces the frozen camera.
+	vo.setMuted("TR_alice", true)
+	assert.Equal(t, compositeSourceID, pending(vo))
+	starts, _ := comp.counts()
+	assert.Equal(t, 1, starts)
+	comp.keyframe(1)
+	assert.Equal(t, compositeSourceID, current(vo))
+
+	// Alice turns her camera back on: shown again at once.
+	vo.setMuted("TR_alice", false)
+	assert.Equal(t, "TR_alice", pending(vo))
+	require.NoError(t, vo.fw.WriteRTP("TR_alice", vpkt(3, 6000, testKeyframe)))
+	assert.Equal(t, "TR_alice", current(vo))
+	require.Eventually(t, func() bool { _, stops := comp.counts(); return stops == 1 }, time.Second, 5*time.Millisecond,
+		"the composed picture stops after lingering unused")
+
+	// A screen share takes over immediately, through the composed picture.
+	share := &fakeVideoPub{sid: "TR_share", mime: "video/VP9", source: livekit.TrackSource_SCREEN_SHARE}
+	vo.addTrack(share, "bob")
+	assert.Equal(t, compositeSourceID, pending(vo))
+	assert.False(t, share.isSubscribed(), "the hub decodes the share, not the forwarder")
+	starts, _ = comp.counts()
+	assert.Equal(t, 2, starts)
+	comp.keyframe(2)
+	assert.Equal(t, compositeSourceID, current(vo))
+
+	// Speakers do not interrupt the share.
+	vo.setMuted("TR_bob", false)
+	vo.activeSpeakers([]string{"bob"})
+	assert.Equal(t, compositeSourceID, current(vo))
+	assert.Empty(t, pending(vo))
+
+	// The share stops: back to the speaker's camera.
+	vo.removeTrack("TR_share")
+	assert.Equal(t, "TR_bob", pending(vo))
+}
+
+func TestRoomVideoOutCameraOffWithoutComposition(t *testing.T) {
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, nil)
+	now := time.Unix(1000, 0)
+	vo.now = func() time.Time { return now }
+	vo.dwell = time.Hour
+	defer vo.close()
+
+	alice, bob := camera("TR_alice"), camera("TR_bob")
+	bob.muted = true // joined with the camera off
+	vo.addTrack(alice, "alice")
+	vo.addTrack(bob, "bob")
+	require.NoError(t, vo.fw.WriteRTP("TR_alice", vpkt(1, 0, testKeyframe)))
+	vo.activeSpeakers([]string{"bob"})
+	assert.Equal(t, "TR_alice", current(vo), "a speaker with the camera off is not shown")
+	assert.False(t, bob.isSubscribed())
+
+	now = now.Add(2 * time.Hour) // past the dwell time between two cameras that are on
+	vo.setMuted("TR_bob", false)
+	assert.Equal(t, "TR_bob", pending(vo), "turned on, the latest speaker is shown")
+
+	// All cameras off and nothing to compose: the last picture stays.
+	vo.setMuted("TR_alice", true)
+	vo.setMuted("TR_bob", true)
+	assert.Equal(t, "TR_bob", pending(vo))
+
+	share := &fakeVideoPub{sid: "TR_share", mime: "video/H264", source: livekit.TrackSource_SCREEN_SHARE}
+	vo.addTrack(share, "alice")
+	assert.False(t, share.isSubscribed(), "shares need composition")
 }

@@ -125,11 +125,20 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 // videoPublisher is a room that can publish SIP video and send room video to SIP. *Room implements it.
 type videoPublisher interface {
 	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
-	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality) *videoForwarder
+	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter) *videoForwarder
 	videoHubTarget() (videoHubTarget, bool)
+	// localIdentity is the call's participant identity: composed pictures sent to the call leave it out.
+	localIdentity() string
 }
 
 var _ videoPublisher = (*Room)(nil)
+
+func (r *Room) localIdentity() string {
+	if room := r.room.Load(); room != nil {
+		return room.LocalParticipant.Identity()
+	}
+	return ""
+}
 
 func (r *Room) videoHubTarget() (videoHubTarget, bool) {
 	t := r.hubTarget.Load()
@@ -226,20 +235,47 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 		}
 	}
 	quality := videoQualityFor(conf)
-	fw := pub.SetVideoOutput(v, quality)
+	var composite compositeStarter
+	if videomix.Available() {
+		// Screen shares, and rooms with no H.264 camera on, are sent composed.
+		composite = func(onPacket func(*rtp.Packet)) (func(), func(), error) {
+			out, release, err := subscribeComposite(log, v, pub, opts, onPacket)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out.RequestKeyframe, release, nil
+		}
+	}
+	fw := pub.SetVideoOutput(v, quality, composite)
 	v.OnKeyframeRequest(fw.RequestKeyframe)
-	log.Infow("forwarding room video to SIP", "quality", quality.String())
+	log.Infow("forwarding room video to SIP", "quality", quality.String(), "composite", composite != nil)
 	return nil
 }
 
 // connectComposite sends the room's composed video to the call, through the room's shared hub.
 func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions) (func(), error) {
+	out, release, err := subscribeComposite(log, v, pub, opts, func(p *rtp.Packet) {
+		_ = v.WriteRTP(&p.Header, p.Payload)
+	})
+	if err != nil {
+		return nil, err
+	}
+	v.OnKeyframeRequest(out.RequestKeyframe)
+	return func() {
+		v.OnKeyframeRequest(nil)
+		release()
+	}, nil
+}
+
+// subscribeComposite subscribes the call to the composed picture of its room's shared hub,
+// sized for the endpoint and leaving out the call's own video. release unsubscribes it.
+func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, onPacket func(*rtp.Packet)) (videomix.Output, func(), error) {
 	if !videomix.Available() {
-		return nil, videomix.ErrUnavailable
+		return nil, nil, videomix.ErrUnavailable
 	}
 	target, ok := pub.videoHubTarget()
 	if !ok {
-		return nil, errRoomClosed
+		return nil, nil, errRoomClosed
 	}
 	var mconf videomix.Config
 	maxKbps := defaultVideoBitrateKbps
@@ -249,30 +285,28 @@ func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *
 	}
 	hub, releaseHub, err := defaultVideoHubs.acquire(log, target, mconf)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	spec := compositeSpec(v.Config(), maxKbps)
-	out, err := hub.mixer.AddOutput(spec, func(p *rtp.Packet) {
-		_ = v.WriteRTP(&p.Header, p.Payload)
-	})
+	self := pub.localIdentity()
+	out, err := hub.mixer.AddOutput(spec, self, onPacket)
 	if err != nil {
 		releaseHub()
-		return nil, err
+		return nil, nil, err
 	}
-	v.OnKeyframeRequest(out.RequestKeyframe)
-	log.Infow("sending composed room video to SIP", "spec", out.Spec().String())
-	return func() {
-		v.OnKeyframeRequest(nil)
+	log.Infow("sending composed room video to SIP", "spec", out.Spec().String(), "exclude", self)
+	return out, func() {
 		out.Close()
 		releaseHub()
 	}, nil
 }
 
 // SetVideoOutput starts sending room video to the SIP endpoint through out, following the
-// active speaker. It returns the forwarder, whose RequestKeyframe should be called when the
+// active speaker; composite, if set, provides the composed picture for screen shares and for
+// rooms with no H.264 camera on. It returns the forwarder, whose RequestKeyframe should be called when the
 // SIP endpoint asks for a keyframe.
-func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality) *videoForwarder {
-	vo := newRoomVideoOut(r.log, out, quality)
+func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter) *videoForwarder {
+	vo := newRoomVideoOut(r.log, out, quality, composite)
 	if old := r.videoOut.Swap(vo); old != nil {
 		old.close()
 	}

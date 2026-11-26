@@ -513,6 +513,17 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 				}
 				r.subscribeTo(pub, rp)
 			},
+			// A camera turned off stays published but muted: the SIP endpoint is switched away from it.
+			OnTrackMuted: func(pub lksdk.TrackPublication, _ lksdk.Participant) {
+				if vo := r.videoOut.Load(); vo != nil {
+					vo.setMuted(pub.SID(), true)
+				}
+			},
+			OnTrackUnmuted: func(pub lksdk.TrackPublication, _ lksdk.Participant) {
+				if vo := r.videoOut.Load(); vo != nil {
+					vo.setMuted(pub.SID(), false)
+				}
+			},
 			OnTrackSubscribed: func(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				go func() {
 					subscribedAt := time.Now().UnixMilli()

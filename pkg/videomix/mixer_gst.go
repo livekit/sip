@@ -88,6 +88,11 @@ func pickDecoder(hw HWAccel, codec Codec) string {
 			return "vavp8dec"
 		}
 		return "vp8dec"
+	case CodecVP9:
+		if (hw == HWAccelAuto || hw == HWAccelVAAPI) && vaDevice() && elementsAvailable("vavp9dec") {
+			return "vavp9dec"
+		}
+		return "vp9dec"
 	default:
 		if (hw == HWAccelAuto || hw == HWAccelVAAPI) && vaDevice() && elementsAvailable("vah264dec") {
 			return "vah264dec"
@@ -131,20 +136,18 @@ type gstMixer struct {
 	conf     Config
 	log      logger.Logger
 	pipeline *gst.Pipeline
-	comp     *gst.Element
-	tee      *gst.Element
 
 	mu     sync.Mutex
 	inputs map[string]*gstInput
-	order  []string
-	groups map[OutputSpec]*gstGroup
+	order  []string            // input IDs in the order they were added
+	views  map[string]*gstView // by excluded identity
 	closed bool
 
 	busDone chan struct{}
 }
 
-// New creates a GStreamer mixer and starts its pipeline. The composed picture is black
-// until inputs are added.
+// New creates a GStreamer mixer and starts its pipeline. Views and inputs are added to the
+// running pipeline; a view's picture is black until inputs are added.
 func New(conf Config) (Mixer, error) {
 	conf.applyDefaults()
 	initGst()
@@ -152,53 +155,20 @@ func New(conf Config) (Mixer, error) {
 		conf:    conf,
 		log:     conf.Log.WithComponent("videomix"),
 		inputs:  make(map[string]*gstInput),
-		groups:  make(map[OutputSpec]*gstGroup),
+		views:   make(map[string]*gstView),
 		busDone: make(chan struct{}),
 	}
-	if err := m.build(); err != nil {
-		if m.pipeline != nil {
-			_ = m.pipeline.SetState(gst.StateNull)
-		}
+	var err error
+	m.pipeline, err = gst.NewPipeline("sip-videomix")
+	if err != nil {
+		return nil, err
+	}
+	if err := m.pipeline.SetState(gst.StatePlaying); err != nil {
+		_ = m.pipeline.SetState(gst.StateNull)
 		return nil, err
 	}
 	go m.watchBus()
 	return m, nil
-}
-
-func (m *gstMixer) build() error {
-	var err error
-	m.pipeline, err = gst.NewPipeline("sip-videomix")
-	if err != nil {
-		return err
-	}
-	rawCaps := fmt.Sprintf("video/x-raw,width=%d,height=%d,framerate=%d/1", m.conf.Width, m.conf.Height, m.conf.FPS)
-
-	// A live black background keeps the compositor producing frames when no input is active.
-	els, err := newElements("videotestsrc", "compositor", "tee")
-	if err != nil {
-		return err
-	}
-	bg, comp, tee := els[0], els[1], els[2]
-	bg.SetArg("pattern", "black")
-	_ = bg.SetProperty("is-live", true)
-	bgCaps, err := capsFilter(rawCaps)
-	if err != nil {
-		return err
-	}
-	comp.SetArg("background", "black")
-	outCaps, err := capsFilter(rawCaps)
-	if err != nil {
-		return err
-	}
-	_ = tee.SetProperty("allow-not-linked", true)
-	if err := m.pipeline.AddMany(bg, bgCaps, comp, outCaps, tee); err != nil {
-		return err
-	}
-	if err := gst.ElementLinkMany(bg, bgCaps, comp, outCaps, tee); err != nil {
-		return err
-	}
-	m.comp, m.tee = comp, tee
-	return m.pipeline.SetState(gst.StatePlaying)
 }
 
 func (m *gstMixer) watchBus() {
@@ -225,28 +195,203 @@ func (m *gstMixer) watchBus() {
 	}
 }
 
-// gstInput is one room track: appsrc ! rtpjitterbuffer ! depay ! [parse] ! decoder ! videoconvert ! queue ! compositor.
+// detachTimeout bounds how long teardown waits for a pad to go idle before stopping elements anyway.
+const detachTimeout = 2 * time.Second
+
+// waitThen runs fn on a new goroutine once wg is done, or after detachTimeout.
+// State changes cannot run on a streaming thread, so teardown always ends up here.
+func waitThen(wg *sync.WaitGroup, fn func()) {
+	go func() {
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(detachTimeout):
+		}
+		fn()
+	}()
+}
+
+func (m *gstMixer) stopElements(elems []*gst.Element) {
+	for _, e := range elems {
+		_ = e.SetState(gst.StateNull)
+	}
+	_ = m.pipeline.RemoveMany(elems...)
+}
+
+// gstView is one composed picture: black background + compositor ! tee, feeding encoder groups.
+// It shows every input except those owned by exclude.
+type gstView struct {
+	exclude string
+	elems   []*gst.Element
+	comp    *gst.Element
+	tee     *gst.Element
+	groups  map[OutputSpec]*gstGroup
+}
+
+// gstLink is one input's branch into one view: input tee ! queue ! compositor sink pad.
+type gstLink struct {
+	queue   *gst.Element
+	teePad  *gst.Pad // request pad on the input's tee
+	compPad *gst.Pad // request pad on the view's compositor
+}
+
+// gstInput is one room track, decoded once: appsrc ! rtpjitterbuffer ! depay ! [parse] ! decoder ! videoconvert ! tee,
+// with one link per view.
 type gstInput struct {
-	id    string
-	src   *app.Source
-	elems []*gst.Element
-	pad   *gst.Pad // compositor sink pad
+	id      string
+	info    InputInfo
+	visible bool // guarded by gstMixer.mu
+	src     *app.Source
+	elems   []*gst.Element
+	tee     *gst.Element
+	links   map[*gstView]*gstLink // guarded by gstMixer.mu
 
 	mu  sync.Mutex
 	buf []byte
 }
 
-func (m *gstMixer) AddInput(id string, codec Codec) (Input, error) {
-	dec := pickDecoder(m.conf.HWAccel, codec)
-	depay, encName := "rtph264depay", "H264"
-	var parse []string
-	if codec == CodecVP8 {
+func (m *gstMixer) newViewLocked(exclude string) (*gstView, error) {
+	rawCaps := fmt.Sprintf("video/x-raw,width=%d,height=%d,framerate=%d/1", m.conf.Width, m.conf.Height, m.conf.FPS)
+	// A live black background keeps the compositor producing frames when no input is shown.
+	els, err := newElements("videotestsrc", "compositor", "tee")
+	if err != nil {
+		return nil, err
+	}
+	bg, comp, tee := els[0], els[1], els[2]
+	bg.SetArg("pattern", "black")
+	_ = bg.SetProperty("is-live", true)
+	bgCaps, err := capsFilter(rawCaps)
+	if err != nil {
+		return nil, err
+	}
+	comp.SetArg("background", "black")
+	outCaps, err := capsFilter(rawCaps)
+	if err != nil {
+		return nil, err
+	}
+	_ = tee.SetProperty("allow-not-linked", true)
+	chain := []*gst.Element{bg, bgCaps, comp, outCaps, tee}
+	if err := m.pipeline.AddMany(chain...); err != nil {
+		return nil, err
+	}
+	if err := gst.ElementLinkMany(chain...); err != nil {
+		_ = m.pipeline.RemoveMany(chain...)
+		return nil, err
+	}
+	v := &gstView{exclude: exclude, elems: chain, comp: comp, tee: tee, groups: make(map[OutputSpec]*gstGroup)}
+	// Downstream first, so the source never pushes into an element that is not running yet.
+	for i := len(chain) - 1; i >= 0; i-- {
+		chain[i].SyncStateWithParent()
+	}
+	for _, id := range m.order {
+		if err := m.linkLocked(m.inputs[id], v); err != nil {
+			m.log.Warnw("cannot link video input to view", err, "id", id, "exclude", exclude)
+		}
+	}
+	m.views[exclude] = v
+	m.relayoutLocked()
+	m.log.Debugw("video mixer view added", "exclude", exclude)
+	return v, nil
+}
+
+// removeViewLocked tears a view down once its last encoder group is gone. The inputs stay:
+// each input tee pad is detached when idle, before the view's elements stop, so no input
+// ever pushes into a stopped branch.
+func (m *gstMixer) removeViewLocked(v *gstView) {
+	if m.views[v.exclude] != v {
+		return
+	}
+	delete(m.views, v.exclude)
+	elems := slices.Clone(v.elems)
+	var wg sync.WaitGroup
+	for _, in := range m.inputs {
+		link := in.links[v]
+		if link == nil {
+			continue
+		}
+		delete(in.links, v)
+		elems = append(elems, link.queue)
+		wg.Add(1)
+		tee := in.tee
+		link.teePad.AddProbe(gst.PadProbeTypeIdle, func(pad *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
+			if peer := pad.GetPeer(); peer != nil {
+				pad.Unlink(peer)
+			}
+			tee.ReleaseRequestPad(pad)
+			wg.Done()
+			return gst.PadProbeRemove
+		})
+	}
+	waitThen(&wg, func() { m.stopElements(elems) })
+	m.log.Debugw("video mixer view removed", "exclude", v.exclude)
+}
+
+// linkLocked adds an input's branch into a view: the compositor side is linked and running
+// before the input's tee starts feeding it.
+func (m *gstMixer) linkLocked(in *gstInput, v *gstView) error {
+	queue, err := gst.NewElement("queue")
+	if err != nil {
+		return err
+	}
+	_ = queue.SetProperty("max-size-buffers", uint(3))
+	queue.SetArg("leaky", "downstream")
+	if err := m.pipeline.Add(queue); err != nil {
+		return err
+	}
+	compPad := v.comp.GetRequestPad("sink_%u")
+	if compPad == nil {
+		_ = m.pipeline.Remove(queue)
+		return errors.New("cannot get compositor pad")
+	}
+	// Hidden until the layout places it; keep the source's aspect ratio inside its tile.
+	_ = compPad.SetProperty("alpha", float64(0))
+	compPad.SetArg("sizing-policy", "keep-aspect-ratio")
+	queueSrc := queue.GetStaticPad("src")
+	if r := queueSrc.Link(compPad); r != gst.PadLinkOK {
+		v.comp.ReleaseRequestPad(compPad)
+		_ = m.pipeline.Remove(queue)
+		return fmt.Errorf("cannot link input to compositor: %v", r)
+	}
+	m.guardTimestamps(in.id, queueSrc)
+	queue.SyncStateWithParent()
+	teePad := in.tee.GetRequestPad("src_%u")
+	if teePad == nil {
+		queueSrc.Unlink(compPad)
+		v.comp.ReleaseRequestPad(compPad)
+		_ = queue.SetState(gst.StateNull)
+		_ = m.pipeline.Remove(queue)
+		return errors.New("cannot get input tee pad")
+	}
+	if r := teePad.Link(queue.GetStaticPad("sink")); r != gst.PadLinkOK {
+		in.tee.ReleaseRequestPad(teePad)
+		queueSrc.Unlink(compPad)
+		v.comp.ReleaseRequestPad(compPad)
+		_ = queue.SetState(gst.StateNull)
+		_ = m.pipeline.Remove(queue)
+		return fmt.Errorf("cannot link input tee: %v", r)
+	}
+	in.links[v] = &gstLink{queue: queue, teePad: teePad, compPad: compPad}
+	return nil
+}
+
+func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
+	dec := pickDecoder(m.conf.HWAccel, info.Codec)
+	var (
+		depay, encName string
+		parse          []string
+	)
+	switch info.Codec {
+	case CodecVP8:
 		depay, encName = "rtpvp8depay", "VP8"
-	} else {
+	case CodecVP9:
+		depay, encName = "rtpvp9depay", "VP9"
+	default:
+		depay, encName = "rtph264depay", "H264"
 		parse = []string{"h264parse"}
 	}
-	if dec == "" || !elementsAvailable(depay) {
-		return nil, fmt.Errorf("no decoder for %s", codec)
+	if dec == "" || !elementsAvailable(dec, depay) {
+		return nil, fmt.Errorf("no decoder for %s", info.Codec)
 	}
 
 	src, err := app.NewAppSrc()
@@ -262,7 +407,7 @@ func (m *gstMixer) AddInput(id string, codec Codec) (Input, error) {
 	src.SetArg("leaky-type", "downstream")
 
 	names := append([]string{"rtpjitterbuffer", depay}, parse...)
-	names = append(names, dec, "videoconvert", "queue")
+	names = append(names, dec, "videoconvert", "tee")
 	els, err := newElements(names...)
 	if err != nil {
 		return nil, err
@@ -270,9 +415,8 @@ func (m *gstMixer) AddInput(id string, codec Codec) (Input, error) {
 	jb := els[0]
 	_ = jb.SetProperty("latency", uint(100))
 	_ = jb.SetProperty("drop-on-latency", true)
-	queue := els[len(els)-1]
-	_ = queue.SetProperty("max-size-buffers", uint(3))
-	queue.SetArg("leaky", "downstream")
+	tee := els[len(els)-1]
+	_ = tee.SetProperty("allow-not-linked", true)
 
 	chain := append([]*gst.Element{src.Element}, els...)
 	m.mu.Lock()
@@ -290,25 +434,19 @@ func (m *gstMixer) AddInput(id string, codec Codec) (Input, error) {
 		_ = m.pipeline.RemoveMany(chain...)
 		return nil, err
 	}
-	pad := m.comp.GetRequestPad("sink_%u")
-	if pad == nil {
-		_ = m.pipeline.RemoveMany(chain...)
-		return nil, errors.New("cannot get compositor pad")
+	in := &gstInput{id: id, info: info, visible: true, src: src, elems: chain, tee: tee, links: make(map[*gstView]*gstLink)}
+	for _, v := range m.views {
+		if err := m.linkLocked(in, v); err != nil {
+			m.log.Warnw("cannot link video input to view", err, "id", id, "exclude", v.exclude)
+		}
 	}
-	if r := queue.GetStaticPad("src").Link(pad); r != gst.PadLinkOK {
-		m.comp.ReleaseRequestPad(pad)
-		_ = m.pipeline.RemoveMany(chain...)
-		return nil, fmt.Errorf("cannot link input: %v", r)
+	for i := len(chain) - 1; i >= 0; i-- {
+		chain[i].SyncStateWithParent()
 	}
-	m.guardTimestamps(id, queue.GetStaticPad("src"))
-	for _, e := range chain {
-		e.SyncStateWithParent()
-	}
-	in := &gstInput{id: id, src: src, elems: chain, pad: pad}
 	m.inputs[id] = in
 	m.order = append(m.order, id)
 	m.relayoutLocked()
-	m.log.Debugw("video mixer input added", "id", id, "codec", codec, "decoder", dec)
+	m.log.Debugw("video mixer input added", "id", id, "owner", info.Owner, "kind", info.Kind, "codec", info.Codec, "decoder", dec)
 	return in, nil
 }
 
@@ -364,14 +502,26 @@ func (in *gstInput) WriteRTP(p *rtp.Packet) error {
 	return nil
 }
 
+func (m *gstMixer) SetInputVisible(id string, visible bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	in := m.inputs[id]
+	if in == nil || in.visible == visible {
+		return
+	}
+	in.visible = visible
+	m.relayoutLocked()
+	m.log.Debugw("video mixer input visibility", "id", id, "visible", visible)
+}
+
 func (m *gstMixer) RemoveInput(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.removeLocked(id)
 }
 
-// removeLocked detaches an input from the running pipeline. The queue's src pad is blocked
-// with an idle probe before unlinking, so no buffer is in flight to the compositor.
+// removeLocked detaches an input from the running pipeline. Each queue's src pad is unlinked
+// from its compositor when idle, so no buffer is in flight to a released compositor pad.
 func (m *gstMixer) removeLocked(id string) {
 	in := m.inputs[id]
 	if in == nil {
@@ -381,38 +531,58 @@ func (m *gstMixer) removeLocked(id string) {
 	m.order = slices.DeleteFunc(m.order, func(s string) bool { return s == id })
 	m.relayoutLocked()
 
-	queueSrc := in.elems[len(in.elems)-1].GetStaticPad("src")
-	comp, pipeline := m.comp, m.pipeline
-	queueSrc.AddProbe(gst.PadProbeTypeIdle, func(pad *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
-		pad.Unlink(in.pad)
-		comp.ReleaseRequestPad(in.pad)
-		// State changes cannot run on a streaming thread.
-		go func() {
-			for _, e := range in.elems {
-				_ = e.SetState(gst.StateNull)
-			}
-			_ = pipeline.RemoveMany(in.elems...)
-		}()
-		return gst.PadProbeRemove
-	})
+	elems := slices.Clone(in.elems)
+	var wg sync.WaitGroup
+	for v, link := range in.links {
+		elems = append(elems, link.queue)
+		wg.Add(1)
+		comp, compPad := v.comp, link.compPad
+		link.queue.GetStaticPad("src").AddProbe(gst.PadProbeTypeIdle, func(pad *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
+			pad.Unlink(compPad)
+			comp.ReleaseRequestPad(compPad)
+			wg.Done()
+			return gst.PadProbeRemove
+		})
+	}
+	in.links = nil
+	waitThen(&wg, func() { m.stopElements(elems) })
 	m.log.Debugw("video mixer input removed", "id", id)
 }
 
+// relayoutLocked places every input in every view.
 func (m *gstMixer) relayoutLocked() {
-	rects := gridLayout(len(m.order), m.conf.Width, m.conf.Height)
-	for i, id := range m.order {
-		r, pad := rects[i], m.inputs[id].pad
-		_ = pad.SetProperty("xpos", r.X)
-		_ = pad.SetProperty("ypos", r.Y)
-		_ = pad.SetProperty("width", r.W)
-		_ = pad.SetProperty("height", r.H)
-		_ = pad.SetProperty("zorder", uint(i+1))
+	inputs := make([]layoutInput, 0, len(m.order))
+	for _, id := range m.order {
+		in := m.inputs[id]
+		inputs = append(inputs, layoutInput{ID: id, Owner: in.info.Owner, Kind: in.info.Kind, Visible: in.visible})
+	}
+	for _, v := range m.views {
+		rects := viewLayout(inputs, v.exclude, m.conf.Width, m.conf.Height)
+		for i, id := range m.order {
+			link := m.inputs[id].links[v]
+			if link == nil {
+				continue
+			}
+			pad := link.compPad
+			r, shown := rects[id]
+			if !shown {
+				_ = pad.SetProperty("alpha", float64(0))
+				continue
+			}
+			_ = pad.SetProperty("xpos", r.X)
+			_ = pad.SetProperty("ypos", r.Y)
+			_ = pad.SetProperty("width", r.W)
+			_ = pad.SetProperty("height", r.H)
+			_ = pad.SetProperty("zorder", uint(i+1))
+			_ = pad.SetProperty("alpha", float64(1))
+		}
 	}
 }
 
-// gstGroup is one encoder branch: tee ! queue ! videoscale ! caps ! encoder ! caps ! h264parse ! caps ! appsink.
+// gstGroup is one encoder branch of a view: tee ! queue ! videoscale ! caps ! encoder ! caps ! h264parse ! caps ! appsink.
 type gstGroup struct {
 	m       *gstMixer
+	view    *gstView
 	spec    OutputSpec
 	encoder string
 	elems   []*gst.Element
@@ -428,21 +598,31 @@ type gstGroup struct {
 	frames  atomic.Uint64
 }
 
-func (m *gstMixer) AddOutput(spec OutputSpec, onPacket func(*rtp.Packet)) (Output, error) {
+func (m *gstMixer) AddOutput(spec OutputSpec, exclude string, onPacket func(*rtp.Packet)) (Output, error) {
 	spec = spec.normalize(m.conf)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New("mixer closed")
 	}
-	g := m.groups[spec]
-	if g == nil {
+	v := m.views[exclude]
+	if v == nil {
 		var err error
-		g, err = m.newGroupLocked(spec)
-		if err != nil {
+		if v, err = m.newViewLocked(exclude); err != nil {
 			return nil, err
 		}
-		m.groups[spec] = g
+	}
+	g := v.groups[spec]
+	if g == nil {
+		var err error
+		g, err = m.newGroupLocked(v, spec)
+		if err != nil {
+			if len(v.groups) == 0 {
+				m.removeViewLocked(v)
+			}
+			return nil, err
+		}
+		v.groups[spec] = g
 	}
 	id := g.nextSub.Add(1)
 	g.mu.Lock()
@@ -453,7 +633,7 @@ func (m *gstMixer) AddOutput(spec OutputSpec, onPacket func(*rtp.Packet)) (Outpu
 	return &gstOutput{g: g, id: id}, nil
 }
 
-func (m *gstMixer) newGroupLocked(spec OutputSpec) (*gstGroup, error) {
+func (m *gstMixer) newGroupLocked(v *gstView, spec OutputSpec) (*gstGroup, error) {
 	encName := pickEncoder(m.conf.HWAccel, spec.PacketizationMode)
 	if encName == "" {
 		return nil, errors.New("no H.264 encoder available")
@@ -511,6 +691,7 @@ func (m *gstMixer) newGroupLocked(spec OutputSpec) (*gstGroup, error) {
 
 	g := &gstGroup{
 		m:       m,
+		view:    v,
 		spec:    spec,
 		encoder: encName,
 		enc:     enc,
@@ -528,20 +709,20 @@ func (m *gstMixer) newGroupLocked(spec OutputSpec) (*gstGroup, error) {
 		_ = m.pipeline.RemoveMany(chain...)
 		return nil, err
 	}
-	g.teePad = m.tee.GetRequestPad("src_%u")
+	for i := len(chain) - 1; i >= 0; i-- {
+		chain[i].SyncStateWithParent()
+	}
+	g.teePad = v.tee.GetRequestPad("src_%u")
 	if g.teePad == nil {
-		_ = m.pipeline.RemoveMany(chain...)
+		m.stopElements(chain)
 		return nil, errors.New("cannot get tee pad")
 	}
 	if r := g.teePad.Link(queue.GetStaticPad("sink")); r != gst.PadLinkOK {
-		m.tee.ReleaseRequestPad(g.teePad)
-		_ = m.pipeline.RemoveMany(chain...)
+		v.tee.ReleaseRequestPad(g.teePad)
+		m.stopElements(chain)
 		return nil, fmt.Errorf("cannot link output group: %v", r)
 	}
-	for _, e := range chain {
-		e.SyncStateWithParent()
-	}
-	m.log.Infow("video mixer encoder started", "spec", spec.String(), "encoder", encName)
+	m.log.Infow("video mixer encoder started", "spec", spec.String(), "encoder", encName, "exclude", v.exclude)
 	return g, nil
 }
 
@@ -599,34 +780,36 @@ func (g *gstGroup) forceKeyframe(force bool) {
 	}
 }
 
-// removeSub drops a subscriber; the last one stops the group's encoder.
+// removeSub drops a subscriber; the last one stops the group's encoder, and the view's last
+// group stops the view.
 func (g *gstGroup) removeSub(id uint64) {
-	m := g.m
+	m, v := g.m, g.view
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g.mu.Lock()
 	delete(g.subs, id)
 	empty := len(g.subs) == 0
 	g.mu.Unlock()
-	if !empty || m.closed || m.groups[g.spec] != g {
+	if !empty || m.closed || v.groups[g.spec] != g {
 		return
 	}
-	delete(m.groups, g.spec)
-	tee, pipeline, teePad := m.tee, m.pipeline, g.teePad
-	teePad.AddProbe(gst.PadProbeTypeIdle, func(pad *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
+	delete(v.groups, g.spec)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	tee := v.tee
+	g.teePad.AddProbe(gst.PadProbeTypeIdle, func(pad *gst.Pad, _ *gst.PadProbeInfo) gst.PadProbeReturn {
 		if peer := pad.GetPeer(); peer != nil {
 			pad.Unlink(peer)
 		}
 		tee.ReleaseRequestPad(pad)
-		go func() {
-			for _, e := range g.elems {
-				_ = e.SetState(gst.StateNull)
-			}
-			_ = pipeline.RemoveMany(g.elems...)
-		}()
+		wg.Done()
 		return gst.PadProbeRemove
 	})
-	m.log.Infow("video mixer encoder stopped", "spec", g.spec.String(), "frames", g.frames.Load())
+	waitThen(&wg, func() { m.stopElements(g.elems) })
+	m.log.Infow("video mixer encoder stopped", "spec", g.spec.String(), "exclude", v.exclude, "frames", g.frames.Load())
+	if len(v.groups) == 0 {
+		m.removeViewLocked(v)
+	}
 }
 
 type gstOutput struct {
@@ -642,11 +825,14 @@ func (o *gstOutput) Close()           { o.once.Do(func() { o.g.removeSub(o.id) }
 func (m *gstMixer) Stats() Stats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st := Stats{Inputs: len(m.inputs), Groups: len(m.groups)}
-	for _, g := range m.groups {
-		g.mu.Lock()
-		st.Outputs += len(g.subs)
-		g.mu.Unlock()
+	st := Stats{Inputs: len(m.inputs), Views: len(m.views)}
+	for _, v := range m.views {
+		st.Groups += len(v.groups)
+		for _, g := range v.groups {
+			g.mu.Lock()
+			st.Outputs += len(g.subs)
+			g.mu.Unlock()
+		}
 	}
 	return st
 }
