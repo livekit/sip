@@ -21,8 +21,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/urfave/cli/v3"
+
+	sipgotransport "github.com/livekit/sipgo/transport"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -34,6 +37,7 @@ import (
 
 	"github.com/livekit/sip/pkg/config"
 	"github.com/livekit/sip/pkg/errors"
+	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/sealer"
 	"github.com/livekit/sip/pkg/service"
 	"github.com/livekit/sip/pkg/sip"
@@ -106,9 +110,31 @@ func runService(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if conf.Video.Enabled || conf.Registrar.Enabled {
+		// sipgo refuses UDP requests over 1300 bytes (RFC 3261 §18.1.1 says to switch to TCP).
+		// An INVITE offering video is larger, and an endpoint registered over UDP from behind
+		// NAT can only be reached over UDP: send it anyway and let IP fragmentation carry it,
+		// as SIP endpoints do with their own large offers.
+		sipgotransport.UDPMTUSize = 65507
+	}
+	var managerOpts []sip.CallManagerOption
+	if conf.Registrar.Enabled {
+		reg, err := registrar.New(conf.Registrar, conf.NodeID, conf.ApiSecret, registrar.NewRedisStore(rc), log)
+		if err != nil {
+			return err
+		}
+		managerOpts = append(managerOpts, sip.WithRegistrar(reg))
+		// Registered endpoints that keep a TCP/TLS connection open may only refresh their
+		// registration on it: do not drop it as idle before their registration expires.
+		idle := time.Duration(conf.Registrar.MaxExpires)*time.Second + time.Minute
+		if sipgotransport.TCPReadTimeout != 0 && sipgotransport.TCPReadTimeout < idle {
+			sipgotransport.TCPReadTimeout = idle
+		}
+		log.Infow("SIP registrar enabled", "domain", conf.Registrar.Domain, "aliases", conf.Registrar.Aliases, "authMode", conf.Registrar.Auth.Mode)
+	}
 	manager, err := sip.NewCallManager("", conf, log, mon, sealer, func(projectID string, _ *rpc.SIPCallObservability, _ *livekit.SIPCallInfo) sip.StateHandler {
 		return sip.NewRPCStateHandler(psrpcClient)
-	})
+	}, managerOpts...)
 	if err != nil {
 		return err
 	}

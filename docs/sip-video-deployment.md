@@ -17,7 +17,8 @@ Contents:
 9. [Hardware acceleration](#9-hardware-acceleration)
 10. [Sizing](#10-sizing)
 11. [Checking that it works](#11-checking-that-it-works)
-12. [Known limitations](#12-known-limitations)
+12. [SIP registrar and extension calls](#12-sip-registrar-and-extension-calls)
+13. [Known limitations](#13-known-limitations)
 
 ---
 
@@ -586,27 +587,129 @@ metrics yet; see the limitations below.
 
 ---
 
-## 12. Known limitations
+## 12. SIP registrar and extension calls
+
+The service can also be a SIP registrar. SIP endpoints (Poly, Cisco, softphones) register as extensions,
+for example `1001@crc.daakia.ai`, and call each other like on a PBX. The call runs through a LiveKit room, so
+WebRTC users can join it.
+
+### 12.1 What happens on a call
+
+- **Extension to extension:** when registered `1001` dials `1002`:
+  1. The INVITE is challenged (407) and authenticated as `1001`. The authenticated user is the caller ID; the
+     From header is not trusted.
+  2. `1001` joins the room `ext-1001` (`room_prefix` + the caller's extension) and hears ringing.
+  3. Every registered device of `1002` is dialed into the same room at once. The first to answer wins and the
+     others are cancelled.
+  4. `1001` gets 200 OK only when `1002` answers. If every device fails, `1001` gets 486 Busy Here (any device
+     busy or declined) or 480 Temporarily Unavailable.
+- **Hang-up:** like a phone call, when either side hangs up the other side is hung up too, unless someone
+  other than a SIP endpoint (a WebRTC user, an agent) is still in the room. Then the remaining participants
+  carry on.
+- **WebRTC users** join the call by joining the room, for example
+  `https://crc.daakia.ai:3443/rooms/ext-1001`. Video follows `video.layout` as for any call.
+- **Anything else:** a registered endpoint dialing a name that is not a registered extension (a meeting ID such
+  as `my-test-room`) takes the usual path: trunk match, then dispatch rules. An inbound trunk must match these
+  calls, as for any SIP call.
+- **Calls from elsewhere:** calls whose From host is not the registrar's domain or one of its aliases are not
+  affected: they take the trunk and dispatch path as before.
+
+### 12.2 Configuration
+
+```yaml
+registrar:
+  enabled: true
+  domain: crc.daakia.ai            # required: digest realm and AOR domain
+  aliases: [148.113.58.122]        # other hosts endpoints may use for the domain
+  default_expires: 3600            # seconds
+  min_expires: 60                  # shorter requests get 423 Interval Too Brief
+  max_expires: 3600
+  nat_max_expires: 120             # cap when the source address differs from the Contact
+  max_contacts: 5                  # devices per extension; the oldest is dropped
+  room_prefix: "ext-"
+  ringing_timeout: 45s             # how long the callee's devices ring
+  auth:
+    mode: accept_all               # see 12.3
+  nonce_ttl: 5m
+  failed_auth: {max: 10, window: 1m, ban: 10m}   # per source IP and per username
+```
+
+Endpoint settings: register to `crc.daakia.ai` (or the VM's IP) as user `1001`, with any password while
+`auth.mode` is `accept_all`. TLS on 5061 is recommended where endpoints support it, since digest over UDP
+shows usernames on the wire.
+
+### 12.3 Authentication
+
+- **`accept_all`** (default): every REGISTER is challenged (401) and every call from an endpoint (407), and
+  any credentials are accepted. The username becomes the extension. **Anyone can register any extension**:
+  use it only for testing, or behind a firewall.
+- **`http`** (planned): the registrar will ask an account service. The interface and its JSON contract are in
+  `pkg/registrar/auth.go`:
+  - Request: `{"username", "realm", "device_id", "source_ip", "user_agent", "method"}`.
+  - Response: `{"allowed", "extension", "display_name", "ha1_md5", "ha1_sha256"}`, or `"password"`.
+  - HA1 values let the service keep passwords out of the SIP nodes.
+- Digest offers MD5, then SHA-256 (RFC 8760), with `qop=auth`. Nonces are signed with a key derived from
+  `api_secret`, so any node can check them. Expired nonces get `stale=true`, and replayed nonce counts are
+  refused.
+- Repeated failures ban the source IP and the username for `failed_auth.ban`; they then get 403.
+
+### 12.4 Where registrations live
+
+Registrations are kept in the same Redis as LiveKit, under `sipreg:aor:<extension>@<domain>`:
+- each key is a hash of the extension's devices (bindings) as JSON;
+- each binding records its Contact, the address the REGISTER came from, the transport, the SIP node, its
+  expiry, the device's `+sip.instance`, and its User-Agent;
+- the key expires with its longest binding, so nothing needs cleaning up.
+
+To look at registrations:
+
+```bash
+docker exec -it livekit-redis-1 redis-cli --scan --pattern 'sipreg:aor:*'
+```
+
+```bash
+docker exec -it livekit-redis-1 redis-cli HGETALL sipreg:aor:1001@crc.daakia.ai
+```
+
+Losing them is harmless: endpoints register again within one registration period.
+
+### 12.5 NAT
+
+- Calls to an endpoint go to the address its REGISTER came from, not its Contact, which is often a private
+  address. Over TCP/TLS they reuse the endpoint's own connection.
+- An endpoint whose Contact differs from its source address is held to `nat_max_expires` (default 120 s), so
+  it re-registers often enough to keep its NAT binding open.
+- Idle TCP/TLS connections are kept for `max_expires` + 1 minute, so endpoints that refresh by re-registering
+  are not cut off.
+- INVITEs offering video are larger than 1300 bytes. Over UDP they are sent anyway and rely on IP
+  fragmentation, as endpoints do with their own offers.
+
+### 12.6 Registrar limitations
+
+- **One SIP node:** a device whose registration is held by another node is not rung. Bindings already record
+  their node, so routing between nodes can be added.
+- **RFC 5626 outbound is not offered:** we don't answer CRLF keepalives, so endpoints are not told to use
+  outbound flows; they keep their NAT binding alive by re-registering.
+- **Not included:** call waiting, voicemail, presence/BLF (SUBSCRIBE), transfers between extensions.
+- **Offline extensions:** with `accept_all`, an extension nobody has registered cannot be told apart from a
+  meeting ID, so calling it falls through to dispatch rules.
+
+---
+
+## 13. Known limitations
 
 These are not done yet, so plan around them:
 
-- **Not tested against real endpoints or a live LiveKit server.** Everything is covered by unit tests, loopback
-  tests over real UDP and SRTP, and GStreamer tests in Docker. The first real calls should be tested before a
-  production rollout:
-  - a softphone (Linphone, MicroSIP);
-  - a Cisco endpoint;
-  - a Poly endpoint;
-  - a LiveKit room with browsers publishing H.264.
-- **Presentation (BFCP, slides)** is declined. Screen shares in the room are not sent to SIP endpoints, and
-  endpoints' content shares don't reach the room.
+- **Tested with a Poly Studio X30** and browsers in LiveKit Meet. Cisco endpoints have not been tested yet.
+- **Presentation (BFCP, slides)** is declined. A screen share in the room replaces the main video sent to SIP
+  endpoints; endpoints' own content shares don't reach the room.
 - **Session timers (RFC 4028)** are not implemented. We never advertise them, which the RFC allows, and CUCM then
   doesn't require refreshes. `UPDATE` requests are not handled.
 - **Mid-call codec, crypto or rtcp-mux changes** in a re-INVITE are ignored; the original video stream continues.
   Direction (hold), destination and bandwidth changes are applied.
-- **Grid layout:**
-  - It is a plain grid: no active-speaker emphasis and no name labels.
-  - Each endpoint also sees its own camera in the grid, because the picture is shared by every call in the room.
-- **H.265 and VP8 to SIP:** SIP endpoints get H.264 only.
+- **Grid layout:** it is a plain grid, with no active-speaker emphasis and no name labels.
+- **Codecs:** SIP endpoints get H.264 only. Room cameras in VP8 or VP9 are transcoded; AV1 is not supported
+  (there is no AV1 RTP depayloader in the image).
 - **No video-specific Prometheus metrics yet**, for example forwarded packets, encoder groups or keyframe requests.
 - **Composite image size** is about 1.2 GB, mostly from the GStreamer plugin sets. It can be trimmed to the
   plugins actually used.

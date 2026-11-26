@@ -32,6 +32,7 @@ import (
 	"github.com/livekit/sipgo/transport"
 
 	"github.com/livekit/sip/pkg/config"
+	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/sealer"
 	"github.com/livekit/sip/pkg/stats"
 )
@@ -54,6 +55,7 @@ type CallManager interface {
 	HandleNotify(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 	HandleInfo(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 	HandleOptions(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
+	HandleRegister(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 	HandleNoRoute(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction)
 
 	// RPC Handlers
@@ -93,6 +95,9 @@ type callManager struct {
 	conf    *config.Config
 	sconf   *ServiceConfig
 
+	// registrar answers REGISTER and authenticates calls from registered endpoints; nil when off.
+	registrar *registrar.Registrar
+
 	cli *Client
 
 	res mediaRes
@@ -104,6 +109,15 @@ type callManager struct {
 var _ CallManager = (*callManager)(nil)
 
 type CallManagerOption func(s *callManager)
+
+// WithRegistrar makes the call manager a SIP registrar: it answers REGISTER, and calls from
+// registered endpoints to other registered endpoints ring them through a LiveKit room.
+func WithRegistrar(r *registrar.Registrar) CallManagerOption {
+	return func(s *callManager) {
+		s.registrar = r
+		registrarEnabled.Store(r != nil)
+	}
+}
 
 func WithGetRoom(fn GetRoomFunc) CallManagerOption {
 	return func(cm *callManager) {

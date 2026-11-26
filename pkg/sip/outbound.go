@@ -65,6 +65,9 @@ type sipOutboundConfig struct {
 	enabledFeatures []livekit.SIPFeature
 	featureFlags    map[string]string
 	mediaConfig     *sipMediaConfig
+	// destination, if set, is where requests are sent (ip:port), whatever the request URI says:
+	// the observed address of a registered endpoint behind NAT, whose Contact is private.
+	destination string
 }
 
 type outboundCall struct {
@@ -142,6 +145,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		call.cc.routeHeaders = conf.OutboundRouteHeaders
 	}
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
+	call.cc.fixedDest = sipConf.destination
 
 	call.mon = cm.mon.NewCall(stats.Outbound, sipConf.from.Address.Host, sipConf.to.Address.Host)
 	call.mon.SetProvider(providerLabel(state.Info().GetProviderInfo()))
@@ -707,7 +711,7 @@ var cancelResponseGrace = 5 * time.Second
 // watchCancelledInvite catches a 2xx racing with our CANCEL and ACKs+BYEs it so
 // the answered call is not orphaned. onAnswered, if set, is called with the 2xx.
 // It owns tx and terminates it when done.
-func watchCancelledInvite(log logger.Logger, cli SIPClient, getHeaders setHeadersFunc, req *sip.Request, tx sip.ClientTransaction, onAnswered func(*sip.Response)) {
+func watchCancelledInvite(log logger.Logger, cli SIPClient, getHeaders setHeadersFunc, req *sip.Request, pinnedDest string, tx sip.ClientTransaction, onAnswered func(*sip.Response)) {
 	defer tx.Terminate()
 	timer := time.NewTimer(cancelResponseGrace)
 	defer timer.Stop()
@@ -725,7 +729,7 @@ func watchCancelledInvite(log logger.Logger, cli SIPClient, getHeaders setHeader
 				if onAnswered != nil {
 					onAnswered(res)
 				}
-				applyInviteResponse(req, res) // route ACK/BYE to the answering Contact
+				applyInviteResponse(req, res, pinnedDest) // route ACK/BYE to the answering Contact
 				_ = cli.WriteRequest(sip.NewAckRequest(req, res, nil))
 				bye := sip.NewByeRequest(req, res, nil)
 				bye.AppendHeader(sip.NewHeader("User-Agent", "LiveKit"))
@@ -1001,6 +1005,8 @@ type sipOutbound struct {
 	contact      *sip.ContactHeader
 	routeHeaders []string
 	preferSRV    bool
+	// fixedDest, if set, is where every request of the dialog is sent (see sipOutboundConfig.destination).
+	fixedDest string
 
 	mu         sync.RWMutex
 	tag        RemoteTag
@@ -1158,6 +1164,9 @@ func (c *sipOutbound) Invite(ctx context.Context, user, pass string, headers map
 	}
 
 	dest := c.resolveDest(ctx, headers)
+	if c.fixedDest != "" {
+		dest = c.fixedDest
+	}
 
 authLoop:
 	for try := 0; ; try++ {
@@ -1246,7 +1255,7 @@ authLoop:
 		return nil, psrpc.NewErrorf(psrpc.Internal, "no tag in To header in INVITE response")
 	}
 
-	applyInviteResponse(req, resp)
+	applyInviteResponse(req, resp, c.fixedDest)
 	return c.inviteOk.Body(), nil
 }
 
@@ -1254,7 +1263,9 @@ authLoop:
 // it reach the answering party: recipient from Contact, route set from
 // Record-Route, and the cached destination flushed when either changed. We don't
 // plumb the request back to the caller, so we mutate it to update the route set.
-func applyInviteResponse(req *sip.Request, resp *sip.Response) {
+// A pinned destination (a registered endpoint's observed address) is kept unless the
+// answer adds a route set: the endpoint's Contact may be a private address.
+func applyInviteResponse(req *sip.Request, resp *sip.Response, pinnedDest string) {
 	flushDestinationCache := false
 	if cont := resp.Contact(); cont != nil {
 		newContact := cont.Address
@@ -1281,6 +1292,9 @@ func applyInviteResponse(req *sip.Request, resp *sip.Response) {
 
 	if flushDestinationCache {
 		req.MessageData.SetDestination("") // Undo destination fixing
+		if pinnedDest != "" && len(resp.GetHeaders("Record-Route")) == 0 {
+			req.SetDestination(pinnedDest)
+		}
 	}
 }
 
@@ -1435,7 +1449,7 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 		c.emitEvent(SignalingEvent{Type: EventCancelSent, Time: time.Now(), SIPMethod: string(sip.CANCEL), CSeq: cseq, Reason: cancelled})
 		// Cancelled: return now, but watch for a racing 2xx in the background.
 		handedOff = true
-		go watchCancelledInvite(c.log, c.cli.sipCli, c.getHeaders, req, tx, func(res *sip.Response) {
+		go watchCancelledInvite(c.log, c.cli.sipCli, c.getHeaders, req, c.fixedDest, tx, func(res *sip.Response) {
 			c.emitEvent(SignalingEvent{Type: EventLateAnswerReceived, Time: time.Now(), SIPMethod: string(sip.INVITE), StatusCode: int(res.StatusCode), CSeq: cseq})
 		})
 	}

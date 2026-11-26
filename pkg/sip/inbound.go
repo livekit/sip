@@ -69,7 +69,19 @@ const (
 	authChallengeTimeout       = 30 * time.Second
 )
 
-var allowHeader = sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, REFER, MESSAGE, OPTIONS, INFO, SUBSCRIBE")
+// The methods we handle when received. REFER is only sent, never accepted.
+var (
+	allowHeaderCalls     = sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, OPTIONS, INFO")
+	allowHeaderRegistrar = sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, OPTIONS, INFO, REGISTER")
+	registrarEnabled     atomic.Bool
+)
+
+func allowHeader() sip.Header {
+	if registrarEnabled.Load() {
+		return allowHeaderRegistrar
+	}
+	return allowHeaderCalls
+}
 
 var errNoACK = errors.New("no ACK received for 200 OK")
 
@@ -441,7 +453,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		cm.log.Warnw("invalid invite", err)
 		if !cm.conf.HideInboundPort {
 			r := newResponse(req, sip.StatusBadRequest, "", nil)
-			r.AppendHeader(sip.HeaderClone(allowHeader))
+			r.AppendHeader(sip.HeaderClone(allowHeader()))
 			_ = tx.Respond(r)
 		}
 		tx.Terminate()
@@ -565,6 +577,35 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 				Transport: SIPTransportFrom(Transport(h.Transport)),
 			})
 		}
+	}
+
+	// A call from an endpoint registered here: authenticate it as that endpoint, then route it.
+	// To a registered extension it rings that extension through a LiveKit room; anything else
+	// (a meeting) takes the usual trunk and dispatch rule path below.
+	var pbx *pbxCall
+	if cm.registrar != nil && cm.registrar.IsOurDomain(from.Host) {
+		caller, ok := cm.registrar.AuthenticateCall(ctx, req, tx)
+		if !ok {
+			rejectInvite(stats.ClientError("unauthorized"))
+			return psrpc.NewErrorf(psrpc.PermissionDenied, "registered endpoint not authenticated")
+		}
+		log = log.WithValues("callerExtension", caller.Extension)
+		cc.log = log
+		if bindings, err := cm.registrar.Lookup(ctx, to.User); err != nil {
+			log.Warnw("cannot look up extension", err, "extension", to.User)
+		} else if len(bindings) > 0 {
+			pbx = cm.newPBXCall(log, caller, to.User, bindings, req.Source(), string(cc.ID()))
+		}
+	}
+	if pbx != nil {
+		state = cm.newState(AuthInfo{Result: AuthAccept}, cc)
+		state.Flush()
+		cm.getCallInfo(cc.ID()).countInvite(log, req)
+		call = cm.newInboundCall(ctx, tid, log, cmon, cc, callInfo, state, nil)
+		call.pbx = pbx
+		cc.SetCall(call)
+		call.joinDur = joinDur
+		return call.handleInvite(call.ctx, req, "", cm.conf)
 	}
 
 	tauth := cmon.StageDurTimer("get-auth")
@@ -701,6 +742,18 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 }
 
 // TODO(alexfish): Move this into manager.go
+// HandleRegister answers REGISTER when the registrar is enabled; otherwise REGISTER is not
+// handled (405), as before.
+func (cm *callManager) HandleRegister(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction) {
+	if cm.registrar == nil {
+		cm.HandleNoRoute(log, req, tx)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cm.registrar.HandleRegister(ctx, req, tx)
+}
+
 func (cm *callManager) HandleOptions(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction) {
 	_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
 }
@@ -895,6 +948,7 @@ type inboundCall struct {
 	dtmf              chan dtmf.Event // buffered
 	endCall           chan EndCall    // buffered
 	lkRoom            RoomInterface   // LiveKit room; only active after correct pin is entered
+	pbx               *pbxCall        // set for an extension call between registered endpoints
 	callDur           func() time.Duration
 	joinDur           func() time.Duration
 	done              atomic.Bool
@@ -1026,13 +1080,23 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	// Send initial request. In the best case scenario, we will immediately get a room name to join.
 	// Otherwise, we could even learn that this number is not allowed and reject the call, or ask for pin if required.
 	tdisp := c.mon.StageDurTimer("eval-dispatch")
-	disp := c.cm.handler.DispatchCall(ctx, &CallInfo{
-		TrunkID:         trunkID,
-		Call:            c.call,
-		Pin:             "",
-		NoPin:           false,
-		ExtraAttributes: c.dispatchAttributes(time.Time{}),
-	})
+	var disp CallDispatch
+	if c.pbx != nil {
+		// An extension call between registered endpoints: dispatched here, not by LiveKit.
+		var err error
+		if disp, err = c.pbx.dispatch(); err != nil {
+			c.log().Errorw("cannot dispatch extension call", err)
+			disp = CallDispatch{Result: DispatchServiceUnavailable}
+		}
+	} else {
+		disp = c.cm.handler.DispatchCall(ctx, &CallInfo{
+			TrunkID:         trunkID,
+			Call:            c.call,
+			Pin:             "",
+			NoPin:           false,
+			ExtraAttributes: c.dispatchAttributes(time.Time{}),
+		})
+	}
 	dispDur := tdisp()
 	dispEv := lookupEvent(EventCallDispatched, time.Now(), dispDur, dispatchResultName(disp.Result))
 	dispEv.DispatchRuleID = disp.DispatchRuleID
@@ -1245,11 +1309,20 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	tsub()
 
 	if !pinPrompt {
-		c.log().Infow("Waiting for track subscription(s)")
-		// For dispatches without pin, we first wait for LK participant to become available,
-		// and also for at least one track subscription. In the meantime we keep ringing.
-		if ok, err := c.waitSubscribe(ctx, disp.RingingTimeout, timeoutStatus); !ok {
-			return err // already sent a response. Could be success if caller hung up
+		if c.pbx != nil {
+			// The callee's devices join the room before they ring, so the room cannot tell
+			// when they answer: ring until one of them does.
+			c.log().Infow("Ringing extension")
+			if ok, err := c.waitAnswer(ctx, disp.RingingTimeout, timeoutStatus); !ok {
+				return err // already sent a response. Could be success if caller hung up
+			}
+		} else {
+			c.log().Infow("Waiting for track subscription(s)")
+			// For dispatches without pin, we first wait for LK participant to become available,
+			// and also for at least one track subscription. In the meantime we keep ringing.
+			if ok, err := c.waitSubscribe(ctx, disp.RingingTimeout, timeoutStatus); !ok {
+				return err // already sent a response. Could be success if caller hung up
+			}
 		}
 		if ok, ackTimeout, err = c.acceptCallAndWaitForMedia(ctx, disp, sdpBody, mconf.MediaTimeout, expectingLateAnswer); !ok {
 			return err // already sent a response. Could be success if caller hung up
@@ -1759,6 +1832,9 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	ctx = context.WithoutCancel(ctx)
 	if !c.done.CompareAndSwap(false, true) {
 		return
+	}
+	if c.pbx != nil {
+		defer c.pbx.callerEnded()
 	}
 	defer c.mon.StageDurTimer("close")()
 	c.stats.Closed.Store(true)
@@ -2387,7 +2463,7 @@ func (c *sipInbound) respondWithData(status sip.StatusCode, reason string, conte
 	if typ := sip.ContentTypeHeader(contentType); typ != "" {
 		r.AppendHeader(&typ)
 	}
-	r.AppendHeader(sip.HeaderClone(allowHeader))
+	r.AppendHeader(sip.HeaderClone(allowHeader()))
 	r.AppendHeader(c.contact)
 	c.addExtraHeaders(r)
 	if err := c.inviteTx.Respond(r); err != nil {

@@ -341,8 +341,20 @@ func buildOutboundHeaders(req *rpc.InternalCreateSIPParticipantRequest, defaultH
 	return uri, from, to, nil
 }
 
+// outboundOptions are settings of calls started from this node rather than by LiveKit.
+type outboundOptions struct {
+	// destination, if set, is where the call's requests are sent (see sipOutboundConfig.destination).
+	destination string
+	// onCall, if set, receives the call as soon as it exists, before it is dialed.
+	onCall func(c *outboundCall)
+}
+
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.InternalCreateSIPParticipantRequest) (resp *rpc.InternalCreateSIPParticipantResponse, retErr error) {
+	return cm.createSIPParticipantWith(ctx, req, nil)
+}
+
+func (cm *callManager) createSIPParticipantWith(ctx context.Context, req *rpc.InternalCreateSIPParticipantRequest, opts *outboundOptions) (resp *rpc.InternalCreateSIPParticipantResponse, retErr error) {
 	if cm.mon.Health() != stats.HealthOK {
 		return nil, siperrors.ErrUnavailable
 	}
@@ -429,10 +441,16 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 		featureFlags:    req.FeatureFlags,
 		mediaConfig:     mconf,
 	}
+	if opts != nil {
+		sipConf.destination = opts.destination
+	}
 	log.Infow("Creating SIP participant")
 	call, err := cm.newCall(ctx, tid, cm.conf, log, LocalTag(req.SipCallId), roomConf, sipConf, state, req.ProjectId)
 	if err != nil {
 		return nil, err
+	}
+	if opts != nil && opts.onCall != nil {
+		opts.onCall(call)
 	}
 	deadline := time.Now().Add(call.sipConf.maxCallDuration)
 

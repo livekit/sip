@@ -160,6 +160,10 @@ type Config struct {
 	// Video configures SIP video. It is off by default; the "sip.video" feature flag overrides it per call.
 	Video VideoConfig `yaml:"video"`
 
+	// Registrar makes the service a SIP registrar: endpoints register as extensions and call each
+	// other through LiveKit rooms. It is off by default.
+	Registrar RegistrarConfig `yaml:"registrar"`
+
 	// Experimental, these option might go away without notice.
 	Experimental struct {
 		// InboundWaitACK forces SIP to wait for an ACK to 200 OK before proceeding with the call.
@@ -190,6 +194,101 @@ type VideoCompositeConfig struct {
 	FPS    int `yaml:"fps"`    // default 15
 	// HWAccel is "auto" (default), "vaapi", "nvenc" or "none".
 	HWAccel string `yaml:"hw_accel"`
+}
+
+// RegistrarConfig configures the SIP registrar.
+type RegistrarConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// Domain is the registrar's SIP domain: the digest realm and the host part of every AOR.
+	Domain string `yaml:"domain"`
+	// Aliases are other hosts (IPs, names) that address the same domain.
+	Aliases []string `yaml:"aliases"`
+
+	DefaultExpires int `yaml:"default_expires"` // seconds, default 3600
+	MinExpires     int `yaml:"min_expires"`     // default 60; shorter gets 423 Interval Too Brief
+	MaxExpires     int `yaml:"max_expires"`     // default 3600
+	// NATMaxExpires caps registrations whose source differs from their Contact, so the device
+	// refreshes often enough to keep its NAT binding open. Default 120.
+	NATMaxExpires int `yaml:"nat_max_expires"`
+	MaxContacts   int `yaml:"max_contacts"` // per AOR, default 5
+
+	// RoomPrefix names the room of an extension call: prefix + caller extension. Default "ext-".
+	RoomPrefix     string        `yaml:"room_prefix"`
+	RingingTimeout time.Duration `yaml:"ringing_timeout"` // default 45s
+
+	Auth       RegistrarAuthConfig `yaml:"auth"`
+	NonceTTL   time.Duration       `yaml:"nonce_ttl"` // default 5m
+	FailedAuth FailedAuthConfig    `yaml:"failed_auth"`
+}
+
+// RegistrarAuthConfig selects how registering devices are authenticated.
+type RegistrarAuthConfig struct {
+	// Mode is "accept_all" (default: challenge, then accept any credentials) or "http".
+	Mode    string        `yaml:"mode"`
+	URL     string        `yaml:"url"`     // for "http"
+	Timeout time.Duration `yaml:"timeout"` // for "http", default 3s
+}
+
+// FailedAuthConfig bans a source IP or username after repeated authentication failures.
+type FailedAuthConfig struct {
+	Max    int           `yaml:"max"`    // failures within Window, default 10
+	Window time.Duration `yaml:"window"` // default 1m
+	Ban    time.Duration `yaml:"ban"`    // default 10m
+}
+
+const (
+	RegistrarAuthAcceptAll = "accept_all"
+	RegistrarAuthHTTP      = "http"
+)
+
+func (r *RegistrarConfig) applyDefaults() error {
+	if !r.Enabled {
+		return nil
+	}
+	if r.Domain == "" {
+		return fmt.Errorf("registrar.domain is required when the registrar is enabled")
+	}
+	def := func(v *int, d int) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	defDur := func(v *time.Duration, d time.Duration) {
+		if *v <= 0 {
+			*v = d
+		}
+	}
+	def(&r.DefaultExpires, 3600)
+	def(&r.MinExpires, 60)
+	def(&r.MaxExpires, 3600)
+	def(&r.NATMaxExpires, 120)
+	def(&r.MaxContacts, 5)
+	if r.MaxExpires < r.MinExpires {
+		r.MaxExpires = r.MinExpires
+	}
+	r.DefaultExpires = min(max(r.DefaultExpires, r.MinExpires), r.MaxExpires)
+	r.NATMaxExpires = min(max(r.NATMaxExpires, r.MinExpires), r.MaxExpires)
+	if r.RoomPrefix == "" {
+		r.RoomPrefix = "ext-"
+	}
+	defDur(&r.RingingTimeout, 45*time.Second)
+	defDur(&r.NonceTTL, 5*time.Minute)
+	switch r.Auth.Mode {
+	case "":
+		r.Auth.Mode = RegistrarAuthAcceptAll
+	case RegistrarAuthAcceptAll:
+	case RegistrarAuthHTTP:
+		if r.Auth.URL == "" {
+			return fmt.Errorf("registrar.auth.url is required for auth mode %q", RegistrarAuthHTTP)
+		}
+	default:
+		return fmt.Errorf("unknown registrar.auth.mode %q", r.Auth.Mode)
+	}
+	defDur(&r.Auth.Timeout, 3*time.Second)
+	def(&r.FailedAuth.Max, 10)
+	defDur(&r.FailedAuth.Window, time.Minute)
+	defDur(&r.FailedAuth.Ban, 10*time.Minute)
+	return nil
 }
 
 func NewConfig(confString string) (*Config, error) {
@@ -260,6 +359,10 @@ func (c *Config) Init() error {
 
 	if c.MediaUseExternalIP && c.MediaNAT1To1IP != "" {
 		return fmt.Errorf("media_use_external_ip and media_nat_1_to_1_ip can not both be set")
+	}
+
+	if err := c.Registrar.applyDefaults(); err != nil {
+		return err
 	}
 
 	return nil
@@ -340,3 +443,6 @@ func GetLocalIP() (netip.Addr, error) {
 	}
 	return candidates[0].Addr, nil
 }
+
+// ApplyDefaultsForTest fills registrar defaults as Init would, without the rest of Init.
+func (r *RegistrarConfig) ApplyDefaultsForTest() error { return r.applyDefaults() }
