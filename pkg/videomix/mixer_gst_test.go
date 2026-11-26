@@ -178,9 +178,9 @@ func TestMixerComposesAndEncodes(t *testing.T) {
 
 	full := newDecoder(t, ctx)
 	small := newDecoder(t, ctx)
-	o1, err := m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 800, PacketizationMode: 1}, "", full.writeRTP)
+	o1, err := m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 800, PacketizationMode: 1}, View{}, full.writeRTP)
 	require.NoError(t, err)
-	o2, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 300, PacketizationMode: 1}, "", small.writeRTP)
+	o2, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 300, PacketizationMode: 1}, View{}, small.writeRTP)
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
@@ -199,7 +199,7 @@ func TestMixerComposesAndEncodes(t *testing.T) {
 
 	// A third call with the same capabilities shares the first encoder.
 	shared := newDecoder(t, ctx)
-	o3, err := m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 820, PacketizationMode: 1}, "", shared.writeRTP)
+	o3, err := m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 820, PacketizationMode: 1}, View{}, shared.writeRTP)
 	require.NoError(t, err)
 	assert.Equal(t, 2, m.Stats().Groups, "encode once per group")
 	require.Eventually(t, func() bool { f, _, _ := shared.stats(); return f >= 5 }, 10*time.Second, 50*time.Millisecond,
@@ -229,7 +229,7 @@ func TestMixerPacketizationMode0(t *testing.T) {
 	dec := newDecoder(t, ctx)
 	var mu sync.Mutex
 	var bad, total int
-	_, err = m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 1500, PacketizationMode: 0}, "", func(p *rtp.Packet) {
+	_, err = m.AddOutput(OutputSpec{Width: 640, Height: 360, BitrateKbps: 1500, PacketizationMode: 0}, View{}, func(p *rtp.Packet) {
 		mu.Lock()
 		total++
 		typ := p.Payload[0] & 0x1f
@@ -252,7 +252,7 @@ func TestMixerEmptyRoomSendsBlack(t *testing.T) {
 	defer cancel()
 	m := newTestMixer(t)
 	dec := newDecoder(t, ctx)
-	_, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 256, PacketizationMode: 1}, "", dec.writeRTP)
+	_, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 256, PacketizationMode: 1}, View{}, dec.writeRTP)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { f, _, _ := dec.stats(); return f >= 5 }, 10*time.Second, 50*time.Millisecond,
 		"the endpoint gets video even before anyone publishes")
@@ -277,13 +277,13 @@ func TestMixerViewLeavesOutOwner(t *testing.T) {
 
 	// The full view exists before the input; the other view is added to a running input.
 	all := newDecoder(t, ctx)
-	oAll, err := m.AddOutput(spec, "", all.writeRTP)
+	oAll, err := m.AddOutput(spec, View{}, all.writeRTP)
 	require.NoError(t, err)
 	in, err := m.AddInput("poly-cam", InputInfo{Owner: "poly", Codec: CodecH264})
 	require.NoError(t, err)
 	rtpSource(t, ctx, "white", 320, 180, func(p *rtp.Packet) { _ = in.WriteRTP(p) })
 	self := newDecoder(t, ctx)
-	oSelf, err := m.AddOutput(spec, "poly", self.writeRTP)
+	oSelf, err := m.AddOutput(spec, View{Exclude: "poly"}, self.writeRTP)
 	require.NoError(t, err)
 
 	lumaSettles(t, all, white, "the full view shows the camera")
@@ -312,7 +312,7 @@ func TestMixerScreenShareAndVisibility(t *testing.T) {
 	add("cam-a", "a", "white", InputCamera)
 	add("cam-b", "b", "black", InputCamera)
 	dec := newDecoder(t, ctx)
-	_, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 512, PacketizationMode: 1}, "", dec.writeRTP)
+	_, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 512, PacketizationMode: 1}, View{}, dec.writeRTP)
 	require.NoError(t, err)
 	lumaSettles(t, dec, mixed, "two cameras share a grid")
 
@@ -326,6 +326,22 @@ func TestMixerScreenShareAndVisibility(t *testing.T) {
 	lumaSettles(t, dec, black, "a camera turned off leaves the grid")
 	m.SetInputVisible("cam-a", true)
 	lumaSettles(t, dec, mixed, "turned back on, it returns")
+
+	// A solo view shows one camera full frame, whatever else is in the room.
+	solo := newDecoder(t, ctx)
+	oSolo, err := m.AddOutput(OutputSpec{Width: 320, Height: 180, BitrateKbps: 512, PacketizationMode: 1}, View{Solo: "cam-a"}, solo.writeRTP)
+	require.NoError(t, err)
+	lumaSettles(t, solo, white, "camera a alone, full frame")
+	m.SetInputVisible("cam-a", false)
+	m.SetInputVisible("screen-b", true)
+	lumaSettles(t, dec, white, "the grid view shows the share")
+	lumaSettles(t, solo, black, "the solo view ignores the share, and its camera is off")
+	m.SetInputVisible("cam-a", true)
+	m.SetInputVisible("screen-b", false)
+	lumaSettles(t, solo, white, "camera a is back")
+	assert.Equal(t, 2, m.Stats().Views)
+	oSolo.Close()
+	require.Eventually(t, func() bool { return m.Stats().Views == 1 }, 5*time.Second, 20*time.Millisecond)
 
 	m.RemoveInput("screen-b")
 	m.RemoveInput("cam-b")
@@ -388,7 +404,7 @@ func TestMixerCPU(t *testing.T) {
 				if len(outs)%2 == 1 {
 					spec = OutputSpec{Width: 320, Height: 180, BitrateKbps: 384, PacketizationMode: 1}
 				}
-				o, err := m.AddOutput(spec, "", func(*rtp.Packet) {})
+				o, err := m.AddOutput(spec, View{}, func(*rtp.Packet) {})
 				require.NoError(t, err)
 				outs = append(outs, o)
 			}

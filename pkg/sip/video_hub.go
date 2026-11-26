@@ -88,6 +88,7 @@ func (r *videoHubs) acquire(log logger.Logger, target videoHubTarget, mconf vide
 			target: target,
 			mixer:  mixer,
 			tracks: make(map[string]*hubTrack),
+			views:  make(map[videomix.View]int),
 			done:   make(chan struct{}),
 		}
 		r.hubs[key] = h
@@ -121,16 +122,19 @@ func (r *videoHubs) count() int {
 // hubPub is the part of *lksdk.RemoteTrackPublication the hub keeps.
 type hubPub interface {
 	SID() string
+	SetSubscribed(bool) error
 	SetVideoQuality(livekit.VideoQuality) error
 }
 
 // hubTrack is a room video track fed to the mixer.
 type hubTrack struct {
-	pub    hubPub
-	kind   videomix.InputKind
-	muted  bool
-	lastKF time.Time
-	pli    func() // asks the publisher for a keyframe; set once the track is fed
+	pub        hubPub
+	kind       videomix.InputKind
+	muted      bool
+	subscribed bool
+	lastKF     time.Time
+	pli        func() // asks the publisher for a keyframe; set while the track is fed
+	feedGen    int    // counts feeds, so a stale feed does not remove its successor's input
 }
 
 // videoHub composes one room's video: a hidden subscriber feeding a videomix.Mixer.
@@ -142,7 +146,8 @@ type videoHub struct {
 
 	mu     sync.Mutex
 	room   hubRoom
-	tracks map[string]*hubTrack // by track SID
+	tracks map[string]*hubTrack  // by track SID
+	views  map[videomix.View]int // outputs per view; they decide which tracks are subscribed
 	closed bool
 	done   chan struct{}
 }
@@ -216,9 +221,6 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 			OnTrackUnpublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				h.trackGone(pub.SID())
 			},
-			OnTrackUnsubscribed: func(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
-				h.trackGone(pub.SID())
-			},
 		},
 	}
 	room, err := lksdk.ConnectToRoomWithToken(h.target.WsURL, token, cb, lksdk.WithAutoSubscribe(false))
@@ -273,10 +275,7 @@ func (h *videoHub) trackPublished(pub *lksdk.RemoteTrackPublication) {
 	}
 	h.tracks[pub.SID()] = &hubTrack{pub: pub, kind: kind, muted: pub.IsMuted()}
 	h.mu.Unlock()
-	if err := pub.SetSubscribed(true); err != nil {
-		h.log.Warnw("cannot subscribe to room video", err, "trackID", pub.SID())
-	}
-	h.updateQuality()
+	h.refresh()
 }
 
 // trackMuted shows or hides a track when its publisher turns it off or on.
@@ -294,7 +293,7 @@ func (h *videoHub) trackMuted(sid string, muted bool) {
 	if !muted && pli != nil {
 		pli() // the decoder resumes at a keyframe
 	}
-	h.updateQuality()
+	h.refresh()
 }
 
 func (h *videoHub) trackGone(sid string) {
@@ -304,27 +303,59 @@ func (h *videoHub) trackGone(sid string) {
 	h.mu.Unlock()
 	if ok {
 		h.mixer.RemoveInput(sid)
-		h.updateQuality()
+		h.refresh()
 	}
 }
 
-// gridQuality picks the simulcast layer for n tiles in a grid: one tile fills the picture,
-// up to four share it at half size, more get quarter-size tiles.
-func gridQuality(n int) livekit.VideoQuality {
-	switch {
-	case n <= 1:
-		return livekit.VideoQuality_HIGH
-	case n <= 4:
-		return livekit.VideoQuality_MEDIUM
-	default:
-		return livekit.VideoQuality_LOW
+// addOutput subscribes a call to one of the hub's composed pictures. The hub decodes only the
+// tracks its views show: every track for a grid, one track for a solo view.
+func (h *videoHub) addOutput(spec videomix.OutputSpec, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, error) {
+	out, err := h.mixer.AddOutput(spec, view, onPacket)
+	if err != nil {
+		return nil, err
 	}
+	h.mu.Lock()
+	h.views[view]++
+	h.mu.Unlock()
+	h.refresh()
+	return &hubOutput{Output: out, h: h, view: view}, nil
 }
 
-// trackQualities picks the simulcast layer of each track: a visible screen share is shown
-// alone at full size, hiding the cameras, which then only need their smallest layer.
-// Otherwise cameras get the layer for the grid size of the visible cameras.
-func trackQualities(tracks map[string]*hubTrack) map[string]livekit.VideoQuality {
+type hubOutput struct {
+	videomix.Output
+	h    *videoHub
+	view videomix.View
+	once sync.Once
+}
+
+func (o *hubOutput) Close() {
+	o.once.Do(func() {
+		o.Output.Close()
+		h := o.h
+		h.mu.Lock()
+		if h.views[o.view]--; h.views[o.view] <= 0 {
+			delete(h.views, o.view)
+		}
+		h.mu.Unlock()
+		h.refresh()
+	})
+}
+
+// trackNeeds reports which tracks the views show, and their simulcast layers.
+// A grid (any view that is not solo) needs every track: a visible screen share is shown alone
+// at full size, hiding the cameras, which then only need their smallest layer; otherwise
+// cameras get the layer for the grid size of the visible cameras. A solo view needs its one
+// track at full size.
+func trackNeeds(tracks map[string]*hubTrack, views map[videomix.View]int) map[string]livekit.VideoQuality {
+	grid := false
+	solo := make(map[string]bool)
+	for v := range views {
+		if v.Solo != "" {
+			solo[v.Solo] = true
+		} else {
+			grid = true
+		}
+	}
 	sharing, cams := false, 0
 	for _, t := range tracks {
 		switch {
@@ -341,25 +372,61 @@ func trackQualities(tracks map[string]*hubTrack) map[string]livekit.VideoQuality
 	}
 	out := make(map[string]livekit.VideoQuality, len(tracks))
 	for sid, t := range tracks {
-		if t.kind == videomix.InputScreen {
+		switch {
+		case solo[sid], grid && t.kind == videomix.InputScreen:
 			out[sid] = livekit.VideoQuality_HIGH
-		} else {
+		case grid:
 			out[sid] = camQ
 		}
 	}
 	return out
 }
 
-func (h *videoHub) updateQuality() {
+// refresh subscribes to the tracks the views need, at the right layer, and unsubscribes the rest.
+func (h *videoHub) refresh() {
+	type change struct {
+		pub     hubPub
+		sub     bool // subscription changes
+		quality livekit.VideoQuality
+		need    bool
+	}
 	h.mu.Lock()
-	qs := trackQualities(h.tracks)
-	pubs := make(map[string]hubPub, len(h.tracks))
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	needs := trackNeeds(h.tracks, h.views)
+	changes := make([]change, 0, len(h.tracks))
 	for sid, t := range h.tracks {
-		pubs[sid] = t.pub
+		q, need := needs[sid]
+		c := change{pub: t.pub, quality: q, need: need, sub: need != t.subscribed}
+		t.subscribed = need
+		changes = append(changes, c)
 	}
 	h.mu.Unlock()
-	for sid, p := range pubs {
-		_ = p.SetVideoQuality(qs[sid])
+	for _, c := range changes {
+		if c.sub {
+			if err := c.pub.SetSubscribed(c.need); err != nil {
+				h.log.Warnw("cannot change room video subscription", err, "trackID", c.pub.SID(), "subscribe", c.need)
+				continue
+			}
+		}
+		if c.need {
+			_ = c.pub.SetVideoQuality(c.quality)
+		}
+	}
+}
+
+// gridQuality picks the simulcast layer for n tiles in a grid: one tile fills the picture,
+// up to four share it at half size, more get quarter-size tiles.
+func gridQuality(n int) livekit.VideoQuality {
+	switch {
+	case n <= 1:
+		return livekit.VideoQuality_HIGH
+	case n <= 4:
+		return livekit.VideoQuality_MEDIUM
+	default:
+		return livekit.VideoQuality_LOW
 	}
 }
 
@@ -389,15 +456,31 @@ func (h *videoHub) feed(track *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublica
 		rp.WritePLI(ssrc)
 	}
 	h.mu.Lock()
-	muted := false
+	muted, gen := false, 0
 	if t := h.tracks[sid]; t != nil {
 		t.pli = pli
 		muted = t.muted
+		t.feedGen++
+		gen = t.feedGen
 	}
 	h.mu.Unlock()
 	if muted {
 		h.mixer.SetInputVisible(sid, false)
 	}
+	// When the track is unsubscribed (no view shows it) the read fails: stop decoding it,
+	// unless a newer subscription already replaced this feed.
+	defer func() {
+		h.mu.Lock()
+		t := h.tracks[sid]
+		current := t != nil && t.feedGen == gen
+		if current {
+			t.pli = nil
+		}
+		h.mu.Unlock()
+		if current {
+			h.mixer.RemoveInput(sid)
+		}
+	}()
 	pli() // the decoder starts at a keyframe
 
 	buf := make([]byte, videoMaxPacket)

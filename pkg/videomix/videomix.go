@@ -191,6 +191,23 @@ func gridLayout(n, w, h int) []Rect {
 	return out
 }
 
+// View selects what a composed picture shows. Outputs with equal views share one composition.
+type View struct {
+	// Exclude leaves out the inputs owned by this identity, typically the SIP call's own
+	// participant. "" leaves out nothing.
+	Exclude string
+	// Solo, if set, shows only the input with this ID, full frame: one room track transcoded
+	// for an endpoint that cannot receive it as published. Exclude is then ignored.
+	Solo string
+}
+
+func (v View) String() string {
+	if v.Solo != "" {
+		return "solo:" + v.Solo
+	}
+	return "exclude:" + v.Exclude
+}
+
 // layoutInput is an input as the layout sees it.
 type layoutInput struct {
 	ID      string
@@ -199,11 +216,21 @@ type layoutInput struct {
 	Visible bool
 }
 
-// viewLayout places the inputs of one view, given in the order they were added. Inputs that
-// are hidden, or owned by exclude, are left out. While a screen share is visible, the most
-// recently added one fills the picture alone; otherwise the cameras share a grid.
+// viewLayout places the inputs of one view, given in the order they were added. A solo view
+// shows its one input full frame while it is visible. Otherwise inputs that are hidden, or
+// owned by the excluded identity, are left out; while a screen share is visible, the most
+// recently added one fills the picture alone, else the cameras share a grid.
 // Inputs missing from the result are not shown.
-func viewLayout(inputs []layoutInput, exclude string, w, h int) map[string]Rect {
+func viewLayout(inputs []layoutInput, view View, w, h int) map[string]Rect {
+	if view.Solo != "" {
+		for _, in := range inputs {
+			if in.ID == view.Solo && in.Visible {
+				return map[string]Rect{in.ID: {0, 0, w, h}}
+			}
+		}
+		return map[string]Rect{}
+	}
+	exclude := view.Exclude
 	shown := make([]layoutInput, 0, len(inputs))
 	screen := ""
 	for _, in := range inputs {
@@ -244,8 +271,8 @@ type Output interface {
 
 // Mixer composes room video for SIP calls.
 //
-// Each room track is decoded once. Outputs that exclude the same participant share a view
-// (one composed picture), and outputs of a view with equal specs share an encoder.
+// Each room track is decoded once. Outputs with the same View share one composed picture,
+// and outputs of a view with equal specs share an encoder.
 type Mixer interface {
 	// AddInput adds a room track to the composition. id identifies it in SetInputVisible
 	// and RemoveInput. A new input is visible.
@@ -253,11 +280,10 @@ type Mixer interface {
 	// SetInputVisible shows or hides an input, e.g. when its camera is turned off or on.
 	SetInputVisible(id string, visible bool)
 	RemoveInput(id string)
-	// AddOutput subscribes a call to the composed video. The picture leaves out the inputs
-	// owned by exclude, typically the call's own participant ("" leaves out nothing).
+	// AddOutput subscribes a call to a composed picture, as selected by view.
 	// onPacket receives RTP packets with a continuous sequence and timeline; the caller
 	// rewrites SSRC and payload type.
-	AddOutput(spec OutputSpec, exclude string, onPacket func(p *rtp.Packet)) (Output, error)
+	AddOutput(spec OutputSpec, view View, onPacket func(p *rtp.Packet)) (Output, error)
 	// Stats reports the current inputs, views and encoder groups.
 	Stats() Stats
 	Close()

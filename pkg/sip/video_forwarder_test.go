@@ -26,6 +26,8 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+
+	"github.com/livekit/sip/pkg/videomix"
 )
 
 type sentRTP struct {
@@ -326,24 +328,45 @@ func TestVideoQualityFor(t *testing.T) {
 	assert.Equal(t, livekit.VideoQuality_LOW, videoQualityFor(conf("42e01f", 0, 128_000)))
 }
 
-// fakeComposite stands in for the room's composed picture.
+// fakeComposite stands in for the room's composed pictures.
 type fakeComposite struct {
 	mu       sync.Mutex
 	starts   int
 	stops    int
-	onPacket func(*rtp.Packet)
+	running  map[videomix.View]bool
+	onPacket map[videomix.View]func(*rtp.Packet)
 }
 
-func (c *fakeComposite) start(onPacket func(*rtp.Packet)) (func(), func(), error) {
+func (c *fakeComposite) start(view videomix.View, onPacket func(*rtp.Packet)) (func(), func(), error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.running == nil {
+		c.running = make(map[videomix.View]bool)
+		c.onPacket = make(map[videomix.View]func(*rtp.Packet))
+	}
 	c.starts++
-	c.onPacket = onPacket
+	c.running[view] = true
+	c.onPacket[view] = onPacket
 	return func() {}, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.stops++
+		delete(c.running, view)
 	}, nil
+}
+
+func (c *fakeComposite) isRunning(view videomix.View) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.running[view]
+}
+
+// viewKeyframe sends a keyframe of one composed picture.
+func (c *fakeComposite) viewKeyframe(view videomix.View, seq uint16) {
+	c.mu.Lock()
+	fn := c.onPacket[view]
+	c.mu.Unlock()
+	fn(vpkt(seq, uint32(seq)*3000, testKeyframe))
 }
 
 func (c *fakeComposite) counts() (starts, stops int) {
@@ -352,13 +375,8 @@ func (c *fakeComposite) counts() (starts, stops int) {
 	return c.starts, c.stops
 }
 
-// keyframe sends a composed keyframe, so a pending switch to the composite takes effect.
-func (c *fakeComposite) keyframe(seq uint16) {
-	c.mu.Lock()
-	fn := c.onPacket
-	c.mu.Unlock()
-	fn(vpkt(seq, uint32(seq)*3000, testKeyframe))
-}
+// keyframe sends a keyframe of the room picture, so a pending switch to it takes effect.
+func (c *fakeComposite) keyframe(seq uint16) { c.viewKeyframe(videomix.View{}, seq) }
 
 func pending(vo *roomVideoOut) string {
 	_, p := vo.fw.Current()
@@ -465,4 +483,57 @@ func TestRoomVideoOutCameraOffWithoutComposition(t *testing.T) {
 	share := &fakeVideoPub{sid: "TR_share", mime: "video/H264", source: livekit.TrackSource_SCREEN_SHARE}
 	vo.addTrack(share, "alice")
 	assert.False(t, share.isSubscribed(), "shares need composition")
+}
+
+func TestRoomVideoOutTranscodesVP8Speaker(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, comp.start)
+	now := time.Unix(1000, 0)
+	vo.now = func() time.Time { return now }
+	vo.dwell = time.Hour
+	vo.linger = 50 * time.Millisecond
+	defer vo.close()
+
+	alice := camera("TR_alice")
+	carol := &fakeVideoPub{sid: "TR_carol", mime: "video/VP8", source: livekit.TrackSource_CAMERA}
+	dave := &fakeVideoPub{sid: "TR_dave", mime: "video/VP9", source: livekit.TrackSource_CAMERA}
+	vo.addTrack(alice, "alice")
+	vo.addTrack(carol, "carol")
+	vo.addTrack(dave, "dave")
+	require.NoError(t, vo.fw.WriteRTP("TR_alice", vpkt(1, 0, testKeyframe)))
+	require.Equal(t, "TR_alice", current(vo))
+
+	// Carol (VP8) speaks: her camera is shown transcoded, through a solo view.
+	now = now.Add(2 * time.Hour)
+	vo.activeSpeakers([]string{"carol"})
+	carolView := videomix.View{Solo: "TR_carol"}
+	assert.Equal(t, soloSourceID("TR_carol"), pending(vo))
+	assert.True(t, comp.isRunning(carolView))
+	assert.False(t, carol.isSubscribed(), "the hub decodes it, not the forwarder")
+	comp.viewKeyframe(carolView, 1)
+	assert.Equal(t, soloSourceID("TR_carol"), current(vo))
+	assert.False(t, alice.isSubscribed(), "the forwarded camera is released")
+
+	// Dave (VP9) speaks: another solo view; carol's lingers, then stops.
+	now = now.Add(2 * time.Hour)
+	vo.activeSpeakers([]string{"dave"})
+	daveView := videomix.View{Solo: "TR_dave"}
+	comp.viewKeyframe(daveView, 1)
+	assert.Equal(t, soloSourceID("TR_dave"), current(vo))
+	require.Eventually(t, func() bool { return !comp.isRunning(carolView) }, time.Second, 5*time.Millisecond)
+
+	// Back to alice (H.264): forwarded again, no transcoding.
+	now = now.Add(2 * time.Hour)
+	vo.activeSpeakers([]string{"alice"})
+	assert.Equal(t, "TR_alice", pending(vo))
+	require.NoError(t, vo.fw.WriteRTP("TR_alice", vpkt(2, 3000, testKeyframe)))
+	assert.Equal(t, "TR_alice", current(vo))
+	require.Eventually(t, func() bool { return !comp.isRunning(daveView) }, time.Second, 5*time.Millisecond)
+
+	// Dave turns his camera off while speaking: not chosen.
+	vo.setMuted("TR_dave", true)
+	now = now.Add(2 * time.Hour)
+	vo.activeSpeakers([]string{"dave"})
+	assert.Equal(t, "TR_alice", current(vo))
+	assert.Empty(t, pending(vo))
 }

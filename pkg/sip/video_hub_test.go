@@ -55,11 +55,17 @@ func (m *fakeMixer) isHidden(id string) bool {
 	defer m.mu.Unlock()
 	return m.hidden[id]
 }
-func (m *fakeMixer) AddOutput(videomix.OutputSpec, string, func(*rtp.Packet)) (videomix.Output, error) {
-	return nil, nil
+func (m *fakeMixer) AddOutput(videomix.OutputSpec, videomix.View, func(*rtp.Packet)) (videomix.Output, error) {
+	return fakeOutput{}, nil
 }
-func (m *fakeMixer) Stats() videomix.Stats { return videomix.Stats{} }
-func (m *fakeMixer) Close()                { m.closed.Store(true) }
+
+type fakeOutput struct{}
+
+func (fakeOutput) Spec() videomix.OutputSpec { return videomix.OutputSpec{} }
+func (fakeOutput) RequestKeyframe()          {}
+func (fakeOutput) Close()                    {}
+func (m *fakeMixer) Stats() videomix.Stats   { return videomix.Stats{} }
+func (m *fakeMixer) Close()                  { m.closed.Store(true) }
 
 type fakeHubRoom struct{ disconnected atomic.Bool }
 
@@ -226,21 +232,64 @@ func TestComposableCodec(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestTrackQualities(t *testing.T) {
+func TestTrackNeeds(t *testing.T) {
 	cam := func() *hubTrack { return &hubTrack{kind: videomix.InputCamera} }
 	tracks := map[string]*hubTrack{"a": cam(), "b": cam()}
-	assert.Equal(t, map[string]livekit.VideoQuality{"a": livekit.VideoQuality_MEDIUM, "b": livekit.VideoQuality_MEDIUM}, trackQualities(tracks))
+	grid := map[videomix.View]int{{Exclude: "poly"}: 1}
+
+	assert.Empty(t, trackNeeds(tracks, nil), "no view: nothing subscribed")
+	assert.Equal(t, map[string]livekit.VideoQuality{"a": livekit.VideoQuality_MEDIUM, "b": livekit.VideoQuality_MEDIUM}, trackNeeds(tracks, grid))
 
 	tracks["b"].muted = true
-	assert.Equal(t, livekit.VideoQuality_HIGH, trackQualities(tracks)["a"], "one camera on fills the picture")
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, grid)["a"], "one camera on fills the picture")
 
 	tracks["s"] = &hubTrack{kind: videomix.InputScreen}
-	q := trackQualities(tracks)
+	q := trackNeeds(tracks, grid)
 	assert.Equal(t, livekit.VideoQuality_HIGH, q["s"], "the share is shown full size")
 	assert.Equal(t, livekit.VideoQuality_LOW, q["a"], "cameras are hidden while sharing")
 
 	tracks["s"].muted = true
-	assert.Equal(t, livekit.VideoQuality_HIGH, trackQualities(tracks)["a"], "a paused share does not hide cameras")
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, grid)["a"], "a paused share does not hide cameras")
+
+	// A solo view needs only its track, at full size.
+	solo := map[videomix.View]int{{Solo: "b"}: 1}
+	assert.Equal(t, map[string]livekit.VideoQuality{"b": livekit.VideoQuality_HIGH}, trackNeeds(tracks, solo))
+	both := map[videomix.View]int{{Solo: "b"}: 1, {Exclude: "poly"}: 2}
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, both)["b"], "the larger need wins")
+	assert.Len(t, trackNeeds(tracks, both), 3)
+}
+
+func TestVideoHubSubscribesForViews(t *testing.T) {
+	mixer := &fakeMixer{}
+	h := &videoHub{
+		log:    logger.NewTestLogger(t),
+		mixer:  mixer,
+		tracks: make(map[string]*hubTrack),
+		views:  make(map[videomix.View]int),
+		done:   make(chan struct{}),
+	}
+	a, b := camera("TR_a"), camera("TR_b")
+	h.tracks["TR_a"] = &hubTrack{pub: a, kind: videomix.InputCamera}
+	h.tracks["TR_b"] = &hubTrack{pub: b, kind: videomix.InputCamera}
+	h.refresh()
+	assert.False(t, a.isSubscribed(), "nothing is decoded without an output")
+
+	solo, err := h.addOutput(videomix.OutputSpec{}, videomix.View{Solo: "TR_b"}, func(*rtp.Packet) {})
+	require.NoError(t, err)
+	assert.False(t, a.isSubscribed())
+	assert.True(t, b.isSubscribed(), "a solo view decodes only its camera")
+
+	grid, err := h.addOutput(videomix.OutputSpec{}, videomix.View{Exclude: "poly"}, func(*rtp.Packet) {})
+	require.NoError(t, err)
+	assert.True(t, a.isSubscribed(), "a grid decodes every camera")
+
+	grid.Close()
+	grid.Close() // idempotent
+	assert.False(t, a.isSubscribed())
+	assert.True(t, b.isSubscribed())
+	solo.Close()
+	assert.False(t, b.isSubscribed())
+	assert.Empty(t, h.views)
 }
 
 func TestVideoHubTrackMuted(t *testing.T) {
@@ -249,6 +298,7 @@ func TestVideoHubTrackMuted(t *testing.T) {
 		log:    logger.NewTestLogger(t),
 		mixer:  mixer,
 		tracks: make(map[string]*hubTrack),
+		views:  map[videomix.View]int{{}: 1},
 		done:   make(chan struct{}),
 	}
 	pub := camera("TR_cam")

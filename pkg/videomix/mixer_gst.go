@@ -139,8 +139,8 @@ type gstMixer struct {
 
 	mu     sync.Mutex
 	inputs map[string]*gstInput
-	order  []string            // input IDs in the order they were added
-	views  map[string]*gstView // by excluded identity
+	order  []string // input IDs in the order they were added
+	views  map[View]*gstView
 	closed bool
 
 	busDone chan struct{}
@@ -155,7 +155,7 @@ func New(conf Config) (Mixer, error) {
 		conf:    conf,
 		log:     conf.Log.WithComponent("videomix"),
 		inputs:  make(map[string]*gstInput),
-		views:   make(map[string]*gstView),
+		views:   make(map[View]*gstView),
 		busDone: make(chan struct{}),
 	}
 	var err error
@@ -220,13 +220,13 @@ func (m *gstMixer) stopElements(elems []*gst.Element) {
 }
 
 // gstView is one composed picture: black background + compositor ! tee, feeding encoder groups.
-// It shows every input except those owned by exclude.
+// What it shows is selected by view.
 type gstView struct {
-	exclude string
-	elems   []*gst.Element
-	comp    *gst.Element
-	tee     *gst.Element
-	groups  map[OutputSpec]*gstGroup
+	view   View
+	elems  []*gst.Element
+	comp   *gst.Element
+	tee    *gst.Element
+	groups map[OutputSpec]*gstGroup
 }
 
 // gstLink is one input's branch into one view: input tee ! queue ! compositor sink pad.
@@ -251,7 +251,7 @@ type gstInput struct {
 	buf []byte
 }
 
-func (m *gstMixer) newViewLocked(exclude string) (*gstView, error) {
+func (m *gstMixer) newViewLocked(view View) (*gstView, error) {
 	rawCaps := fmt.Sprintf("video/x-raw,width=%d,height=%d,framerate=%d/1", m.conf.Width, m.conf.Height, m.conf.FPS)
 	// A live black background keeps the compositor producing frames when no input is shown.
 	els, err := newElements("videotestsrc", "compositor", "tee")
@@ -279,19 +279,19 @@ func (m *gstMixer) newViewLocked(exclude string) (*gstView, error) {
 		_ = m.pipeline.RemoveMany(chain...)
 		return nil, err
 	}
-	v := &gstView{exclude: exclude, elems: chain, comp: comp, tee: tee, groups: make(map[OutputSpec]*gstGroup)}
+	v := &gstView{view: view, elems: chain, comp: comp, tee: tee, groups: make(map[OutputSpec]*gstGroup)}
 	// Downstream first, so the source never pushes into an element that is not running yet.
 	for i := len(chain) - 1; i >= 0; i-- {
 		chain[i].SyncStateWithParent()
 	}
 	for _, id := range m.order {
 		if err := m.linkLocked(m.inputs[id], v); err != nil {
-			m.log.Warnw("cannot link video input to view", err, "id", id, "exclude", exclude)
+			m.log.Warnw("cannot link video input to view", err, "id", id, "view", view.String())
 		}
 	}
-	m.views[exclude] = v
+	m.views[view] = v
 	m.relayoutLocked()
-	m.log.Debugw("video mixer view added", "exclude", exclude)
+	m.log.Debugw("video mixer view added", "view", view.String())
 	return v, nil
 }
 
@@ -299,10 +299,10 @@ func (m *gstMixer) newViewLocked(exclude string) (*gstView, error) {
 // each input tee pad is detached when idle, before the view's elements stop, so no input
 // ever pushes into a stopped branch.
 func (m *gstMixer) removeViewLocked(v *gstView) {
-	if m.views[v.exclude] != v {
+	if m.views[v.view] != v {
 		return
 	}
-	delete(m.views, v.exclude)
+	delete(m.views, v.view)
 	elems := slices.Clone(v.elems)
 	var wg sync.WaitGroup
 	for _, in := range m.inputs {
@@ -324,7 +324,7 @@ func (m *gstMixer) removeViewLocked(v *gstView) {
 		})
 	}
 	waitThen(&wg, func() { m.stopElements(elems) })
-	m.log.Debugw("video mixer view removed", "exclude", v.exclude)
+	m.log.Debugw("video mixer view removed", "view", v.view.String())
 }
 
 // linkLocked adds an input's branch into a view: the compositor side is linked and running
@@ -437,7 +437,7 @@ func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
 	in := &gstInput{id: id, info: info, visible: true, src: src, elems: chain, tee: tee, links: make(map[*gstView]*gstLink)}
 	for _, v := range m.views {
 		if err := m.linkLocked(in, v); err != nil {
-			m.log.Warnw("cannot link video input to view", err, "id", id, "exclude", v.exclude)
+			m.log.Warnw("cannot link video input to view", err, "id", id, "view", v.view.String())
 		}
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
@@ -557,7 +557,7 @@ func (m *gstMixer) relayoutLocked() {
 		inputs = append(inputs, layoutInput{ID: id, Owner: in.info.Owner, Kind: in.info.Kind, Visible: in.visible})
 	}
 	for _, v := range m.views {
-		rects := viewLayout(inputs, v.exclude, m.conf.Width, m.conf.Height)
+		rects := viewLayout(inputs, v.view, m.conf.Width, m.conf.Height)
 		for i, id := range m.order {
 			link := m.inputs[id].links[v]
 			if link == nil {
@@ -598,17 +598,17 @@ type gstGroup struct {
 	frames  atomic.Uint64
 }
 
-func (m *gstMixer) AddOutput(spec OutputSpec, exclude string, onPacket func(*rtp.Packet)) (Output, error) {
+func (m *gstMixer) AddOutput(spec OutputSpec, view View, onPacket func(*rtp.Packet)) (Output, error) {
 	spec = spec.normalize(m.conf)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New("mixer closed")
 	}
-	v := m.views[exclude]
+	v := m.views[view]
 	if v == nil {
 		var err error
-		if v, err = m.newViewLocked(exclude); err != nil {
+		if v, err = m.newViewLocked(view); err != nil {
 			return nil, err
 		}
 	}
@@ -722,7 +722,7 @@ func (m *gstMixer) newGroupLocked(v *gstView, spec OutputSpec) (*gstGroup, error
 		m.stopElements(chain)
 		return nil, fmt.Errorf("cannot link output group: %v", r)
 	}
-	m.log.Infow("video mixer encoder started", "spec", spec.String(), "encoder", encName, "exclude", v.exclude)
+	m.log.Infow("video mixer encoder started", "spec", spec.String(), "encoder", encName, "view", v.view.String())
 	return g, nil
 }
 
@@ -806,7 +806,7 @@ func (g *gstGroup) removeSub(id uint64) {
 		return gst.PadProbeRemove
 	})
 	waitThen(&wg, func() { m.stopElements(g.elems) })
-	m.log.Infow("video mixer encoder stopped", "spec", g.spec.String(), "exclude", v.exclude, "frames", g.frames.Load())
+	m.log.Infow("video mixer encoder stopped", "spec", g.spec.String(), "view", v.view.String(), "frames", g.frames.Load())
 	if len(v.groups) == 0 {
 		m.removeViewLocked(v)
 	}

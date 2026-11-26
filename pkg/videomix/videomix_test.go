@@ -67,32 +67,40 @@ func TestViewLayout(t *testing.T) {
 	full := Rect{0, 0, 1280, 720}
 
 	t.Run("grid of cameras", func(t *testing.T) {
-		got := viewLayout([]layoutInput{cam("a", "pa"), cam("b", "pb")}, "", 1280, 720)
+		got := viewLayout([]layoutInput{cam("a", "pa"), cam("b", "pb")}, View{}, 1280, 720)
 		assert.Equal(t, map[string]Rect{"a": gridLayout(2, 1280, 720)[0], "b": gridLayout(2, 1280, 720)[1]}, got)
 	})
 	t.Run("excluded owner", func(t *testing.T) {
-		got := viewLayout([]layoutInput{cam("a", "poly"), cam("b", "web")}, "poly", 1280, 720)
+		got := viewLayout([]layoutInput{cam("a", "poly"), cam("b", "web")}, View{Exclude: "poly"}, 1280, 720)
 		assert.Equal(t, map[string]Rect{"b": full}, got, "the other camera fills the picture")
-		assert.Empty(t, viewLayout([]layoutInput{cam("a", "poly")}, "poly", 1280, 720), "nothing else: black")
+		assert.Empty(t, viewLayout([]layoutInput{cam("a", "poly")}, View{Exclude: "poly"}, 1280, 720), "nothing else: black")
 	})
 	t.Run("hidden input", func(t *testing.T) {
 		b := cam("b", "pb")
 		b.Visible = false
-		got := viewLayout([]layoutInput{cam("a", "pa"), b}, "", 1280, 720)
+		got := viewLayout([]layoutInput{cam("a", "pa"), b}, View{}, 1280, 720)
 		assert.Equal(t, map[string]Rect{"a": full}, got)
 	})
 	t.Run("screen share alone", func(t *testing.T) {
-		got := viewLayout([]layoutInput{cam("a", "pa"), screen("s", "pb"), cam("c", "pc")}, "pa", 1280, 720)
+		got := viewLayout([]layoutInput{cam("a", "pa"), screen("s", "pb"), cam("c", "pc")}, View{Exclude: "pa"}, 1280, 720)
 		assert.Equal(t, map[string]Rect{"s": full}, got, "cameras are hidden while sharing")
 	})
 	t.Run("latest screen share wins", func(t *testing.T) {
-		got := viewLayout([]layoutInput{screen("s1", "pa"), screen("s2", "pb")}, "", 1280, 720)
+		got := viewLayout([]layoutInput{screen("s1", "pa"), screen("s2", "pb")}, View{}, 1280, 720)
 		assert.Equal(t, map[string]Rect{"s2": full}, got)
+	})
+	t.Run("solo", func(t *testing.T) {
+		inputs := []layoutInput{cam("a", "pa"), cam("b", "pb"), screen("s", "pc")}
+		got := viewLayout(inputs, View{Solo: "b", Exclude: "pb"}, 1280, 720)
+		assert.Equal(t, map[string]Rect{"b": full}, got, "only the solo input, even while sharing")
+		inputs[1].Visible = false
+		assert.Empty(t, viewLayout(inputs, View{Solo: "b"}, 1280, 720), "camera off: black")
+		assert.Empty(t, viewLayout(inputs, View{Solo: "gone"}, 1280, 720))
 	})
 	t.Run("hidden screen share", func(t *testing.T) {
 		s := screen("s", "pb")
 		s.Visible = false
-		got := viewLayout([]layoutInput{cam("a", "pa"), s}, "", 1280, 720)
+		got := viewLayout([]layoutInput{cam("a", "pa"), s}, View{}, 1280, 720)
 		assert.Equal(t, map[string]Rect{"a": full}, got, "the grid comes back")
 	})
 }

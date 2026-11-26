@@ -24,18 +24,41 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	lksdk "github.com/livekit/server-sdk-go/v2"
+
+	"github.com/livekit/sip/pkg/videomix"
 )
 
 // defaultSpeakerDwell is the minimum time between active-speaker switches, so short interjections
 // do not make the picture flap.
 const defaultSpeakerDwell = 2 * time.Second
 
-// compositeLinger is how long the composed picture stays subscribed after the forwarder switched
-// away from it, so cameras turned off and on, or a share stopped and restarted, do not churn it.
+// compositeLinger is how long a composed picture stays subscribed after the forwarder switched
+// away from it, so cameras turned off and on, a share stopped and restarted, or speakers taking
+// turns do not restart it each time.
 const compositeLinger = 30 * time.Second
 
-// compositeSourceID is the forwarder source of the composed picture, next to room track SIDs.
-const compositeSourceID = "\x00composite"
+// Forwarder sources of composed pictures, next to room track SIDs (which never start with NUL).
+const (
+	// compositeSourceID is the room without this call's own video: only the share while
+	// someone shares, else the cameras that are on, else black.
+	compositeSourceID = "\x00composite"
+	soloSourcePrefix  = "\x00solo:"
+)
+
+// soloSourceID is the forwarder source of one room camera, transcoded.
+func soloSourceID(sid string) string { return soloSourcePrefix + sid }
+
+func isComposedSource(id string) bool { return strings.HasPrefix(id, "\x00") }
+
+// composedView is the view a composed source shows. The starter fills in the call's identity
+// to leave out of a view that is not solo.
+func composedView(id string) videomix.View {
+	if sid, ok := strings.CutPrefix(id, soloSourcePrefix); ok {
+		return videomix.View{Solo: sid}
+	}
+	return videomix.View{}
+}
 
 // remoteVideoPub is the part of *lksdk.RemoteTrackPublication the video selector uses.
 type remoteVideoPub interface {
@@ -47,15 +70,23 @@ type remoteVideoPub interface {
 	SetVideoQuality(livekit.VideoQuality) error
 }
 
-// compositeStarter subscribes to the room's composed picture (which leaves out this call's own
-// video). Packets go to onPacket until stop is called.
-type compositeStarter func(onPacket func(*rtp.Packet)) (requestKeyframe func(), stop func(), err error)
+// compositeStarter subscribes to a composed picture of the room. A view that is not solo leaves
+// out this call's own video. Packets go to onPacket until stop is called.
+type compositeStarter func(view videomix.View, onPacket func(*rtp.Packet)) (requestKeyframe func(), stop func(), err error)
+
+// composedSub is a running subscription to a composed picture.
+type composedSub struct {
+	kf     func()
+	stop   func()
+	linger *time.Timer
+}
 
 type roomVideoTrack struct {
 	pub         remoteVideoPub
 	identity    string
 	source      livekit.TrackSource
 	forwardable bool // an H.264 camera, sent without transcoding
+	composable  bool // a camera the room compositor can decode (H.264, VP8, VP9)
 	muted       bool
 	subscribed  bool
 	pli         func() // asks the publisher for a keyframe; set once subscribed
@@ -63,11 +94,11 @@ type roomVideoTrack struct {
 
 // roomVideoOut chooses what the SIP endpoint sees and feeds it to the forwarder.
 //
-// It follows the active speaker among cameras that are on. Only cameras published in H.264 are
-// forwarded, since they need no transcoding; at most the current and the incoming one are
-// subscribed. When composition is available, the room's composed picture is shown instead
-// while someone shares their screen (it then shows only the share), and when no forwardable
-// camera is on (it then shows the other cameras, or black).
+// It follows the active speaker among cameras that are on. Cameras published in H.264 are
+// forwarded without transcoding; at most the current and the incoming one are subscribed.
+// When composition is available, a VP8 or VP9 camera is shown transcoded (a solo view of the
+// room compositor), and the room's composed picture is shown while someone shares their
+// screen (it then shows only the share) and when no camera is on (black).
 type roomVideoOut struct {
 	log     logger.Logger
 	fw      *videoForwarder
@@ -80,7 +111,7 @@ type roomVideoOut struct {
 	tracks   map[string]*roomVideoTrack // by track SID
 	order    []string                   // track SIDs in publish order
 	speakers []string                   // participant identities, most recent speaker first
-	target   string                     // track SID (or compositeSourceID) we want on screen
+	target   string                     // camera track SID, or compositeSourceID, we want on screen
 	switched time.Time                  // last time target changed
 	timer    *time.Timer
 	closed   bool
@@ -88,13 +119,11 @@ type roomVideoOut struct {
 	// They call back into roomVideoOut, so they must not run while mu is held.
 	post []func()
 
-	// The composed picture, used only when startComposite is set. compMu serializes starting
-	// and stopping it; the fields are guarded by mu.
+	// Composed pictures, used only when startComposite is set, by forwarder source ID.
+	// compMu serializes starting and stopping them; comps is guarded by mu.
 	startComposite compositeStarter
 	compMu         sync.Mutex
-	compKF         func()
-	compStop       func()
-	compTimer      *time.Timer
+	comps          map[string]*composedSub
 }
 
 // unlock releases mu, then runs the calls queued while it was held.
@@ -114,7 +143,8 @@ func (v *roomVideoOut) later(fn func()) {
 }
 
 // newRoomVideoOut creates the selector. composite may be nil when composition is unavailable:
-// screen shares are then not shown, and the last picture stays when no camera is on.
+// only H.264 cameras are then shown, screen shares are not, and the last picture stays when
+// no camera is on.
 func newRoomVideoOut(log logger.Logger, out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter) *roomVideoOut {
 	v := &roomVideoOut{
 		log:            log.WithComponent("video-out"),
@@ -123,6 +153,7 @@ func newRoomVideoOut(log logger.Logger, out videoRTPWriter, quality livekit.Vide
 		linger:         compositeLinger,
 		now:            time.Now,
 		tracks:         make(map[string]*roomVideoTrack),
+		comps:          make(map[string]*composedSub),
 		startComposite: composite,
 	}
 	v.fw = newVideoForwarder(out, v.requestKeyframe, v.onSwitched)
@@ -141,8 +172,10 @@ func (v *roomVideoOut) addTrack(pub remoteVideoPub, identity string) {
 		return
 	}
 	fwd := isForwardable(pub)
+	_, kind, composable := composableCodec(lksdk.TrackKindVideo, src, pub.MimeType())
+	composable = composable && kind == videomix.InputCamera
 	if !fwd {
-		v.log.Debugw("room video track is only shown composed",
+		v.log.Debugw("room video track is only shown transcoded",
 			"trackID", pub.SID(), "participant", identity, "mime", pub.MimeType(), "source", src.String())
 	}
 	v.mu.Lock()
@@ -151,7 +184,7 @@ func (v *roomVideoOut) addTrack(pub remoteVideoPub, identity string) {
 	if v.closed || v.tracks[sid] != nil {
 		return
 	}
-	v.tracks[sid] = &roomVideoTrack{pub: pub, identity: identity, source: src, forwardable: fwd, muted: pub.IsMuted()}
+	v.tracks[sid] = &roomVideoTrack{pub: pub, identity: identity, source: src, forwardable: fwd, composable: composable, muted: pub.IsMuted()}
 	v.order = append(v.order, sid)
 	v.selectLocked()
 }
@@ -218,19 +251,30 @@ func (v *roomVideoOut) activeSpeakers(identities []string) {
 	v.selectLocked()
 }
 
-// liveCameraLocked reports whether sid is a forwardable camera that is on.
+// liveCameraLocked reports whether sid is a camera that is on and can be shown: forwarded,
+// or transcoded when composition is available.
 func (v *roomVideoOut) liveCameraLocked(sid string) bool {
 	t := v.tracks[sid]
-	return t != nil && t.forwardable && !t.muted
+	return t != nil && !t.muted && (t.forwardable || (t.composable && v.startComposite != nil))
+}
+
+// sourceForLocked is the forwarder source that shows target: the camera itself when it can be
+// forwarded, else its solo view.
+func (v *roomVideoOut) sourceForLocked(target string) string {
+	if t := v.tracks[target]; t != nil && !t.forwardable {
+		return soloSourceID(target)
+	}
+	return target
 }
 
 // selectLocked decides what the endpoint should see:
 //   - while anyone shares their screen, the composed picture (it shows only the share);
 //   - else the camera of the most recent speaker that has one on;
 //   - else the current camera if still on, or the first camera that is on;
-//   - else the composed picture (other cameras, or black).
+//   - else the composed picture (black).
 //
-// Without composition, shares are ignored and the last picture stays when no camera is on.
+// H.264 cameras are forwarded, others transcoded. Without composition, only H.264 cameras are
+// shown, shares are ignored, and the last picture stays when no camera is on.
 // REQUIRES: v.mu held.
 func (v *roomVideoOut) selectLocked() {
 	if v.closed {
@@ -302,7 +346,7 @@ func (v *roomVideoOut) sharingLocked() bool {
 	return false
 }
 
-// cameraOfLocked returns the forwardable camera of a participant, if it is on.
+// cameraOfLocked returns the camera of a participant, if it is on and can be shown.
 func (v *roomVideoOut) cameraOfLocked(identity string) string {
 	for _, sid := range v.order {
 		if t := v.tracks[sid]; t.identity == identity && v.liveCameraLocked(sid) {
@@ -312,23 +356,32 @@ func (v *roomVideoOut) cameraOfLocked(identity string) string {
 	return ""
 }
 
-// switchLocked subscribes to the new source and points the forwarder at it.
+// switchLocked subscribes to what shows target and points the forwarder at it.
 // REQUIRES: v.mu held.
-func (v *roomVideoOut) switchLocked(sid string, now time.Time) {
-	v.target = sid
+func (v *roomVideoOut) switchLocked(target string, now time.Time) {
+	v.target = target
 	v.switched = now
-	if sid == compositeSourceID {
+	src := v.sourceForLocked(target)
+	if isComposedSource(src) {
+		identity := ""
+		if t := v.tracks[target]; t != nil {
+			identity = t.identity
+		}
 		v.later(func() {
-			if err := v.ensureComposite(); err != nil {
-				v.log.Warnw("cannot send composed room video to SIP", err)
+			if err := v.ensureComposite(src); err != nil {
+				v.log.Warnw("cannot send transcoded room video to SIP", err, "source", composedView(src).String())
 				return
 			}
-			v.log.Infow("switching SIP video to the composed picture")
-			v.fw.SetSource(compositeSourceID)
+			if identity != "" {
+				v.log.Infow("switching SIP video", "trackID", target, "participant", identity, "transcoded", true)
+			} else {
+				v.log.Infow("switching SIP video to the composed picture")
+			}
+			v.fw.SetSource(src)
 		})
 		return
 	}
-	t := v.tracks[sid]
+	t := v.tracks[target]
 	if t == nil {
 		return
 	}
@@ -338,34 +391,34 @@ func (v *roomVideoOut) switchLocked(sid string, now time.Time) {
 	v.later(func() {
 		if subscribe {
 			if err := pub.SetSubscribed(true); err != nil {
-				v.log.Warnw("cannot subscribe to room video", err, "trackID", sid)
+				v.log.Warnw("cannot subscribe to room video", err, "trackID", target)
 				return
 			}
 		}
 		if err := pub.SetVideoQuality(quality); err != nil {
-			v.log.Debugw("cannot set video quality", "trackID", sid, "error", err)
+			v.log.Debugw("cannot set video quality", "trackID", target, "error", err)
 		}
-		v.log.Infow("switching SIP video", "trackID", sid, "participant", identity)
-		v.fw.SetSource(sid)
+		v.log.Infow("switching SIP video", "trackID", target, "participant", identity)
+		v.fw.SetSource(target)
 	})
 }
 
-// ensureComposite starts the composed picture if it is not running, and cancels a pending stop.
-func (v *roomVideoOut) ensureComposite() error {
+// ensureComposite starts a composed picture if it is not running, and cancels a pending stop.
+func (v *roomVideoOut) ensureComposite(src string) error {
 	v.compMu.Lock()
 	defer v.compMu.Unlock()
 	v.mu.Lock()
-	if v.compTimer != nil {
-		v.compTimer.Stop()
-		v.compTimer = nil
+	c, closed := v.comps[src], v.closed
+	if c != nil && c.linger != nil {
+		c.linger.Stop()
+		c.linger = nil
 	}
-	running, closed := v.compStop != nil, v.closed
 	v.mu.Unlock()
-	if running || closed {
+	if c != nil || closed {
 		return nil
 	}
-	kf, stop, err := v.startComposite(func(p *rtp.Packet) {
-		_ = v.fw.WriteRTP(compositeSourceID, p)
+	kf, stop, err := v.startComposite(composedView(src), func(p *rtp.Packet) {
+		_ = v.fw.WriteRTP(src, p)
 	})
 	if err != nil {
 		return err
@@ -376,37 +429,40 @@ func (v *roomVideoOut) ensureComposite() error {
 		stop()
 		return nil
 	}
-	v.compKF, v.compStop = kf, stop
+	v.comps[src] = &composedSub{kf: kf, stop: stop}
 	v.mu.Unlock()
 	return nil
 }
 
-// lingerCompositeLocked stops the composed picture after the linger time, unless it is shown again.
+// lingerLocked stops a composed picture after the linger time, unless it is shown again.
 // REQUIRES: v.mu held.
-func (v *roomVideoOut) lingerCompositeLocked() {
-	if v.compStop == nil || v.compTimer != nil {
+func (v *roomVideoOut) lingerLocked(src string) {
+	c := v.comps[src]
+	if c == nil || c.linger != nil {
 		return
 	}
-	v.compTimer = time.AfterFunc(v.linger, v.stopCompositeIfUnused)
+	c.linger = time.AfterFunc(v.linger, func() { v.stopCompositeIfUnused(src) })
 }
 
-func (v *roomVideoOut) stopCompositeIfUnused() {
+func (v *roomVideoOut) stopCompositeIfUnused(src string) {
 	v.compMu.Lock()
 	defer v.compMu.Unlock()
 	v.mu.Lock()
-	v.compTimer = nil
-	cur, pending := v.fw.Current()
-	if v.target == compositeSourceID || cur == compositeSourceID || pending == compositeSourceID {
+	c := v.comps[src]
+	if c == nil {
 		v.mu.Unlock()
 		return
 	}
-	stop := v.compStop
-	v.compStop, v.compKF = nil, nil
-	v.mu.Unlock()
-	if stop != nil {
-		stop()
-		v.log.Debugw("stopped composed room video")
+	c.linger = nil
+	cur, pending := v.fw.Current()
+	if v.sourceForLocked(v.target) == src || cur == src || pending == src {
+		v.mu.Unlock()
+		return
 	}
+	delete(v.comps, src)
+	v.mu.Unlock()
+	c.stop()
+	v.log.Debugw("stopped transcoded room video", "source", composedView(src).String())
 }
 
 // onSwitched runs when the forwarder starts sending a new source: the previous one is no longer needed.
@@ -416,9 +472,9 @@ func (v *roomVideoOut) onSwitched(prev, cur string) {
 	}
 	v.mu.Lock()
 	defer v.unlock()
-	if prev == compositeSourceID {
-		if v.target != compositeSourceID {
-			v.lingerCompositeLocked()
+	if isComposedSource(prev) {
+		if v.sourceForLocked(v.target) != prev {
+			v.lingerLocked(prev)
 		}
 		return
 	}
@@ -456,8 +512,10 @@ func (v *roomVideoOut) trackSubscribed(sid string, pli func()) {
 func (v *roomVideoOut) requestKeyframe(sid string) {
 	v.mu.Lock()
 	var pli func()
-	if sid == compositeSourceID {
-		pli = v.compKF
+	if isComposedSource(sid) {
+		if c := v.comps[sid]; c != nil {
+			pli = c.kf
+		}
 	} else if t := v.tracks[sid]; t != nil {
 		pli = t.pli
 	}
@@ -476,15 +534,14 @@ func (v *roomVideoOut) close() {
 		v.timer.Stop()
 		v.timer = nil
 	}
-	if v.compTimer != nil {
-		v.compTimer.Stop()
-		v.compTimer = nil
-	}
-	stop := v.compStop
-	v.compStop, v.compKF = nil, nil
+	comps := v.comps
+	v.comps = make(map[string]*composedSub)
 	v.unlock()
-	if stop != nil {
-		stop()
+	for _, c := range comps {
+		if c.linger != nil {
+			c.linger.Stop()
+		}
+		c.stop()
 	}
 }
 

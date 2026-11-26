@@ -237,9 +237,12 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 	quality := videoQualityFor(conf)
 	var composite compositeStarter
 	if videomix.Available() {
-		// Screen shares, and rooms with no H.264 camera on, are sent composed.
-		composite = func(onPacket func(*rtp.Packet)) (func(), func(), error) {
-			out, release, err := subscribeComposite(log, v, pub, opts, onPacket)
+		// Screen shares, VP8/VP9 cameras and rooms with no camera on are sent transcoded.
+		composite = func(view videomix.View, onPacket func(*rtp.Packet)) (func(), func(), error) {
+			if view.Solo == "" {
+				view.Exclude = pub.localIdentity()
+			}
+			out, release, err := subscribeComposite(log, v, pub, opts, view, onPacket)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -254,7 +257,11 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 
 // connectComposite sends the room's composed video to the call, through the room's shared hub.
 func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions) (func(), error) {
-	out, release, err := subscribeComposite(log, v, pub, opts, func(p *rtp.Packet) {
+	if !videomix.Available() {
+		return nil, videomix.ErrUnavailable
+	}
+	view := videomix.View{Exclude: pub.localIdentity()}
+	out, release, err := subscribeComposite(log, v, pub, opts, view, func(p *rtp.Packet) {
 		_ = v.WriteRTP(&p.Header, p.Payload)
 	})
 	if err != nil {
@@ -267,9 +274,9 @@ func connectComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *
 	}, nil
 }
 
-// subscribeComposite subscribes the call to the composed picture of its room's shared hub,
-// sized for the endpoint and leaving out the call's own video. release unsubscribes it.
-func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, onPacket func(*rtp.Packet)) (videomix.Output, func(), error) {
+// subscribeComposite subscribes the call to a composed picture of its room's shared hub,
+// sized for the endpoint. release unsubscribes it.
+func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts *VideoOptions, view videomix.View, onPacket func(*rtp.Packet)) (videomix.Output, func(), error) {
 	if !videomix.Available() {
 		return nil, nil, videomix.ErrUnavailable
 	}
@@ -288,13 +295,12 @@ func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts
 		return nil, nil, err
 	}
 	spec := compositeSpec(v.Config(), maxKbps)
-	self := pub.localIdentity()
-	out, err := hub.mixer.AddOutput(spec, self, onPacket)
+	out, err := hub.addOutput(spec, view, onPacket)
 	if err != nil {
 		releaseHub()
 		return nil, nil, err
 	}
-	log.Infow("sending composed room video to SIP", "spec", out.Spec().String(), "exclude", self)
+	log.Infow("sending composed room video to SIP", "spec", out.Spec().String(), "view", view.String())
 	return out, func() {
 		out.Close()
 		releaseHub()
