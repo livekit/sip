@@ -297,9 +297,10 @@ func answer(t *testing.T, chal, method, uri, user, password string) string {
 
 var nonceUses = map[string]int{}
 
-func newTestRegistrar(t *testing.T, auth Authenticator) *Registrar {
+func newTestRegistrar(t *testing.T, auth Authenticator, algs ...string) *Registrar {
 	t.Helper()
 	conf := config.Config{Registrar: config.RegistrarConfig{Enabled: true, Domain: "crc.daakia.ai", Aliases: []string{"148.113.58.122"}}}
+	conf.Registrar.Auth.Algorithms = algs
 	require.NoError(t, conf.Init())
 	r, err := New(conf.Registrar, "NE_test", "api-secret", NewMemStore(), logger.GetLogger())
 	require.NoError(t, err)
@@ -318,7 +319,7 @@ func (p passwordAuth) Lookup(_ context.Context, req AuthRequest) (AuthResult, er
 
 func TestHandleRegister(t *testing.T) {
 	ctx := context.Background()
-	r := newTestRegistrar(t, passwordAuth{"1001": "pw"})
+	r := newTestRegistrar(t, passwordAuth{"1001": "pw"}, "MD5", "SHA-256")
 	src := "106.222.209.124:3981"
 	contactURI := "<sip:1001@192.168.1.9:5060>"
 
@@ -416,6 +417,58 @@ func TestHandleRegisterAcceptAllAndLimits(t *testing.T) {
 	tx = &fakeTx{}
 	strict.HandleRegister(ctx, parseReq(t, register("3001", 30, "<sip:3001@1.2.3.4>", "600", ""), "198.51.100.7:5060"), tx)
 	assert.Equal(t, sip.StatusForbidden, tx.last().StatusCode, "banned before any challenge")
+}
+
+func TestDefaultChallengeIsMD5Only(t *testing.T) {
+	// Polycom endpoints answer the last challenge offered and give up on SHA-256.
+	r := newTestRegistrar(t, nil)
+	tx := &fakeTx{}
+	r.HandleRegister(context.Background(), parseReq(t, register("1001", 1, "<sip:1001@1.2.3.4>", "300", ""), "1.2.3.4:5060"), tx)
+	assert.Equal(t, "Unauthorized", tx.last().Reason, "endpoints drop a status line without a reason phrase")
+	assert.Contains(t, tx.last().StartLine(), "401 Unauthorized")
+	chals := tx.last().GetHeaders("WWW-Authenticate")
+	require.Len(t, chals, 1)
+	assert.Contains(t, chals[0].Value(), "algorithm=MD5")
+	assert.Contains(t, chals[0].Value(), `qop="auth"`)
+}
+
+func TestAcceptAllLoginDiffersFromAddress(t *testing.T) {
+	// A Poly with sign-in address "daakia" and user name (login) "7777".
+	ctx := context.Background()
+	r := newTestRegistrar(t, nil)
+	src := "106.222.209.124:22847"
+	tx := &fakeTx{}
+	r.HandleRegister(ctx, parseReq(t, register("daakia", 1, "<sip:daakia@106.222.209.124:22847;transport=udp>", "300", ""), src), tx)
+	chal := tx.last().GetHeaders("WWW-Authenticate")[0].Value()
+	authz := answer(t, chal, "REGISTER", "sip:crc.daakia.ai", "7777", "whatever")
+	tx = &fakeTx{}
+	r.HandleRegister(ctx, parseReq(t, register("daakia", 2, "<sip:daakia@106.222.209.124:22847;transport=udp>", "300", authz), src), tx)
+	require.Equal(t, sip.StatusOK, tx.last().StatusCode)
+	bs, err := r.Lookup(ctx, "daakia")
+	require.NoError(t, err)
+	assert.Len(t, bs, 1, "registered under the address it asked for")
+
+	// Its calls come from that address too.
+	inv := parseReq(t, `INVITE sip:1002@crc.daakia.ai SIP/2.0
+Via: SIP/2.0/UDP 192.168.1.9:5060;branch=z9hG4bK-x
+Max-Forwards: 70
+From: "daakia" <sip:daakia@crc.daakia.ai>;tag=p
+To: <sip:1002@crc.daakia.ai>
+Call-ID: inv-poly
+CSeq: 1 INVITE
+Contact: <sip:daakia@106.222.209.124:22847>
+Content-Length: 0
+
+`, src)
+	tx = &fakeTx{}
+	_, ok := r.AuthenticateCall(ctx, inv, tx)
+	require.False(t, ok)
+	chal = tx.last().GetHeaders("Proxy-Authenticate")[0].Value()
+	inv.AppendHeader(sip.NewHeader("Proxy-Authorization", answer(t, chal, "INVITE", "sip:1002@crc.daakia.ai", "7777", "x")))
+	tx = &fakeTx{}
+	c, ok := r.AuthenticateCall(ctx, inv, tx)
+	require.True(t, ok)
+	assert.Equal(t, "daakia", c.Extension)
 }
 
 func TestAuthenticateCall(t *testing.T) {

@@ -62,7 +62,7 @@ func New(conf config.RegistrarConfig, nodeID, secret string, store Store, log lo
 		nodeID:  nodeID,
 		store:   store,
 		auth:    auth,
-		dig:     newDigester(conf.Domain, secret, conf.NonceTTL),
+		dig:     newDigester(conf.Domain, secret, conf.NonceTTL, conf.Auth.Algorithms...),
 		ipLim:   newLimiter(conf.FailedAuth.Max, conf.FailedAuth.Window, conf.FailedAuth.Ban),
 		userLim: newLimiter(conf.FailedAuth.Max, conf.FailedAuth.Window, conf.FailedAuth.Ban),
 		domains: make(map[string]bool),
@@ -101,7 +101,29 @@ func sourceIP(req *sip.Request) string {
 	return host
 }
 
+// reasonPhrases are the standard reason phrases of the responses the registrar sends.
+var reasonPhrases = map[sip.StatusCode]string{
+	200: "OK",
+	400: "Bad Request",
+	401: "Unauthorized",
+	403: "Forbidden",
+	404: "Not Found",
+	407: "Proxy Authentication Required",
+	423: "Interval Too Brief",
+	500: "Server Internal Error",
+	503: "Service Unavailable",
+}
+
+// respond answers a request. A response always carries a reason phrase: the grammar allows an
+// empty one, but endpoints (Polycom) drop a status line without it, and then never see the
+// challenge.
 func respond(tx sip.ServerTransaction, req *sip.Request, code sip.StatusCode, reason string, hdrs ...sip.Header) {
+	if reason == "" {
+		reason = reasonPhrases[code]
+	}
+	if reason == "" {
+		reason = "Unknown"
+	}
 	res := sip.NewResponseFromRequest(req, code, reason, nil)
 	for _, h := range hdrs {
 		res.AppendHeader(h)
@@ -128,7 +150,7 @@ func (r *Registrar) authenticate(ctx context.Context, log logger.Logger, req *si
 		return authenticated{}, false
 	}
 	challenge := func(stale bool) {
-		hdrs := make([]sip.Header, 0, len(digestAlgorithms))
+		hdrs := make([]sip.Header, 0, len(r.dig.algs))
 		for _, c := range r.dig.challenges(stale) {
 			hdrs = append(hdrs, sip.NewHeader(challengeHdr, c))
 		}
@@ -344,7 +366,13 @@ func (r *Registrar) HandleRegister(ctx context.Context, req *sip.Request, tx sip
 		return
 	}
 	ext := auth.result.Extension
-	if ext == "" {
+	switch {
+	case ext != "":
+	case auth.result.AcceptAnyResponse:
+		// Without an account service, the endpoint registers the address it asks for; its
+		// login (e.g. 7777 for sign-in address daakia) may differ, as on most PBXs.
+		ext = user
+	default:
 		ext = auth.username
 	}
 	if user != ext {
@@ -447,6 +475,13 @@ func (r *Registrar) AuthenticateCall(ctx context.Context, req *sip.Request, tx s
 		return Caller{}, false
 	}
 	c := Caller{Extension: auth.result.Extension, DisplayName: auth.result.DisplayName}
+	if c.Extension == "" && auth.result.AcceptAnyResponse {
+		// Without an account service, the caller is the address it calls from, matching
+		// the address it registered (see HandleRegister).
+		if f := req.From(); f != nil {
+			c.Extension = f.Address.User
+		}
+	}
 	if c.Extension == "" {
 		c.Extension = auth.username
 	}

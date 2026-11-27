@@ -67,13 +67,14 @@ func NewAuthenticator(conf config.RegistrarAuthConfig) (Authenticator, error) {
 	return nil, errors.New("registrar: unknown auth mode " + conf.Mode)
 }
 
-// acceptAll challenges every endpoint (so its username is authenticated by its own digest code
-// path) and accepts any credentials. The username is the extension. It is a placeholder until
-// an account service is available: anyone can register any extension.
+// acceptAll challenges every endpoint (so its client code path is exercised) and accepts any
+// credentials. Endpoints register the address they ask for, and call as the address they call
+// from. It is a placeholder until an account service is available: anyone can register any
+// extension.
 type acceptAll struct{}
 
-func (acceptAll) Lookup(_ context.Context, req AuthRequest) (AuthResult, error) {
-	return AuthResult{Allowed: true, AcceptAnyResponse: true, Extension: req.Username}, nil
+func (acceptAll) Lookup(context.Context, AuthRequest) (AuthResult, error) {
+	return AuthResult{Allowed: true, AcceptAnyResponse: true}, nil
 }
 
 // ErrAuthNotImplemented is returned by the HTTP authenticator until it is implemented.

@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -227,6 +228,10 @@ type RegistrarAuthConfig struct {
 	Mode    string        `yaml:"mode"`
 	URL     string        `yaml:"url"`     // for "http"
 	Timeout time.Duration `yaml:"timeout"` // for "http", default 3s
+	// Algorithms are the digest algorithms challenged with, one challenge each, in order:
+	// "MD5" and/or "SHA-256". Default MD5 only: some endpoints (Polycom) take the last
+	// challenge offered and give up when they don't support it.
+	Algorithms []string `yaml:"algorithms"`
 }
 
 // FailedAuthConfig bans a source IP or username after repeated authentication failures.
@@ -285,6 +290,17 @@ func (r *RegistrarConfig) applyDefaults() error {
 		return fmt.Errorf("unknown registrar.auth.mode %q", r.Auth.Mode)
 	}
 	defDur(&r.Auth.Timeout, 3*time.Second)
+	if len(r.Auth.Algorithms) == 0 {
+		r.Auth.Algorithms = []string{"MD5"}
+	}
+	for i, a := range r.Auth.Algorithms {
+		switch strings.ToUpper(a) {
+		case "MD5", "SHA-256":
+			r.Auth.Algorithms[i] = strings.ToUpper(a)
+		default:
+			return fmt.Errorf("unsupported registrar.auth.algorithms entry %q (MD5 or SHA-256)", a)
+		}
+	}
 	def(&r.FailedAuth.Max, 10)
 	defDur(&r.FailedAuth.Window, time.Minute)
 	defDur(&r.FailedAuth.Ban, 10*time.Minute)

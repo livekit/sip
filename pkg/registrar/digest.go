@@ -32,11 +32,6 @@ import (
 	"github.com/icholy/digest"
 )
 
-// Digest algorithms offered, in order. MD5 comes first: some deployed endpoints only try the
-// first challenge, and every endpoint supports MD5. Endpoints that support SHA-256 (RFC 8760)
-// may pick it from the second challenge.
-var digestAlgorithms = []string{"MD5", "SHA-256"}
-
 const (
 	nonceRandLen = 8
 	nonceMACLen  = 16
@@ -49,7 +44,10 @@ type digester struct {
 	realm string
 	key   []byte
 	ttl   time.Duration
-	now   func() time.Time
+	// algs are the algorithms challenged with, one challenge each, in order (RFC 8760).
+	// Endpoints differ in which challenge they pick: offering only MD5 works with all of them.
+	algs []string
+	now  func() time.Time
 
 	mu  sync.Mutex
 	ncs map[string]ncEntry // last nonce count seen per nonce, against replays
@@ -63,9 +61,12 @@ type ncEntry struct {
 // maxTrackedNonces bounds the replay table; expired entries are purged first.
 const maxTrackedNonces = 50000
 
-func newDigester(realm, secret string, ttl time.Duration) *digester {
+func newDigester(realm, secret string, ttl time.Duration, algs ...string) *digester {
+	if len(algs) == 0 {
+		algs = []string{"MD5"}
+	}
 	k := sha256.Sum256([]byte("livekit-sip-registrar-nonce:" + secret))
-	return &digester{realm: realm, key: k[:], ttl: ttl, now: time.Now, ncs: make(map[string]ncEntry)}
+	return &digester{realm: realm, key: k[:], ttl: ttl, algs: algs, now: time.Now, ncs: make(map[string]ncEntry)}
 }
 
 func (d *digester) mac(b []byte) []byte {
@@ -101,8 +102,8 @@ func (d *digester) checkNonce(n string) (valid, fresh bool) {
 // challenges returns the WWW-Authenticate / Proxy-Authenticate values to send, one per algorithm.
 func (d *digester) challenges(stale bool) []string {
 	n := d.nonce()
-	out := make([]string, 0, len(digestAlgorithms))
-	for _, alg := range digestAlgorithms {
+	out := make([]string, 0, len(d.algs))
+	for _, alg := range d.algs {
 		c := digest.Challenge{Realm: d.realm, Nonce: n, Algorithm: alg, QOP: []string{"auth"}, Stale: stale}
 		out = append(out, c.String())
 	}
