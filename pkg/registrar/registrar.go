@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	esip "github.com/emiago/sipgo/sip"
@@ -35,16 +36,17 @@ import (
 
 // Registrar answers REGISTER requests and authenticates calls from registered endpoints.
 type Registrar struct {
-	conf    config.RegistrarConfig
-	nodeID  string
-	store   Store
-	auth    Authenticator
-	dig     *digester
-	ipLim   *limiter
-	userLim *limiter
-	domains map[string]bool
-	log     logger.Logger
-	now     func() time.Time
+	conf     config.RegistrarConfig
+	nodeID   string
+	store    Store
+	auth     Authenticator
+	dig      *digester
+	ipLim    *limiter
+	userLim  *limiter
+	domainMu sync.RWMutex
+	domains  map[string]bool
+	log      logger.Logger
+	now      func() time.Time
 }
 
 // New creates a registrar. secret keys the digest nonces; it must be the same on every node
@@ -85,7 +87,52 @@ func (r *Registrar) Config() config.RegistrarConfig { return r.conf }
 // IsOurDomain reports whether host addresses this registrar (its domain or an alias).
 func (r *Registrar) IsOurDomain(host string) bool {
 	host = strings.ToLower(strings.Trim(host, "[]"))
+	r.domainMu.RLock()
+	defer r.domainMu.RUnlock()
 	return r.domains[host]
+}
+
+// ExtensionOf returns the extension a Request-URI addresses, if it is in our domain.
+func (r *Registrar) ExtensionOf(uri sip.Uri) (string, bool) {
+	if uri.User == "" || !r.IsOurDomain(uri.Host) {
+		return "", false
+	}
+	return uri.User, true
+}
+
+// AddAlias makes host address this registrar too: the node's own IP, so endpoints configured
+// with the server's address rather than its domain register without extra configuration.
+func (r *Registrar) AddAlias(host string) {
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "" {
+		return
+	}
+	r.domainMu.Lock()
+	defer r.domainMu.Unlock()
+	r.domains[host] = true
+}
+
+// IsRegisteredSource reports whether user has a live binding registered from the request's
+// source IP. It identifies calls from registered endpoints that put their own address, not the
+// registrar's domain, in From (common when no SIP domain is configured on the phone).
+func (r *Registrar) IsRegisteredSource(ctx context.Context, user string, req *sip.Request) bool {
+	if user == "" {
+		return false
+	}
+	src, err := netip.ParseAddrPort(req.Source())
+	if err != nil {
+		return false
+	}
+	bs, err := r.Lookup(ctx, user)
+	if err != nil {
+		return false
+	}
+	for _, b := range bs {
+		if rcv, err := netip.ParseAddrPort(b.Received); err == nil && rcv.Addr().Unmap() == src.Addr().Unmap() {
+			return true
+		}
+	}
+	return false
 }
 
 // Lookup returns the live bindings of an extension.

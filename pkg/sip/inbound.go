@@ -583,7 +583,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	// To a registered extension it rings that extension through a LiveKit room; anything else
 	// (a meeting) takes the usual trunk and dispatch rule path below.
 	var pbx *pbxCall
-	if cm.registrar != nil && cm.registrar.IsOurDomain(from.Host) {
+	if cm.registrar != nil && (cm.registrar.IsOurDomain(from.Host) || cm.registrar.IsRegisteredSource(ctx, from.User, req)) {
 		caller, ok := cm.registrar.AuthenticateCall(ctx, req, tx)
 		if !ok {
 			rejectInvite(stats.ClientError("unauthorized"))
@@ -591,10 +591,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		}
 		log = log.WithValues("callerExtension", caller.Extension)
 		cc.log = log
-		if bindings, err := cm.registrar.Lookup(ctx, to.User); err != nil {
-			log.Warnw("cannot look up extension", err, "extension", to.User)
-		} else if len(bindings) > 0 {
-			pbx = cm.newPBXCall(log, caller, to.User, bindings, req.Source(), string(cc.ID()))
+		// Route by the Request-URI (RFC 3261 §16), and only to extensions of our domain.
+		if callee, ok := cm.registrar.ExtensionOf(req.Recipient); ok {
+			if bindings, err := cm.registrar.Lookup(ctx, callee); err != nil {
+				log.Warnw("cannot look up extension", err, "extension", callee)
+			} else if len(bindings) > 0 {
+				pbx = cm.newPBXCall(log, caller, callee, bindings, req.Source(), string(cc.ID()))
+			}
 		}
 	}
 	if pbx != nil {

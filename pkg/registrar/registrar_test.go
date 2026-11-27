@@ -179,8 +179,25 @@ func TestDigestNonce(t *testing.T) {
 	foreign := newDigester("crc.daakia.ai", "other-secret", 5*time.Minute)
 	valid, _ = foreign.checkNonce(n)
 	assert.False(t, valid)
-	valid, _ = d.checkNonce(n[:len(n)-2] + "AA")
+	flip := func(s string, i int) string {
+		c := byte('A')
+		if s[i] == 'A' {
+			c = 'B'
+		}
+		return s[:i] + string(c) + s[i+1:]
+	}
+	valid, _ = d.checkNonce(flip(n, len(n)/2))
 	assert.False(t, valid, "tampered")
+	// The last character carries unused bits: another spelling of the same bytes is refused,
+	// or it would slip past the nonce count replay check as a "new" nonce.
+	last := n[len(n)-1]
+	for _, c := range "AEIMQUYcgkosw048" { // differ only in the unused low bits
+		if byte(c) == last || (strings.IndexByte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", byte(c))>>4) != (strings.IndexByte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", last)>>4) {
+			continue
+		}
+		valid, _ = d.checkNonce(n[:len(n)-1] + string(c))
+		assert.False(t, valid, "alternate spelling %q of the same nonce", string(c))
+	}
 
 	now = now.Add(6 * time.Minute)
 	valid, fresh = d.checkNonce(n)
@@ -510,4 +527,52 @@ func TestSplitHeaderList(t *testing.T) {
 	assert.Equal(t, []string{`"A, B" <sip:a@x>;expires=1`, `<sip:b@y;lr>`},
 		splitHeaderList(`"A, B" <sip:a@x>;expires=1, <sip:b@y;lr>`))
 	assert.Equal(t, []string{"*"}, splitHeaderList("*"))
+}
+
+func TestExtensionOfRequestURI(t *testing.T) {
+	r := newTestRegistrar(t, nil)
+	ext, ok := r.ExtensionOf(sip.Uri{User: "1002", Host: "crc.daakia.ai"})
+	assert.True(t, ok)
+	assert.Equal(t, "1002", ext)
+	_, ok = r.ExtensionOf(sip.Uri{User: "1002", Host: "148.113.58.122"})
+	assert.True(t, ok, "an alias")
+	_, ok = r.ExtensionOf(sip.Uri{User: "1002", Host: "example.com"})
+	assert.False(t, ok, "another domain's 1002 is not ours")
+	_, ok = r.ExtensionOf(sip.Uri{Host: "crc.daakia.ai"})
+	assert.False(t, ok, "no user: not an extension")
+
+	_, ok = r.ExtensionOf(sip.Uri{User: "1002", Host: "10.1.3.210"})
+	assert.False(t, ok)
+	r.AddAlias("10.1.3.210")
+	_, ok = r.ExtensionOf(sip.Uri{User: "1002", Host: "10.1.3.210"})
+	assert.True(t, ok, "the node's own IP, added at startup")
+}
+
+func TestIsRegisteredSource(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRegistrar(t, nil)
+	src := "198.51.100.7:5060"
+	tx := &fakeTx{}
+	r.HandleRegister(ctx, parseReq(t, register("2002", 1, "<sip:2002@198.51.100.7:5060>", "300", ""), src), tx)
+	chal := tx.last().GetHeaders("WWW-Authenticate")[0].Value()
+	tx = &fakeTx{}
+	r.HandleRegister(ctx, parseReq(t, register("2002", 2, "<sip:2002@198.51.100.7:5060>", "300", answer(t, chal, "REGISTER", "sip:crc.daakia.ai", "2002", "x")), src), tx)
+	require.Equal(t, sip.StatusOK, tx.last().StatusCode)
+
+	// A phone with no SIP domain puts its own IP in From.
+	inv := func(source string) *sip.Request {
+		return parseReq(t, `INVITE sip:1001@148.113.58.122 SIP/2.0
+Via: SIP/2.0/UDP 198.51.100.7:5060;branch=z9hG4bK-y
+Max-Forwards: 70
+From: <sip:2002@198.51.100.7>;tag=c
+To: <sip:1001@148.113.58.122>
+Call-ID: inv-cisco
+CSeq: 1 INVITE
+Content-Length: 0
+
+`, source)
+	}
+	assert.True(t, r.IsRegisteredSource(ctx, "2002", inv("198.51.100.7:40000")), "same IP, any port")
+	assert.False(t, r.IsRegisteredSource(ctx, "2002", inv("203.0.113.1:5060")), "someone else claiming 2002")
+	assert.False(t, r.IsRegisteredSource(ctx, "2003", inv("198.51.100.7:5060")), "not registered")
 }

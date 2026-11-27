@@ -86,7 +86,9 @@ func (d *digester) nonce() string {
 
 // checkNonce reports whether a nonce was issued by us (valid) and is still fresh.
 func (d *digester) checkNonce(n string) (valid, fresh bool) {
-	b, err := base64.RawURLEncoding.DecodeString(n)
+	// Strict: the last character has unused bits, and accepting them non-zero would give one
+	// nonce several spellings, each passing the replay check as a new nonce.
+	b, err := base64.RawURLEncoding.Strict().DecodeString(n)
 	if err != nil || len(b) != 8+nonceRandLen+nonceMACLen {
 		return false, false
 	}

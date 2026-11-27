@@ -190,6 +190,9 @@ func (cm *callManager) Start(tr SIPTransport, cli *Client, sconf *ServiceConfig)
 	cm.tr = tr
 	cm.cli = cli
 	cm.sconf = sconf
+	if cm.registrar != nil && sconf != nil && sconf.SignalingIP.IsValid() {
+		cm.registrar.AddAlias(sconf.SignalingIP.String())
+	}
 }
 
 func (cm *callManager) SetHandler(handler Handler) {
