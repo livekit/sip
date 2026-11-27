@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/livekit/sip/pkg/config"
 	"github.com/livekit/sip/pkg/errors"
+	"github.com/livekit/sip/pkg/gatekeeper"
 	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/sealer"
 	"github.com/livekit/sip/pkg/service"
@@ -117,9 +119,12 @@ func runService(ctx context.Context, c *cli.Command) error {
 		// as SIP endpoints do with their own large offers.
 		sipgotransport.UDPMTUSize = 65507
 	}
-	var managerOpts []sip.CallManagerOption
+	var (
+		managerOpts []sip.CallManagerOption
+		reg         *registrar.Registrar
+	)
 	if conf.Registrar.Enabled {
-		reg, err := registrar.New(conf.Registrar, conf.NodeID, conf.ApiSecret, registrar.NewRedisStore(rc), log)
+		reg, err = registrar.New(conf.Registrar, conf.NodeID, conf.ApiSecret, registrar.NewRedisStore(rc), log)
 		if err != nil {
 			return err
 		}
@@ -147,6 +152,23 @@ func runService(ctx context.Context, c *cli.Command) error {
 
 	if err = sipsrv.Start(); err != nil {
 		return err
+	}
+	if reg != nil && conf.Registrar.H323.Enabled {
+		gk, err := gatekeeper.New(reg, gatekeeper.NewRedisEndpointStore(rc), log)
+		if err != nil {
+			return err
+		}
+		var bind netip.Addr
+		if conf.ListenIP != "" {
+			if bind, err = netip.ParseAddr(conf.ListenIP); err != nil {
+				return fmt.Errorf("listen_ip: %w", err)
+			}
+		}
+		// Endpoints are told to reach the gatekeeper where they reach SIP.
+		if err = gk.Start(bind, sipsrv.GetServiceConfig().SignalingIP); err != nil {
+			return err
+		}
+		defer gk.Stop()
 	}
 
 	go func() {

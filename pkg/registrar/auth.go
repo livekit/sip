@@ -31,7 +31,8 @@ type AuthRequest struct {
 	DeviceID  string
 	SourceIP  string
 	UserAgent string
-	Method    string // REGISTER or INVITE
+	// Method is REGISTER or INVITE (SIP), or RRQ for an H.323 registration.
+	Method string
 }
 
 // AuthResult is the account behind a username.
@@ -45,7 +46,8 @@ type AuthResult struct {
 	Extension   string
 	DisplayName string
 	// The digest is checked locally against one of these: HA1 = H(username:realm:password)
-	// per algorithm, or the plain password.
+	// per algorithm, or the plain password. H.323 password tokens (H.235) can only be checked
+	// against the plain password.
 	HA1MD5    string
 	HA1SHA256 string
 	Password  string
@@ -90,7 +92,8 @@ var ErrAuthNotImplemented = errors.New("registrar: http auth is not implemented 
 //	     "ha1_md5": "...", "ha1_sha256": "..."}   (or "password": "...")
 //	404 or {"allowed": false}: unknown or disabled account
 //
-// HA1 values let the service keep passwords out of the SIP nodes.
+// HA1 values let the service keep passwords out of the SIP nodes. H.323 accounts (method
+// "RRQ") need "password": H.235 tokens are keyed with the password itself.
 type httpAuth struct {
 	url     string
 	timeout time.Duration

@@ -24,8 +24,12 @@ import (
 	"time"
 )
 
-// Protocol of a binding. Only SIP today; H.323 gatekeeper registrations will share the store.
-const ProtocolSIP = "sip"
+// Protocol of a binding. SIP registrations and H.323 gatekeeper registrations (pkg/gatekeeper)
+// share the store: an extension may have devices of both kinds.
+const (
+	ProtocolSIP  = "sip"
+	ProtocolH323 = "h323"
+)
 
 // Binding is one registered contact of an AOR (RFC 3261 §10).
 type Binding struct {
@@ -54,12 +58,33 @@ type Binding struct {
 	DisplayName string `json:"display_name,omitempty"`
 }
 
-// Key identifies a binding within its AOR: the device instance when known, else the contact URI.
+// Key identifies a binding within its AOR: for H.323 the endpoint identifier the gatekeeper
+// assigned; for SIP the device instance when known, else the contact URI.
 func (b *Binding) Key() string {
+	if b.Protocol == ProtocolH323 {
+		return "h323:" + b.DeviceID
+	}
 	if b.Instance != "" {
 		return "instance:" + b.Instance
 	}
 	return "contact:" + b.Contact
+}
+
+// IsSIP reports whether the binding is a SIP registration (bindings stored before the protocol
+// was recorded are SIP).
+func (b *Binding) IsSIP() bool {
+	return b.Protocol == "" || b.Protocol == ProtocolSIP
+}
+
+// SIPOnly returns the SIP bindings of a list.
+func SIPOnly(bs []*Binding) []*Binding {
+	out := make([]*Binding, 0, len(bs))
+	for _, b := range bs {
+		if b.IsSIP() {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // Expired reports whether the binding has expired at now.

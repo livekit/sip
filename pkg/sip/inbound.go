@@ -49,6 +49,7 @@ import (
 	"github.com/livekit/sipgo/sip"
 
 	"github.com/livekit/sip/pkg/config"
+	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/stats"
 )
 
@@ -593,10 +594,16 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		cc.log = log
 		// Route by the Request-URI (RFC 3261 §16), and only to extensions of our domain.
 		if callee, ok := cm.registrar.ExtensionOf(req.Recipient); ok {
-			if bindings, err := cm.registrar.Lookup(ctx, callee); err != nil {
+			if all, err := cm.registrar.LookupAll(ctx, callee); err != nil {
 				log.Warnw("cannot look up extension", err, "extension", callee)
-			} else if len(bindings) > 0 {
+			} else if bindings := registrar.SIPOnly(all); len(bindings) > 0 {
 				pbx = cm.newPBXCall(log, caller, callee, bindings, req.Source(), string(cc.ID()))
+			} else if len(all) > 0 {
+				// Only H.323 devices are registered: they cannot be called yet.
+				log.Infow("extension has only H.323 devices, which cannot be called yet", "extension", callee, "devices", len(all))
+				cc.RespondAndDrop(sip.StatusTemporarilyUnavailable, "Temporarily Unavailable")
+				rejectInvite(stats.ClientError("h323-only extension"))
+				return psrpc.NewErrorf(psrpc.Unavailable, "extension %s has only H.323 devices", callee)
 			}
 		}
 	}

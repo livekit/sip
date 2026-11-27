@@ -135,8 +135,17 @@ func (r *Registrar) IsRegisteredSource(ctx context.Context, user string, req *si
 	return false
 }
 
-// Lookup returns the live bindings of an extension.
+// Lookup returns the live SIP bindings of an extension: the devices a SIP call can ring.
 func (r *Registrar) Lookup(ctx context.Context, user string) ([]*Binding, error) {
+	bs, err := r.LookupAll(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	return SIPOnly(bs), nil
+}
+
+// LookupAll returns every live binding of an extension, SIP and H.323.
+func (r *Registrar) LookupAll(ctx context.Context, user string) ([]*Binding, error) {
 	return r.store.Get(ctx, AOR(user, r.conf.Domain), r.now())
 }
 
@@ -482,6 +491,7 @@ func (r *Registrar) HandleRegister(ctx context.Context, req *sip.Request, tx sip
 		return
 	}
 
+	bindings = SIPOnly(bindings) // H.323 devices of the extension are not listed in SIP
 	hdrs := make([]sip.Header, 0, len(bindings)+1)
 	for _, b := range bindings {
 		v := "<" + b.Contact + ">;expires=" + strconv.Itoa(b.RemainingSeconds(now))

@@ -220,6 +220,30 @@ type RegistrarConfig struct {
 	Auth       RegistrarAuthConfig `yaml:"auth"`
 	NonceTTL   time.Duration       `yaml:"nonce_ttl"` // default 5m
 	FailedAuth FailedAuthConfig    `yaml:"failed_auth"`
+
+	// H323 makes the service an H.323 gatekeeper too: H.323 endpoints register extensions of the
+	// same domain, sharing accounts and the binding store with SIP.
+	H323 GatekeeperConfig `yaml:"h323"`
+}
+
+// GatekeeperConfig configures the H.323 gatekeeper (H.225.0 RAS). Registration only for now.
+type GatekeeperConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// GatekeeperID is the gatekeeperIdentifier sent to endpoints. Default: registrar.domain.
+	GatekeeperID string `yaml:"gatekeeper_id"`
+	// RASPort is the UDP port of RAS. Default 1719.
+	RASPort int `yaml:"ras_port"`
+	// MulticastDiscovery answers gatekeeper discovery sent to 224.0.1.41:1718.
+	MulticastDiscovery bool `yaml:"multicast_discovery"`
+
+	DefaultTTL int `yaml:"default_ttl"` // seconds, when the endpoint asks none; default 300
+	MinTTL     int `yaml:"min_ttl"`     // shorter requests are raised to it; default 30
+	MaxTTL     int `yaml:"max_ttl"`     // default 3600
+	// NATMaxTTL caps registrations from behind NAT (source address differs from the RAS address
+	// the endpoint declares), so its keepalives hold the NAT binding open. Default 120.
+	NATMaxTTL int `yaml:"nat_max_ttl"`
+	// TimestampWindow is how far an H.235 token's timestamp may be from our clock. Default 5m.
+	TimestampWindow time.Duration `yaml:"timestamp_window"`
 }
 
 // RegistrarAuthConfig selects how registering devices are authenticated.
@@ -248,6 +272,9 @@ const (
 
 func (r *RegistrarConfig) applyDefaults() error {
 	if !r.Enabled {
+		if r.H323.Enabled {
+			return fmt.Errorf("registrar.h323 needs the registrar: set registrar.enabled")
+		}
 		return nil
 	}
 	if r.Domain == "" {
@@ -290,6 +317,25 @@ func (r *RegistrarConfig) applyDefaults() error {
 		return fmt.Errorf("unknown registrar.auth.mode %q", r.Auth.Mode)
 	}
 	defDur(&r.Auth.Timeout, 3*time.Second)
+	if g := &r.H323; g.Enabled {
+		if g.GatekeeperID == "" {
+			g.GatekeeperID = r.Domain
+		}
+		if n := len([]rune(g.GatekeeperID)); n > 128 {
+			return fmt.Errorf("registrar.h323.gatekeeper_id is longer than 128 characters")
+		}
+		def(&g.RASPort, 1719)
+		def(&g.DefaultTTL, 300)
+		def(&g.MinTTL, 30)
+		def(&g.MaxTTL, 3600)
+		def(&g.NATMaxTTL, 120)
+		if g.MaxTTL < g.MinTTL {
+			g.MaxTTL = g.MinTTL
+		}
+		g.DefaultTTL = min(max(g.DefaultTTL, g.MinTTL), g.MaxTTL)
+		g.NATMaxTTL = min(max(g.NATMaxTTL, g.MinTTL), g.MaxTTL)
+		defDur(&g.TimestampWindow, 5*time.Minute)
+	}
 	if len(r.Auth.Algorithms) == 0 {
 		r.Auth.Algorithms = []string{"MD5"}
 	}

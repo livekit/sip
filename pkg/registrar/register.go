@@ -111,12 +111,15 @@ func applyRegister(cur []*Binding, req RegisterRequest, p Policy, now time.Time)
 		if len(req.Contacts) != 1 || !req.HasExpires || req.Expires != 0 {
 			return RegisterResult{Status: statusBadRequest, Reason: "Invalid wildcard Contact"}
 		}
-		for _, b := range cur {
+		sipCur := SIPOnly(cur)
+		for _, b := range sipCur {
 			if b.CallID == req.CallID && req.CSeq <= b.CSeq {
 				return RegisterResult{Status: statusServerInternalErr, Reason: reasonOutOfOrderRegister}
 			}
 		}
-		return RegisterResult{Status: statusOK, Changed: len(cur) > 0}
+		// Only the SIP registrations go: the extension's H.323 devices are not the REGISTER's.
+		next := slices.DeleteFunc(slices.Clone(cur), (*Binding).IsSIP)
+		return RegisterResult{Status: statusOK, Bindings: next, Changed: len(sipCur) > 0}
 	}
 
 	type change struct {

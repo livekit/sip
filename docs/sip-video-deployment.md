@@ -198,6 +198,8 @@ each trunk's SIP traffic at the matching deployment.
 | 5060 | UDP + TCP | SIP signaling (`sip_port`) |
 | 5061 | TCP | SIP over TLS (`tls.port`), if used |
 | 10000–20000 | UDP | RTP and RTCP for audio and video (`rtp_port`) |
+| 1719 | UDP | H.323 gatekeeper RAS (`registrar.h323.ras_port`), if enabled |
+| 1718 | UDP (multicast 224.0.1.41) | H.323 gatekeeper discovery, if `multicast_discovery` |
 | 8080 | TCP | health checks (`health_port`); internal only |
 | 6789 | TCP | Prometheus metrics (`prometheus_port`); internal only |
 
@@ -693,6 +695,98 @@ Losing them is harmless: endpoints register again within one registration period
 - **Not included:** call waiting, voicemail, presence/BLF (SUBSCRIBE), transfers between extensions.
 - **Offline extensions:** with `accept_all`, an extension nobody has registered cannot be told apart from a
   meeting ID, so calling it falls through to dispatch rules.
+
+### 12.7 H.323 gatekeeper
+
+The registrar can also be an H.323 gatekeeper (H.225.0 RAS). H.323 endpoints register extensions of the same
+domain: an endpoint registering E.164 `1001` becomes extension `1001@crc.daakia.ai`, next to that extension's SIP
+devices. **Only registration is implemented so far: H.323 calls are not.**
+
+What it does:
+
+- **Discovery (GRQ → GCF)** on UDP 1719, and on the multicast group 224.0.1.41:1718 with
+  `multicast_discovery`. A unicast GRQ naming another gatekeeper ID is answered anyway (we are the gatekeeper at
+  that address); a multicast one is ignored. H.323 version 1 endpoints are refused.
+- **Registration (RRQ → RCF)**: the extension is the account's `extension` when the account service gives one,
+  else the endpoint's first E.164 alias, else a name alias usable as an extension (no spaces), else the user
+  part of an e-mail/URL alias. No usable alias gets RRJ `invalidAlias`. The gatekeeper assigns an endpoint
+  identifier and a time to live.
+- **Keepalives (lightweight RRQ)** refresh the registration. An unknown or expired identifier gets RRJ
+  `fullRegistrationRequired`, and the endpoint registers again.
+- **Unregistration (URQ → UCF)**: by endpoint identifier, or by alias from the registered address. Without a
+  verified password token, only the address the endpoint registered from may unregister it.
+- **The same device registering again** (a reboot, a retransmitted RRQ) keeps its identifier and one
+  registration. A device moving to another extension frees the old one.
+- **Calls:** ARQ gets ARJ `requestDenied`, LRQ gets LRJ, BRQ gets BRJ, DRQ gets DCF. A SIP endpoint calling an
+  extension that only has H.323 devices gets 480 Temporarily Unavailable. Extensions with both keep ringing
+  their SIP devices.
+
+Configuration (inside `registrar`, which must be enabled):
+
+```yaml
+registrar:
+  enabled: true
+  domain: crc.daakia.ai
+  h323:
+    enabled: true
+    gatekeeper_id: ""             # default: the domain
+    ras_port: 1719
+    multicast_discovery: false    # 224.0.1.41:1718
+    default_ttl: 300              # seconds, when the endpoint asks none
+    min_ttl: 30
+    max_ttl: 3600
+    nat_max_ttl: 120              # cap when the RRQ comes from another address than the RAS address declared
+    timestamp_window: 5m          # how far an H.235 timestamp may be from our clock
+```
+
+The gatekeeper listens on `listen_ip` (all addresses when unset) and gives endpoints the SIP signaling IP as its
+RAS address (`use_external_ip` / `nat_1_to_1_ip` apply).
+
+**Authentication** uses `registrar.auth` and `registrar.failed_auth`, like SIP:
+
+- **`accept_all`**: every endpoint is accepted, password tokens or not. Anyone can register any extension.
+- **With an account service**, every RRQ (and keepalive) must carry an H.235 password token:
+  - **MD5** (`cryptoEPPwdHash`, often just "H.235 password"): the username is the token's alias.
+  - **H.235.1 / Annex D** (HMAC-SHA1-96 over the message): the username is the token's sender ID. Our RCF and
+    UCF are signed back with the same password.
+
+  The account service must return the plain `password` for H.323 accounts (method `RRQ`): H.235 tokens cannot be
+  checked against HA1 values. Tokens older or newer than `timestamp_window` are refused (keep endpoint clocks on
+  NTP), and a token seen from another address than the one that first sent it is refused as a replay. Failures
+  count toward the same bans as SIP.
+  In GCF the gatekeeper names the mechanism to use: H.235.1 when the endpoint offers it, else MD5.
+
+**Endpoint settings (Poly):** H.323 enabled, gatekeeper "specify" with the server's address (port 1719), H.323
+extension (E.164) `1001`, H.323 name as you like. Leave the H.235 password empty while `auth.mode` is
+`accept_all`: there is no password to sign our answers with, and some endpoints refuse unsigned answers once they
+use a password.
+
+**Where registrations live:** H.323 devices are bindings of their extension under `sipreg:aor:<extension>@<domain>`,
+with `"protocol": "h323"`, the endpoint identifier as `device_id`, `h323:<ext>@<call signalling address>` as
+contact, and the RRQ's source as `received`. Each endpoint identifier also has a record, so keepalives work on
+any node:
+
+```bash
+docker exec -it livekit-redis-1 redis-cli --scan --pattern 'h323gk:ep:*'
+```
+
+**Testing without an endpoint:** `test/h323client` registers like an endpoint, sends keepalives and unregisters:
+
+```bash
+go run ./test/h323client -gk 127.0.0.1:1719 -e164 1001 -h323id "Room A"
+```
+
+```bash
+go run ./test/h323client -gk 127.0.0.1:1719 -e164 1001 -h323id roomA -password secret -auth md5
+```
+
+`-auth h235.1` uses Annex D, `-stay` keeps the registration up until interrupted, `-v` prints the messages in hex.
+
+**Metrics:** `livekit_sip_h323_ras_total{message,result}` counts requests by message and answer.
+
+**Limits:** calls (H.225.0 call signalling, H.245, H.460.18/19 NAT traversal) are not implemented; the
+gatekeeper never sends IRQs (endpoints stay registered through keepalives); it does not tell an endpoint replaced
+by another one (the replaced endpoint learns it at its next keepalive).
 
 ---
 
