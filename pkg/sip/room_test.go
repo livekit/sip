@@ -15,19 +15,24 @@
 package sip
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/opus"
 	"github.com/livekit/media-sdk/rtp"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/utils/traceid"
 	lksdk "github.com/livekit/server-sdk-go/v2"
 
 	"github.com/livekit/sip/pkg/config"
@@ -382,4 +387,212 @@ func (s *opusPackets) Close() error    { return nil }
 func (s *opusPackets) WriteSample(p opus.Sample) error {
 	s.got = append(s.got, slices.Clone(p))
 	return nil
+}
+
+type connectRecorder struct {
+	RoomInterface
+	got chan<- RoomConfig
+}
+
+func (r connectRecorder) Connect(ctx context.Context, conf *config.Config, rconf RoomConfig) error {
+	r.got <- rconf
+	return r.RoomInterface.Connect(ctx, conf, rconf)
+}
+
+func recordConnects() (GetRoomFunc, <-chan RoomConfig) {
+	got := make(chan RoomConfig, 4)
+	return func(log logger.Logger, st *RoomStats) RoomInterface {
+		return connectRecorder{RoomInterface: newTestRoomWithConfig(log, st, nil), got: got}
+	}, got
+}
+
+func nextConnect(t *testing.T, got <-chan RoomConfig) RoomConfig {
+	t.Helper()
+	select {
+	case rconf := <-got:
+		return rconf
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "room was not connected")
+		return RoomConfig{}
+	}
+}
+
+func noInterceptor(CallIdentifier) (MediaInterceptor, error) {
+	return nil, nil
+}
+
+func TestRoomConfigNamesItsCall(t *testing.T) {
+	t.Run("inbound", func(t *testing.T) {
+		getRoom, got := recordConnects()
+		st := NewServiceTest(t, &serviceTestConfig{GetRoom: getRoom, MediaInterceptor: noInterceptor})
+		h := st.Handler.(*TestHandler)
+		h.DispatchCallFunc = func(ctx context.Context, info *CallInfo) CallDispatch {
+			disp := TestHandler{}.DispatchCall(ctx, info)
+			disp.ProjectID = "p-inbound"
+			return disp
+		}
+		call, _ := st.CreateInboundCall(t)
+		rconf := nextConnect(t, got)
+		require.Equal(t, CallIdentifier{
+			TraceID:   traceid.FromGUID(string(call.remoteTag)),
+			ProjectID: "p-inbound",
+			CallID:    string(call.remoteTag),
+			SipCallID: call.callID,
+		}, rconf.Call)
+		require.NotNil(t, rconf.MediaInterceptor)
+	})
+
+	t.Run("outbound", func(t *testing.T) {
+		getRoom, got := recordConnects()
+		h := NewTestSIP(t, TestSIPConfig{GetRoom: getRoom, MediaInterceptor: noInterceptor})
+		req := MinimalCreateSIPParticipantRequest()
+		req.ProjectId = "p-outbound"
+		go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
+		rconf := nextConnect(t, got)
+		tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+		require.Equal(t, CallIdentifier{
+			TraceID:   traceid.FromGUID(req.SipCallId),
+			ProjectID: "p-outbound",
+			CallID:    req.SipCallId,
+			SipCallID: tr.req.CallID().Value(),
+		}, rconf.Call)
+		require.NotNil(t, rconf.MediaInterceptor)
+	})
+}
+
+type fakeParticipant struct {
+	err  error
+	sent [][]lksdk.DataPublishOption
+}
+
+func (*fakeParticipant) Identity() string { return "sip-participant" }
+
+func (*fakeParticipant) PublishTrack(webrtc.TrackLocal, *lksdk.TrackPublicationOptions, ...lksdk.LocalTrackPublishOption) (*lksdk.LocalTrackPublication, error) {
+	return nil, nil
+}
+
+func (p *fakeParticipant) PublishDataPacket(_ lksdk.DataPacket, opts ...lksdk.DataPublishOption) error {
+	p.sent = append(p.sent, opts)
+	return p.err
+}
+
+func (p *fakeParticipant) lastOptionCount(t *testing.T) int {
+	t.Helper()
+	require.NotEmpty(t, p.sent, "no digit was published")
+	return len(p.sent[len(p.sent)-1])
+}
+
+type interceptedWriter struct{ msdk.PCM16Writer }
+
+type recordingMedia struct {
+	call    CallIdentifier
+	wrapped []msdk.PCM16Writer
+	closes  atomic.Int32
+}
+
+func (m *recordingMedia) open(call CallIdentifier) (MediaInterceptor, error) {
+	m.call = call
+	return m, nil
+}
+
+func (m *recordingMedia) InboundAudio(w msdk.PCM16Writer) msdk.PCM16Writer {
+	cw := &interceptedWriter{w}
+	m.wrapped = append(m.wrapped, cw)
+	return cw
+}
+
+func (m *recordingMedia) InboundDTMFOptions() []lksdk.DataPublishOption {
+	return []lksdk.DataPublishOption{lksdk.WithDataPublishTopic("call-media")}
+}
+
+func (m *recordingMedia) OnClose() {
+	m.closes.Add(1)
+}
+
+var testCall = CallIdentifier{ProjectID: "p_1", CallID: "SCL_1", SipCallID: "sip-call-1"}
+
+// Without API keys Connect fails after the hook, before the join. The room is
+// then marked joined without a server.
+func newHookedRoom(t *testing.T, fn MediaInterceptorFunc) (*Room, *fakeParticipant) {
+	t.Helper()
+	r := NewRoom(logger.NewTestLogger(t), nil)
+	t.Cleanup(func() { _ = r.Close() })
+	p := &fakeParticipant{}
+	r.local = p
+	require.ErrorIs(t, r.Connect(t.Context(), &config.Config{}, RoomConfig{Call: testCall, MediaInterceptor: fn}), auth.ErrKeysMissing)
+	r.room.Store(lksdk.NewRoom(nil))
+	r.ready.Break()
+	return r, p
+}
+
+func leave(r *Room) {
+	r.newRoomCallback(&config.Config{}, RoomConfig{}).OnDisconnected()
+}
+
+func TestRoomMediaInterceptor(t *testing.T) {
+	t.Run("wraps the inbound audio and digits", func(t *testing.T) {
+		m := &recordingMedia{}
+		r, p := newHookedRoom(t, m.open)
+		require.Equal(t, testCall, m.call)
+
+		outbound, err := r.NewParticipantTrack(RoomSampleRate)
+		require.NoError(t, err)
+		inbound, err := r.GetInboundAudioWriter()
+		require.NoError(t, err)
+		require.Len(t, m.wrapped, 2)
+		require.Same(t, m.wrapped[0], outbound)
+		require.Same(t, m.wrapped[1], inbound)
+
+		require.NoError(t, r.GetInboundDTMFWriter(8000).WriteSample("5"))
+		require.Equal(t, 2, p.lastOptionCount(t), "reliable plus the interceptor's option")
+	})
+
+	closes := map[string]func(t *testing.T, r *Room){
+		"Close": func(t *testing.T, r *Room) { require.NoError(t, r.Close()) },
+		"CloseWithReason": func(t *testing.T, r *Room) {
+			require.NoError(t, r.CloseWithReason(livekit.DisconnectReason_CLIENT_INITIATED))
+		},
+		"participant left": func(t *testing.T, r *Room) { leave(r) },
+	}
+	for name, closeRoom := range closes {
+		t.Run("closes once on "+name, func(t *testing.T) {
+			m := &recordingMedia{}
+			r, _ := newHookedRoom(t, m.open)
+			closeRoom(t, r)
+			require.EqualValues(t, 1, m.closes.Load())
+			for _, again := range closes {
+				again(t, r)
+			}
+			require.EqualValues(t, 1, m.closes.Load())
+		})
+	}
+
+	t.Run("closes at Connect when the room closed first", func(t *testing.T) {
+		m := &recordingMedia{}
+		r := NewRoom(logger.NewTestLogger(t), nil)
+		require.NoError(t, r.Close())
+		require.ErrorIs(t, r.Connect(t.Context(), &config.Config{}, RoomConfig{MediaInterceptor: m.open}), auth.ErrKeysMissing)
+		require.NoError(t, r.Close())
+		require.EqualValues(t, 1, m.closes.Load())
+	})
+
+	t.Run("a digit after the participant left keeps its options", func(t *testing.T) {
+		m := &recordingMedia{}
+		r, p := newHookedRoom(t, m.open)
+		leave(r)
+		require.NoError(t, r.GetInboundDTMFWriter(8000).WriteSample("5"))
+		require.Equal(t, 2, p.lastOptionCount(t), "reliable plus the interceptor's option")
+	})
+}
+
+func TestInboundDTMFWriterErrorsCarryNoSample(t *testing.T) {
+	r, p := newHookedRoom(t, nil)
+	p.err = errors.New("publish failed")
+	w := r.GetInboundDTMFWriter(8000)
+	for _, sample := range []string{"12", "x", "5"} {
+		err := w.WriteSample(sample)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), sample)
+	}
+	require.Len(t, p.sent, 1, "only the valid digit is published")
 }

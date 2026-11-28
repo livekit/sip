@@ -73,6 +73,7 @@ type callManager struct {
 	tr              SIPTransport
 	getStateHandler GetStateHandler
 	getRoom         GetRoomFunc
+	interceptor     MediaInterceptorFunc
 	preferredRegion func(wsURL string) *livekit.RegionInfo
 	sealer          sealer.Sealer
 
@@ -109,6 +110,14 @@ func WithGetRoom(fn GetRoomFunc) CallManagerOption {
 		if fn != nil {
 			cm.getRoom = fn
 		}
+	}
+}
+
+// Gives each call's room a MediaInterceptor. A room from a custom GetRoomFunc gets
+// fn in RoomConfig.MediaInterceptor and decides itself whether to call it.
+func WithMediaInterceptor(fn MediaInterceptorFunc) CallManagerOption {
+	return func(cm *callManager) {
+		cm.interceptor = fn
 	}
 }
 

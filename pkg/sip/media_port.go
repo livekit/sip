@@ -460,6 +460,8 @@ type MediaPort interface {
 	// REQUIRES: The caller should not mutate the returned audio config.
 	NegotiatedAudio() *sdp.AudioConfig
 
+	TelephoneEvents() bool
+
 	// SetTimeout resets the media timeout with the given values.
 	//
 	// NOTE: This method is likely to go through additional changes.
@@ -877,6 +879,12 @@ func (p *mediaPort) NegotiatedAudio() *sdp.AudioConfig {
 		return nil
 	}
 	return &p.negotiated.Audio
+}
+
+func (p *mediaPort) TelephoneEvents() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.pipeline != nil && p.pipeline.dtmfToRoom != nil
 }
 
 func parseSDPWithRecovery[T any](log logger.Logger, mon *stats.CallMonitor, fn func(*msdk.CodecSet, []byte) (*T, error), codecs *msdk.CodecSet, data []byte) (res *T, err error) {

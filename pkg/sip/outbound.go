@@ -461,18 +461,13 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 		// Call the handler asynchronously to avoid blocking
 		if c.cm.handler != nil {
 			state := c.state
-			callID := state.Info().CallId
-			go func(tid traceid.ID) {
+			id := c.callIdentifier()
+			go func() {
 				ctx := context.WithoutCancel(ctx)
 				ctx, span := Tracer.Start(ctx, "sip.outbound.OnSessionEnd")
 				defer span.End()
-				c.cm.handler.OnSessionEnd(ctx, &CallIdentifier{
-					TraceID:   tid,
-					ProjectID: c.projectID,
-					CallID:    callID,
-					SipCallID: c.cc.SIPCallID(),
-				}, state, end.Term.Reason)
-			}(c.tid)
+				c.cm.handler.OnSessionEnd(ctx, &id, state, end.Term.Reason)
+			}()
 		}
 	})
 	return done
@@ -506,6 +501,24 @@ func (c *outboundCall) connectSIP(ctx context.Context) error {
 	return nil
 }
 
+func (c *outboundCall) callIdentifier() CallIdentifier {
+	return CallIdentifier{
+		TraceID:   c.tid,
+		ProjectID: c.projectID,
+		CallID:    string(c.cc.ID()),
+		SipCallID: c.cc.SIPCallID(),
+	}
+}
+
+// The media port is set before the call is visible and never replaced.
+func (c *outboundCall) dialog() *Dialog {
+	d := c.cc.Dialog()
+	if d != nil {
+		d.TelephoneEvents = c.media.TelephoneEvents()
+	}
+	return d
+}
+
 func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getRoom GetRoomFunc) error {
 	ctx, span := Tracer.Start(ctx, "sip.outbound.connectToRoom")
 	defer span.End()
@@ -522,6 +535,8 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 	attrs[livekit.AttrSIPCallStatus] = CallDialing.Attribute()
 	lkNew.Participant.Attributes = attrs
 	lkNew.OnRoomAudio = c.state.roomAudioSent
+	lkNew.Call = c.callIdentifier()
+	lkNew.MediaInterceptor = c.cm.interceptor
 	r := getRoom(c.log(), &c.stats.Room)
 	if err := r.Connect(ctx, c.cm.conf, c.cm.withPreferredRegion(lkNew)); err != nil {
 		_ = r.Close()
@@ -872,7 +887,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 	}
 	c.sigTs.AckTime = time.Now()
 	// The dialog is established: the remote side answered and this side sent the ACK.
-	c.state.EmitDialog(c.cc.Dialog())
+	c.state.EmitDialog(c.dialog())
 	joinDur()
 
 	if ctx.Err() != nil {

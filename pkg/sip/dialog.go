@@ -64,6 +64,12 @@ type Dialog struct {
 	// LocalSDP and RemoteSDP are the last session descriptions each side sent.
 	LocalSDP  []byte `json:"local_sdp"`
 	RemoteSDP []byte `json:"remote_sdp"`
+
+	// Whether the media pipeline decodes RFC 4733 telephone events. A
+	// re-INVITE does not rebuild the pipeline, so this keeps the first
+	// negotiation's choice even when a later SDP adds or drops
+	// telephone-event.
+	TelephoneEvents bool `json:"telephone_events"`
 }
 
 // DialogState is the state of a dialog (RFC 3261 section 12).

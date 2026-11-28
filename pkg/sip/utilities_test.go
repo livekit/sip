@@ -908,12 +908,13 @@ func (t *testSIPServerTransaction) WaitResponseTimeout(tb testing.TB, d time.Dur
 
 // TestSIPConfig holds configuration for creating a testSIPHarness fixture.
 type TestSIPConfig struct {
-	Region      string          // Defaults to "test"
-	Config      *config.Config  // Creates minimal config if nil
-	Monitor     *stats.Monitor  // Minimal monitor if nil
-	GetIOClient GetStateHandler // MockIOInfoClient if nil
-	GetRoom     GetRoomFunc     // newTestRoom if nil
-	Handler     Handler         // empty TestHandler if nil
+	Region           string          // Defaults to "test"
+	Config           *config.Config  // Creates minimal config if nil
+	Monitor          *stats.Monitor  // Minimal monitor if nil
+	GetIOClient      GetStateHandler // MockIOInfoClient if nil
+	GetRoom          GetRoomFunc     // newTestRoom if nil
+	Handler          Handler         // empty TestHandler if nil
+	MediaInterceptor MediaInterceptorFunc
 	// ResolveAddr answers ResolveAddrPreferSRV. Resolution fails if nil.
 	ResolveAddr func(network, host string, port int, sipScheme string) (netip.AddrPort, error)
 }
@@ -1108,7 +1109,7 @@ func NewTestSIP(t testing.TB, cfg TestSIPConfig) *testSIPHarness {
 
 	srv := NewServer(cfg.Config, log)
 	srv.sconf = sconf
-	manager := newCallManager(srv, client, cfg.Region, cfg.Config, sconf, log, cfg.Monitor, newTestNonces(t), cfg.GetIOClient, WithGetRoom(cfg.GetRoom))
+	manager := newCallManager(srv, client, cfg.Region, cfg.Config, sconf, log, cfg.Monitor, newTestNonces(t), cfg.GetIOClient, WithGetRoom(cfg.GetRoom), WithMediaInterceptor(cfg.MediaInterceptor))
 	manager.SetHandler(cfg.Handler)
 	t.Cleanup(srv.Stop)
 	t.Cleanup(manager.Stop)

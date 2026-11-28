@@ -481,7 +481,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		// TODO(alexfish): Reply with the new SDP.
 		cc.AcceptAsKeepAlive(existing.cc.OwnSDP())
 		existing.cc.acceptedReinvite(req, cc.InviteCSeq(), sdpBodyFromRequest(req))
-		existing.state.EmitDialog(existing.cc.Dialog())
+		existing.state.EmitDialog(existing.dialog())
 		return nil
 	}
 
@@ -508,7 +508,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		// TODO(alexfish): Reply with the new SDP.
 		cc.AcceptAsKeepAlive(localSDP)
 		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), localSDP)
-		oc.state.EmitDialog(oc.cc.Dialog())
+		oc.state.EmitDialog(oc.dialog())
 		return nil
 	}
 
@@ -1213,7 +1213,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	// The dialog is established: this side answered. The ACK may still be on
 	// its way, and a lost ACK does not end a call that has media. A call with
 	// no ACK and no media ends, and its handler sees the end.
-	c.state.EmitDialog(c.cc.Dialog())
+	c.state.EmitDialog(c.dialog())
 
 	c.started.Break()
 
@@ -1792,17 +1792,13 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 		}
 
 		state := c.state
-		go func(tid traceid.ID) {
+		id := c.callIdentifier()
+		go func() {
 			ctx := context.WithoutCancel(ctx)
 			ctx, span := Tracer.Start(ctx, "sip.inbound.OnSessionEnd")
 			defer span.End()
-			h.OnSessionEnd(ctx, &CallIdentifier{
-				TraceID:   tid,
-				ProjectID: c.projectID,
-				CallID:    c.call.LkCallId,
-				SipCallID: c.call.SipCallId,
-			}, state, end.Term.Reason)
-		}(c.tid)
+			h.OnSessionEnd(ctx, &id, state, end.Term.Reason)
+		}()
 	}
 
 	c.cancel()
@@ -1931,6 +1927,26 @@ func (c *inboundCall) setStatus(v CallStatus) {
 	})
 }
 
+func (c *inboundCall) callIdentifier() CallIdentifier {
+	return CallIdentifier{
+		TraceID:   c.tid,
+		ProjectID: c.projectID,
+		CallID:    c.call.LkCallId,
+		SipCallID: c.call.SipCallId,
+	}
+}
+
+func (c *inboundCall) dialog() *Dialog {
+	d := c.cc.Dialog()
+	c.mmu.Lock()
+	mp := c.media
+	c.mmu.Unlock()
+	if d != nil && mp != nil {
+		d.TelephoneEvents = mp.TelephoneEvents()
+	}
+	return d
+}
+
 func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomConfig, status CallStatus) error {
 	ctx, span := Tracer.Start(ctx, "sip.inbound.createLiveKitParticipant")
 	defer span.End()
@@ -1939,6 +1955,8 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 		partConf.Attributes = make(map[string]string)
 	}
 	rconf.OnRoomAudio = c.state.roomAudioSent
+	rconf.Call = c.callIdentifier()
+	rconf.MediaInterceptor = c.cm.interceptor
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}

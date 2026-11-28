@@ -427,7 +427,8 @@ type serviceTest struct {
 }
 
 type serviceTestConfig struct {
-	GetRoom GetRoomFunc
+	GetRoom          GetRoomFunc
+	MediaInterceptor MediaInterceptorFunc
 	// GetStateHandler overrides where CallState flushes go. Defaults to the
 	// no-op RPC handler.
 	GetStateHandler GetStateHandler
@@ -504,6 +505,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		newTestNonces(t),
 		options.GetStateHandler,
 		WithGetRoom(options.GetRoom),
+		WithMediaInterceptor(options.MediaInterceptor),
 	)
 
 	handler := &TestHandler{}

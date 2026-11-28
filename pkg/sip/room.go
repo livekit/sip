@@ -229,6 +229,68 @@ func DefaultGetRoomFunc(log logger.Logger, st *RoomStats) RoomInterface {
 	return NewRoom(log, st)
 }
 
+// Optional. Lets the host see and shape the inbound media of one call's room:
+// what the SIP side sends into the room.
+type MediaInterceptor interface {
+	// Wraps every writer that carries inbound audio to the room.
+	InboundAudio(w msdk.PCM16Writer) msdk.PCM16Writer
+	// Extra options for each inbound digit the room publishes, also after
+	// OnClose.
+	InboundDTMFOptions() []lksdk.DataPublishOption
+	// Runs once, when the room closes or its participant leaves. It must not
+	// block: it can run on the room's event goroutine.
+	OnClose()
+}
+
+// Called by Room.Connect before it joins. An error fails Connect, and a nil
+// MediaInterceptor leaves the call's media as it is.
+type MediaInterceptorFunc func(call CallIdentifier) (MediaInterceptor, error)
+
+// Holds a call's MediaInterceptor and closes it once, whether the room closes before
+// or after Connect opens it. Kept after the close, so a digit still on its way
+// out gets its options.
+type interceptorState struct {
+	mu     sync.Mutex
+	media  MediaInterceptor
+	closed bool
+}
+
+func (h *interceptorState) open(m MediaInterceptor) {
+	h.mu.Lock()
+	prev, closed := h.media, h.closed
+	h.media = m
+	h.mu.Unlock()
+	if closed {
+		m.OnClose()
+	} else if prev != nil {
+		prev.OnClose()
+	}
+}
+
+func (h *interceptorState) close() {
+	h.mu.Lock()
+	m, closed := h.media, h.closed
+	h.closed = true
+	h.mu.Unlock()
+	if m != nil && !closed {
+		m.OnClose()
+	}
+}
+
+func (h *interceptorState) get() MediaInterceptor {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.media
+}
+
+// The SDK participant's publishing calls. Publishing on a real participant
+// needs a server, so tests set Room.local.
+type localParticipant interface {
+	Identity() string
+	PublishTrack(track webrtc.TrackLocal, opts *lksdk.TrackPublicationOptions, pubOpts ...lksdk.LocalTrackPublishOption) (*lksdk.LocalTrackPublication, error)
+	PublishDataPacket(pck lksdk.DataPacket, opts ...lksdk.DataPublishOption) error
+}
+
 type Room struct {
 	log     logger.Logger
 	roomLog logger.Logger // deferred logger
@@ -254,6 +316,8 @@ type Room struct {
 	stopped        core.Fuse
 	closed         core.Fuse
 	stats          *RoomStats
+	media          interceptorState
+	local          localParticipant
 }
 
 type ParticipantConfig struct {
@@ -276,6 +340,11 @@ type RoomConfig struct {
 	// frame that goes to the SIP side.
 	OnRoomAudio     RoomAudioFunc
 	PreferredRegion *livekit.RegionInfo
+	// Set by sip from its own call, after dispatch, so it never echoes a
+	// participant attribute.
+	Call CallIdentifier
+	// Set by sip from WithMediaInterceptor.
+	MediaInterceptor MediaInterceptorFunc
 }
 
 func NewRoom(log logger.Logger, st *RoomStats) *Room {
@@ -387,6 +456,15 @@ func (r *Room) subscribeTo(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemotePa
 }
 
 func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfig) error {
+	if rconf.MediaInterceptor != nil {
+		m, err := rconf.MediaInterceptor(rconf.Call)
+		if err != nil {
+			return err
+		}
+		if m != nil {
+			r.media.open(m)
+		}
+	}
 	if rconf.WsUrl == "" {
 		rconf.WsUrl = conf.WsUrl
 	}
@@ -621,6 +699,7 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 			r.onReconnected()
 		},
 		OnDisconnected: func() {
+			r.media.close()
 			r.stopped.Break()
 		},
 		OnDisconnectedWithReason: func(reason lksdk.DisconnectionReason) {
@@ -786,6 +865,7 @@ func (r *Room) CloseWithReason(reason livekit.DisconnectReason) error {
 	if r == nil {
 		return nil
 	}
+	r.media.close()
 	var errs []error
 	r.closed.Once(func() {
 		defer r.stats.Closed.Store(true)
@@ -830,7 +910,7 @@ func (r *Room) NewParticipantTrack(sampleRate int) (msdk.WriteCloser[msdk.PCM16S
 	if room == nil {
 		return nil, errRoomClosed
 	}
-	p := room.LocalParticipant
+	p := r.publisher(room)
 	if _, err = p.PublishTrack(track, &lksdk.TrackPublicationOptions{
 		Name: p.Identity(),
 	}); err != nil {
@@ -840,7 +920,18 @@ func (r *Room) NewParticipantTrack(sampleRate int) (msdk.WriteCloser[msdk.PCM16S
 	if err != nil {
 		return nil, err
 	}
-	return newMediaWriterCount(pw, &r.stats.PublishedFrames, &r.stats.PublishedSamples), nil
+	w := newMediaWriterCount(pw, &r.stats.PublishedFrames, &r.stats.PublishedSamples)
+	if m := r.media.get(); m != nil {
+		return m.InboundAudio(w), nil
+	}
+	return w, nil
+}
+
+func (r *Room) publisher(room *lksdk.Room) localParticipant {
+	if r.local != nil {
+		return r.local
+	}
+	return room.LocalParticipant
 }
 
 // Opus encodes each write as one packet, so a SIP ptime other than 20 ms is cut into the track's 20 ms frames first.
@@ -860,7 +951,7 @@ func (r *Room) SendData(data lksdk.DataPacket, opts ...lksdk.DataPublishOption) 
 	if room == nil {
 		return nil
 	}
-	return room.LocalParticipant.PublishDataPacket(data, opts...)
+	return r.publisher(room).PublishDataPacket(data, opts...)
 }
 
 func (r *Room) NewTrack() *mixer.Input {
@@ -908,16 +999,20 @@ func (w *inboundDTMFWriter) Close() error {
 
 func (w *inboundDTMFWriter) WriteSample(sample string) error {
 	if len(sample) != 1 {
-		return fmt.Errorf("invalid DTMF sample length %d: %v", len(sample), sample)
+		return fmt.Errorf("invalid DTMF sample length %d", len(sample))
 	}
 	code, tones := dtmf.Tone(byte(sample[0]))
 	if len(tones) == 0 {
-		return fmt.Errorf("invalid DTMF sample %v", sample)
+		return errors.New("invalid DTMF sample")
+	}
+	opts := []lksdk.DataPublishOption{lksdk.WithDataPublishReliable(true)}
+	if m := w.r.media.get(); m != nil {
+		opts = append(opts, m.InboundDTMFOptions()...)
 	}
 	return w.r.SendData(&livekit.SipDTMF{
 		Code:  uint32(code),
 		Digit: sample,
-	}, lksdk.WithDataPublishReliable(true))
+	}, opts...)
 }
 
 // roomOverrideLogger converts errors to warnings and ignore debug
