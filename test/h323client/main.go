@@ -17,6 +17,11 @@
 //
 //	go run ./test/h323client -gk 127.0.0.1:1719 -e164 1001 -h323id "Room A"
 //	go run ./test/h323client -gk gk.example.com:1719 -e164 1001 -h323id roomA -password secret -auth md5
+//
+// With -call, it also calls an alias once registered (ARQ, then a Setup with Fast Start), sends a
+// 1 kHz tone as G.711 µ-law RTP, reports the RTP it receives, and hangs up after -duration.
+//
+//	go run ./test/h323client -gk gk.example.com:1719 -e164 1001 -call my-test-room -duration 20s
 package main
 
 import (
@@ -46,6 +51,11 @@ type client struct {
 	verbose  bool
 }
 
+var (
+	callAlias    string
+	callDuration time.Duration
+)
+
 func main() {
 	var (
 		gk        = flag.String("gk", "127.0.0.1:1719", "gatekeeper RAS address")
@@ -60,6 +70,8 @@ func main() {
 		stay      = flag.Bool("stay", false, "stay registered: keep sending keepalives until killed, never unregister")
 		verbose   = flag.Bool("v", false, "print the messages in hex")
 	)
+	flag.StringVar(&callAlias, "call", "", "once registered, call this alias (a room)")
+	flag.DurationVar(&callDuration, "duration", 20*time.Second, "how long the call lasts")
 	flag.Parse()
 	if *e164 == "" && *h323id == "" {
 		fmt.Fprintln(os.Stderr, "need -e164 and/or -h323id")
@@ -134,6 +146,13 @@ func run(gk, e164, h323id, password, auth string, ttl uint32, keepalives int, ev
 		return fmt.Errorf("registration refused: %s", describe(resp))
 	}
 	id, granted := rcf.EndpointID, rcf.TimeToLive
+	if callAlias != "" {
+		if err := c.placeCall(id, aliases, vendor); err != nil {
+			fmt.Println("call failed:", err)
+		}
+		keepalives = 0
+		stay = false
+	}
 	pause := every
 	if pause == 0 {
 		pause = time.Duration(max(granted, 3)) * time.Second / 3
@@ -209,6 +228,13 @@ func (c *client) request(m h225.Message) (h225.Message, error) {
 		if tok != nil {
 			r.CryptoTokens = []h225.CryptoH323Token{*tok}
 		}
+	case *h225.AdmissionRequest:
+		r.RequestSeqNum = c.seq
+		if tok != nil {
+			r.CryptoTokens = []h225.CryptoH323Token{*tok}
+		}
+	case *h225.DisengageRequest:
+		r.RequestSeqNum = c.seq
 	}
 	raw, err := h225.Encode(m)
 	if err != nil {
@@ -292,6 +318,8 @@ func summary(m h225.Message) string {
 		return fmt.Sprintf("aliases=%v ttl=%d", r.TerminalAlias, r.TimeToLive)
 	case *h225.UnregistrationRequest:
 		return "endpointID=" + r.EndpointID
+	case *h225.AdmissionRequest:
+		return fmt.Sprintf("dialing %v", r.DestinationInfo)
 	}
 	return ""
 }
@@ -324,6 +352,12 @@ func describe(m h225.Message) string {
 		return "RRJ reason=" + name
 	case *h225.UnregistrationConfirm:
 		return "UCF"
+	case *h225.AdmissionConfirm:
+		return fmt.Sprintf("ACF callSignal=%s bandwidth=%d", r.DestCallSignalAddr, r.BandWidth)
+	case *h225.AdmissionReject:
+		return fmt.Sprintf("ARJ reason=%d", r.Reason)
+	case *h225.DisengageConfirm:
+		return "DCF"
 	case *h225.UnregistrationReject:
 		return fmt.Sprintf("URJ reason=%d", r.Reason)
 	}

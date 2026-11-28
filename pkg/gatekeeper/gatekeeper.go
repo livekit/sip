@@ -20,8 +20,9 @@
 // protocol h323 next to the extension's SIP devices. Accounts, the H.235 password checks and
 // brute-force bans go through the registrar.
 //
-// Calls (admission, H.225.0 call signalling, H.245) are not handled yet: admission requests are
-// refused.
+// Registered endpoints may call rooms: their admission requests point them at our H.225.0
+// call signalling port (pkg/h323/call), where the call joins the room through the SIP service's
+// pipeline. Calls to endpoints are not placed yet.
 package gatekeeper
 
 import (
@@ -88,6 +89,8 @@ type Server struct {
 
 	// rasAddr is the address endpoints are told to reach us at.
 	rasAddr netip.AddrPort
+	// admitted are calls admitted by ARQ, by call identifier, until their Setup arrives.
+	admitted *expirable.LRU[h225.GUID, admission]
 
 	mu     sync.Mutex
 	conn   *net.UDPConn
@@ -107,16 +110,17 @@ func New(reg *registrar.Registrar, eps EndpointStore, log logger.Logger) (*Serve
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
-		conf:   conf,
-		reg:    reg,
-		eps:    eps,
-		log:    log.WithComponent("gatekeeper"),
-		now:    reg.Now,
-		newID:  newEndpointID,
-		replay: expirable.NewLRU[string, string](replayCacheSize, nil, 2*conf.TimestampWindow),
-		sem:    make(chan struct{}, maxInFlight),
-		ctx:    ctx,
-		cancel: cancel,
+		conf:     conf,
+		reg:      reg,
+		eps:      eps,
+		log:      log.WithComponent("gatekeeper"),
+		now:      reg.Now,
+		newID:    newEndpointID,
+		replay:   expirable.NewLRU[string, string](replayCacheSize, nil, 2*conf.TimestampWindow),
+		admitted: expirable.NewLRU[h225.GUID, admission](admissionCacheSize, nil, admissionTTL),
+		sem:      make(chan struct{}, maxInFlight),
+		ctx:      ctx,
+		cancel:   cancel,
 	}, nil
 }
 
@@ -269,6 +273,21 @@ func (s *Server) Handle(ctx context.Context, raw []byte, src netip.AddrPort, mul
 			return nil, src
 		}
 		resp, sign = s.onURQ(ctx, m, raw, src)
+	case *h225.AdmissionRequest:
+		if multicast {
+			return nil, src
+		}
+		resp = s.onARQ(ctx, m, raw, src)
+	case *h225.DisengageRequest:
+		if multicast {
+			return nil, src
+		}
+		resp = s.onDRQ(m, src)
+	case *h225.BandwidthRequest:
+		if multicast {
+			return nil, src
+		}
+		resp = s.onBRQ(m)
 	case *h225.Other:
 		if multicast {
 			return nil, src
@@ -801,16 +820,8 @@ func (s *Server) onOther(m *h225.Other, raw []byte, src netip.AddrPort) h225.Mes
 		return nil
 	}
 	switch m.Tag() {
-	case h225.TagARQ:
-		// Calls are not handled yet.
-		s.log.Infow("ARQ refused: H.323 calls are not supported yet", "source", src.String())
-		return &h225.AdmissionReject{RequestSeqNum: m.SeqNum(), Reason: h225.ARJRequestDenied}
 	case h225.TagLRQ:
 		return &h225.LocationReject{RequestSeqNum: m.SeqNum(), Reason: h225.LRJRequestDenied}
-	case h225.TagBRQ:
-		return &h225.BandwidthReject{RequestSeqNum: m.SeqNum(), Reason: h225.BRJUndefinedReason}
-	case h225.TagDRQ:
-		return &h225.DisengageConfirm{RequestSeqNum: m.SeqNum()}
 	case h225.TagNonStandard:
 		return &h225.UnknownMessageResponse{RequestSeqNum: m.SeqNum(), MessageNotUnderstood: raw}
 	}

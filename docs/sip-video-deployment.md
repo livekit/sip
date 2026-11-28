@@ -199,6 +199,7 @@ each trunk's SIP traffic at the matching deployment.
 | 5061 | TCP | SIP over TLS (`tls.port`), if used |
 | 10000–20000 | UDP | RTP and RTCP for audio and video (`rtp_port`) |
 | 1719 | UDP | H.323 gatekeeper RAS (`registrar.h323.ras_port`), if enabled |
+| 1720 | TCP | H.323 call signalling (`registrar.h323.call_port`), if enabled |
 | 1718 | UDP (multicast 224.0.1.41) | H.323 gatekeeper discovery, if `multicast_discovery` |
 | 8080 | TCP | health checks (`health_port`); internal only |
 | 6789 | TCP | Prometheus metrics (`prometheus_port`); internal only |
@@ -700,7 +701,7 @@ Losing them is harmless: endpoints register again within one registration period
 
 The registrar can also be an H.323 gatekeeper (H.225.0 RAS). H.323 endpoints register extensions of the same
 domain: an endpoint registering E.164 `1001` becomes extension `1001@crc.daakia.ai`, next to that extension's SIP
-devices. **Only registration is implemented so far: H.323 calls are not.**
+devices. Registered endpoints can also **call rooms with audio** (section 12.8).
 
 What it does:
 
@@ -717,9 +718,8 @@ What it does:
   verified password token, only the address the endpoint registered from may unregister it.
 - **The same device registering again** (a reboot, a retransmitted RRQ) keeps its identifier and one
   registration. A device moving to another extension frees the old one.
-- **Calls:** ARQ gets ARJ `requestDenied`, LRQ gets LRJ, BRQ gets BRJ, DRQ gets DCF. A SIP endpoint calling an
-  extension that only has H.323 devices gets 480 Temporarily Unavailable. Extensions with both keep ringing
-  their SIP devices.
+- **Calls:** see 12.8. LRQ gets LRJ. A SIP endpoint calling an extension that only has H.323 devices gets 480
+  Temporarily Unavailable; extensions with both keep ringing their SIP devices.
 
 Configuration (inside `registrar`, which must be enabled):
 
@@ -737,6 +737,8 @@ registrar:
     max_ttl: 3600
     nat_max_ttl: 120              # cap when the RRQ comes from another address than the RAS address declared
     timestamp_window: 5m          # how far an H.235 timestamp may be from our clock
+    call_port: 1720               # H.225.0 call signalling (TCP), see 12.8
+    disable_calls: false          # true: registration only
 ```
 
 The gatekeeper listens on `listen_ip` (all addresses when unset) and gives endpoints the SIP signaling IP as its
@@ -784,9 +786,57 @@ go run ./test/h323client -gk 127.0.0.1:1719 -e164 1001 -h323id roomA -password s
 
 **Metrics:** `livekit_sip_h323_ras_total{message,result}` counts requests by message and answer.
 
-**Limits:** calls (H.225.0 call signalling, H.245, H.460.18/19 NAT traversal) are not implemented; the
-gatekeeper never sends IRQs (endpoints stay registered through keepalives); it does not tell an endpoint replaced
-by another one (the replaced endpoint learns it at its next keepalive).
+**Limits:** the gatekeeper never sends IRQs (endpoints stay registered through keepalives); it does not tell an
+endpoint replaced by another one (the replaced endpoint learns it at its next keepalive).
+
+### 12.8 H.323 calls into rooms
+
+A registered H.323 endpoint dials a room the way a SIP phone does, and is in the room with audio both ways.
+
+1. The endpoint asks its gatekeeper (us) for admission (ARQ). A registered endpoint gets ACF, pointing it at
+   our call signalling port (TCP `call_port`, default 1720, on the signaling IP). Others get ARJ
+   `callerNotRegistered`.
+2. Its Setup arrives on TCP 1720. It is accepted only from a registered endpoint: the admitted call from the same
+   address, or the endpoint identifier in the Setup from its registered address. Anything else gets
+   ReleaseComplete (cause 21).
+3. The call goes through **LiveKit's trunk authentication and dispatch rules, as a SIP call does**:
+   - from: the caller's extension;
+   - to: the dialed alias (the H.323 name or number, e.g. `my-test-room`);
+   - source: the endpoint's public address.
+
+   An inbound trunk must accept it, and a dispatch rule picks the room; PIN-protected rules prompt for the PIN.
+   A trunk that asks for a password accepts the call: the endpoint is authenticated by its registration instead.
+   No matching rule gets ReleaseComplete (cause 1).
+4. **Media:**
+   - **Codecs:** G.722, G.711 µ-law or A-law, preferred in that order, within the dispatch rule's codec
+     settings.
+   - **Negotiation:** Fast Start when the endpoint proposes it. Otherwise H.245 (capabilities, master/slave,
+     logical channels), tunnelled in the call signalling, or on a separate TCP connection when the endpoint does
+     not tunnel (Poly). For a separate connection we listen on an ephemeral TCP port, give it in the Connect,
+     and accept the connection only from the caller's address. The endpoint connects to us, so this works
+     from behind NAT, but the firewall must allow inbound TCP to ephemeral ports from H.323 endpoints.
+   - **NAT:** media is sent where the endpoint's RTP comes from (symmetric RTP), so endpoints behind NAT work
+     without H.460.18/19.
+   - **Ports:** the same RTP range and media IP as SIP.
+5. DTMF (H.245 user input and RFC 2833 events, payload type 101) goes to the room, and is used for PINs.
+6. **Ending the call:**
+   - The endpoint hanging up, the room closing, the participant being removed, the media timing out or the
+     maximum call duration all end the call.
+   - The endpoint gets ReleaseComplete (cause 16).
+   - Its DRQ gets DCF.
+
+Open TCP 1720 inbound, in addition to UDP 1719 and the RTP range. On a Poly, dial the room by its name or number
+with the H.323 call type. To try it without an endpoint:
+
+```bash
+go run ./test/h323client -gk <server>:1719 -e164 1001 -h323id roomA -call my-test-room -duration 20s
+```
+
+It registers, calls, sends a 1 kHz tone as G.711 µ-law, prints the RTP it receives, hangs up, disengages and
+unregisters.
+
+Not supported yet: calls to H.323 endpoints (outbound, extension to extension), video and content, H.460.18/19,
+H.235 media encryption, and Q.931 overlap dialling.
 
 ---
 

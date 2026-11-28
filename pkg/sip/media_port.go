@@ -863,6 +863,17 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	return answerData, nil
 }
 
+// DirectMediaPort configures media without SDP, from addresses and a codec negotiated by
+// another protocol (H.323).
+type DirectMediaPort interface {
+	ConfigureDirect(c *sdp.MediaConfig) error
+}
+
+// ConfigureDirect configures the media port from an already negotiated configuration.
+func (p *mediaPort) ConfigureDirect(c *sdp.MediaConfig) error {
+	return p.configure(c, nil)
+}
+
 func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 	if len(answerData) == 0 {
 		return errors.New("no answer provided")

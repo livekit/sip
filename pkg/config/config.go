@@ -244,6 +244,13 @@ type GatekeeperConfig struct {
 	NATMaxTTL int `yaml:"nat_max_ttl"`
 	// TimestampWindow is how far an H.235 token's timestamp may be from our clock. Default 5m.
 	TimestampWindow time.Duration `yaml:"timestamp_window"`
+
+	// CallPort is the TCP port of H.225.0 call signalling: registered endpoints call rooms
+	// through it. Default 1720.
+	CallPort int `yaml:"call_port"`
+	// DisableCalls keeps H.323 to registration only: admission requests are refused and
+	// nothing listens on CallPort.
+	DisableCalls bool `yaml:"disable_calls"`
 }
 
 // RegistrarAuthConfig selects how registering devices are authenticated.
@@ -325,6 +332,7 @@ func (r *RegistrarConfig) applyDefaults() error {
 			return fmt.Errorf("registrar.h323.gatekeeper_id is longer than 128 characters")
 		}
 		def(&g.RASPort, 1719)
+		def(&g.CallPort, 1720)
 		def(&g.DefaultTTL, 300)
 		def(&g.MinTTL, 30)
 		def(&g.MaxTTL, 3600)

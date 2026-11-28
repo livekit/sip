@@ -18,9 +18,11 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -39,6 +41,8 @@ import (
 	"github.com/livekit/sip/pkg/config"
 	"github.com/livekit/sip/pkg/errors"
 	"github.com/livekit/sip/pkg/gatekeeper"
+	h323call "github.com/livekit/sip/pkg/h323/call"
+	"github.com/livekit/sip/pkg/h323/h225"
 	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/sealer"
 	"github.com/livekit/sip/pkg/service"
@@ -169,6 +173,31 @@ func runService(ctx context.Context, c *cli.Command) error {
 			return err
 		}
 		defer gk.Stop()
+
+		if !conf.Registrar.H323.DisableCalls {
+			// Registered H.323 endpoints call rooms: H.225.0 call signalling on the call port.
+			l, err := h323call.Listen(net.JoinHostPort(conf.ListenIP, strconv.Itoa(conf.Registrar.H323.CallPort)), h323call.Config{
+				Vendor:      h225.VendorIdentifier{ProductID: []byte("LiveKit SIP"), VersionID: []byte(version.Version)},
+				DisplayName: conf.Registrar.Domain,
+				// Callers that do not tunnel H.245 (Poly) connect to us for it.
+				H245Bind:      conf.ListenIP,
+				H245Advertise: sipsrv.GetServiceConfig().SignalingIP,
+			}, log.WithComponent("h323"))
+			if err != nil {
+				return fmt.Errorf("h323 call signalling: %w", err)
+			}
+			defer l.Close()
+			go func() {
+				err := manager.ServeH323(l, func(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (string, bool) {
+					c, ok := gk.CallerOf(ctx, src, callID, endpointID)
+					return c.Extension, ok
+				})
+				if err != nil {
+					log.Errorw("H.323 call signalling stopped", err)
+				}
+			}()
+			log.Infow("H.323 calls enabled", "callSignal", l.Addr().String(), "advertised", gk.CallSignalAddress().String())
+		}
 	}
 
 	go func() {

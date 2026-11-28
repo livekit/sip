@@ -163,10 +163,8 @@ func TestResponsesRoundTrip(t *testing.T) {
 
 func TestOtherSeqNum(t *testing.T) {
 	for _, m := range []Message{
-		&AdmissionReject{RequestSeqNum: 11, Reason: ARJRequestDenied},
 		&LocationReject{RequestSeqNum: 12, Reason: LRJRequestDenied},
 		&BandwidthReject{RequestSeqNum: 13, Reason: BRJUndefinedReason, AllowedBandwidth: 640},
-		&DisengageConfirm{RequestSeqNum: 14},
 		&UnknownMessageResponse{RequestSeqNum: 15, MessageNotUnderstood: []byte{1, 2, 3}},
 	} {
 		enc, err := Encode(m)
@@ -174,26 +172,61 @@ func TestOtherSeqNum(t *testing.T) {
 		dec, err := Decode(enc)
 		require.NoError(t, err, m.Tag().String())
 		o, ok := dec.(*Other)
-		require.True(t, ok)
+		require.True(t, ok, m.Tag().String())
 		require.Equal(t, m.Tag(), o.Tag())
 		require.True(t, o.HasSeqNum)
 		require.Equal(t, m.SeqNum(), o.SeqNum())
 	}
 }
 
-// An ARQ built by hand: we only read its sequence number.
-func TestARQSeqNum(t *testing.T) {
-	enc := per.Encode(func(w *per.Writer) {
-		w.Choice(int(TagARQ), int(rasRootAlternatives), true)
-		w.Bit(false)
-		w.Bits(0, 7) // no optional fields
-		w.Constrained(321, 1, 65535)
-		w.Choice(0, 4, true) // callType pointToPoint
+func TestAdmissionRoundTrip(t *testing.T) {
+	conf := GUID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	callID := GUID{16, 15, 14}
+	arq := roundTrip(t, &AdmissionRequest{
+		RequestSeqNum:      321,
+		CallModel:          -1,
+		EndpointID:         "ep1",
+		DestinationInfo:    []AliasAddress{H323ID("my-test-room")},
+		SrcInfo:            []AliasAddress{DialedDigits("52798953"), H323ID("Studio")},
+		SrcCallSignalAddr:  ta("192.168.1.9:1720"),
+		BandWidth:          7680,
+		CallReferenceValue: 77,
+		ConferenceID:       conf,
+		CallIdentifier:     callID,
 	})
-	dec, err := Decode(enc)
-	require.NoError(t, err)
-	require.Equal(t, TagARQ, dec.Tag())
-	require.EqualValues(t, 321, dec.SeqNum())
+	require.EqualValues(t, 321, arq.RequestSeqNum)
+	require.Equal(t, -1, arq.CallModel)
+	require.Equal(t, "ep1", arq.EndpointID)
+	require.Equal(t, "my-test-room", arq.DestinationInfo[0].Value)
+	require.Equal(t, "52798953", arq.SrcInfo[0].Value)
+	require.Equal(t, "192.168.1.9:1720", arq.SrcCallSignalAddr.String())
+	require.EqualValues(t, 7680, arq.BandWidth)
+	require.EqualValues(t, 77, arq.CallReferenceValue)
+	require.Equal(t, conf, arq.ConferenceID)
+	require.Equal(t, callID, arq.CallIdentifier)
+	require.False(t, arq.AnswerCall)
+
+	acf := roundTrip(t, &AdmissionConfirm{RequestSeqNum: 321, BandWidth: 7680, CallModel: CallModelDirect, DestCallSignalAddr: ta("203.0.113.1:1720")})
+	require.EqualValues(t, 7680, acf.BandWidth)
+	require.Equal(t, CallModelDirect, acf.CallModel)
+	require.Equal(t, "203.0.113.1:1720", acf.DestCallSignalAddr.String())
+
+	arj := roundTrip(t, &AdmissionReject{RequestSeqNum: 11, Reason: ARJCallerNotRegistered})
+	require.Equal(t, ARJCallerNotRegistered, arj.Reason)
+
+	drq := roundTrip(t, &DisengageRequest{RequestSeqNum: 9, EndpointID: "ep1", ConferenceID: conf, CallReferenceValue: 77, Reason: DRQNormalDrop, CallIdentifier: callID})
+	require.Equal(t, "ep1", drq.EndpointID)
+	require.Equal(t, DRQNormalDrop, drq.Reason)
+	require.Equal(t, callID, drq.CallIdentifier)
+
+	dcf := roundTrip(t, &DisengageConfirm{RequestSeqNum: 9})
+	require.EqualValues(t, 9, dcf.RequestSeqNum)
+
+	brq := roundTrip(t, &BandwidthRequest{RequestSeqNum: 10, EndpointID: "ep1", ConferenceID: conf, CallReferenceValue: 77, BandWidth: 10240})
+	require.EqualValues(t, 10240, brq.BandWidth)
+	require.Equal(t, "ep1", brq.EndpointID)
+	bcf := roundTrip(t, &BandwidthConfirm{RequestSeqNum: 10, BandWidth: 10240})
+	require.EqualValues(t, 10240, bcf.BandWidth)
 }
 
 func TestDecodeGarbage(t *testing.T) {

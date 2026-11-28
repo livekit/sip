@@ -771,6 +771,7 @@ const (
 	ARJInvalidEndpointID        = 6
 	ARJResourceUnavailable      = 7
 	arjRoot                     = 8
+	ARJSecurityDenial           = arjRoot + 0 // extension
 )
 
 // AdmissionReject (ARJ) refuses an ARQ.
@@ -945,6 +946,20 @@ func Decode(b []byte) (m Message, err error) {
 		m = decodeUCF(r)
 	case TagURJ:
 		m = decodeURJ(r)
+	case TagARQ:
+		m = decodeARQ(r)
+	case TagACF:
+		m = decodeACF(r)
+	case TagARJ:
+		m = decodeARJ(r)
+	case TagDRQ:
+		m = decodeDRQ(r)
+	case TagDCF:
+		m = decodeDCF(r)
+	case TagBRQ:
+		m = decodeBRQ(r)
+	case TagBCF:
+		m = decodeBCF(r)
 	default:
 		o := &Other{MsgTag: tag}
 		if n, ok := seqNumFirst[tag]; ok {

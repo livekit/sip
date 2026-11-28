@@ -348,22 +348,88 @@ func TestRegistrationRules(t *testing.T) {
 	})
 }
 
-func TestCallsRefused(t *testing.T) {
+func arq(seq uint16, epid string, callID h225.GUID) *h225.AdmissionRequest {
+	return &h225.AdmissionRequest{
+		RequestSeqNum:   seq,
+		CallModel:       -1,
+		EndpointID:      epid,
+		DestinationInfo: []h225.AliasAddress{h225.H323ID("my-test-room")},
+		SrcInfo:         []h225.AliasAddress{h225.DialedDigits("1001")},
+		BandWidth:       7680,
+		CallIdentifier:  callID,
+	}
+}
+
+func TestAdmission(t *testing.T) {
 	g := newTestGK(t, nil)
-	arq := per.Encode(func(w *per.Writer) {
-		w.Choice(int(h225.TagARQ), 25, true)
-		w.Bit(false)
-		w.Bits(0, 7)
-		w.Constrained(77, 1, 65535)
-	})
-	m := g.sendRaw(t, arq, device+":1719")
-	require.NotNil(t, m)
-	require.Equal(t, h225.TagARJ, m.Tag())
-	assert.EqualValues(t, 77, m.SeqNum())
+	ctx := context.Background()
+	src := device + ":1719"
+	rcfOf(t, g.send(t, rrq(1, h225.DialedDigits("1001")), src))
+	callID := h225.GUID{7, 7, 7}
+
+	acf, ok := g.send(t, arq(2, "ep1", callID), src).(*h225.AdmissionConfirm)
+	require.True(t, ok)
+	assert.Equal(t, "203.0.113.1:1720", acf.DestCallSignalAddr.String())
+	assert.Equal(t, h225.CallModelDirect, acf.CallModel)
+	assert.EqualValues(t, 7680, acf.BandWidth)
+
+	// The Setup that follows is matched to the registered endpoint, from its address only.
+	c, ok := g.CallerOf(ctx, netip.MustParseAddr(device), callID, "")
+	require.True(t, ok)
+	assert.Equal(t, "1001", c.Extension)
+	assert.Equal(t, "ep1", c.EndpointID)
+	_, ok = g.CallerOf(ctx, netip.MustParseAddr("192.0.2.66"), callID, "")
+	assert.False(t, ok, "another address")
+	_, ok = g.CallerOf(ctx, netip.MustParseAddr("192.0.2.66"), h225.GUID{1}, "ep1")
+	assert.False(t, ok, "an endpoint identifier from another address")
+	_, ok = g.CallerOf(ctx, netip.MustParseAddr(device), h225.GUID{1}, "ep1")
+	assert.True(t, ok, "by endpoint identifier, without an admission")
+	_, ok = g.CallerOf(ctx, netip.MustParseAddr(device), h225.GUID{1}, "")
+	assert.False(t, ok, "neither")
+
+	// Bandwidth changes are granted; disengage forgets the admission.
+	bcf, ok := g.send(t, &h225.BandwidthRequest{RequestSeqNum: 3, EndpointID: "ep1", BandWidth: 10240}, src).(*h225.BandwidthConfirm)
+	require.True(t, ok)
+	assert.EqualValues(t, 10240, bcf.BandWidth)
+	_, ok = g.send(t, &h225.DisengageRequest{RequestSeqNum: 4, EndpointID: "ep1", Reason: h225.DRQNormalDrop, CallIdentifier: callID}, src).(*h225.DisengageConfirm)
+	require.True(t, ok)
+	_, ok = g.CallerOf(ctx, netip.MustParseAddr(device), callID, "")
+	assert.False(t, ok)
+
+	// Refusals.
+	arj, ok := g.send(t, arq(5, "nope", callID), src).(*h225.AdmissionReject)
+	require.True(t, ok)
+	assert.Equal(t, h225.ARJCallerNotRegistered, arj.Reason)
+	answer := arq(6, "ep1", callID)
+	answer.AnswerCall = true
+	arj, ok = g.send(t, answer, src).(*h225.AdmissionReject)
+	require.True(t, ok)
+	assert.Equal(t, h225.ARJRequestDenied, arj.Reason)
+	g.conf.DisableCalls = true
+	arj, ok = g.send(t, arq(7, "ep1", callID), src).(*h225.AdmissionReject)
+	require.True(t, ok)
+	assert.Equal(t, h225.ARJRequestDenied, arj.Reason)
 
 	// Garbage is dropped.
-	resp, _ := g.Handle(context.Background(), []byte{0xff, 0x01}, netip.MustParseAddrPort(device+":1719"), false)
+	resp, _ := g.Handle(ctx, []byte{0xff, 0x01}, netip.MustParseAddrPort(src), false)
 	assert.Nil(t, resp)
+}
+
+func TestAdmissionNeedsPassword(t *testing.T) {
+	g := newTestGK(t, passwords{"Room A": "secret"})
+	src := device + ":1719"
+	m := rrq(1, h225.DialedDigits("1001"), h225.H323ID("Room A"))
+	m.CryptoTokens = []h225.CryptoH323Token{h235.NewMD5Token(h225.H323ID("Room A"), "secret", uint32(testNow.Unix()))}
+	rcf := rcfOf(t, g.send(t, m, src))
+
+	a := arq(2, rcf.EndpointID, h225.GUID{9})
+	arj, ok := g.send(t, a, src).(*h225.AdmissionReject)
+	require.True(t, ok, "no token")
+	assert.Equal(t, h225.ARJSecurityDenial, arj.Reason)
+	a.RequestSeqNum = 3
+	a.CryptoTokens = []h225.CryptoH323Token{h235.NewMD5Token(h225.H323ID("Room A"), "secret", uint32(testNow.Unix())+1)}
+	_, ok = g.send(t, a, src).(*h225.AdmissionConfirm)
+	require.True(t, ok)
 }
 
 func TestMD5Password(t *testing.T) {
