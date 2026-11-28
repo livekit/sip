@@ -609,7 +609,7 @@ func activeCall(t *testing.T, states *recordingStateHandler, h *testSIPHarness, 
 		last := states.Last()
 		return last != nil && last.CallStatus == livekit.SIPCallStatus_SCS_ACTIVE
 	}, time.Second, 10*time.Millisecond)
-	return h.manager.getActiveCall(LocalTag(callID))
+	return outboundByID(h.manager, LocalTag(callID))
 }
 
 func TestOutboundSignalingEventsAnswered(t *testing.T) {
@@ -667,11 +667,11 @@ func TestOutboundSignalingEventsRemoteBye(t *testing.T) {
 	req := MinimalCreateSIPParticipantRequest()
 	states, h, tr := startOutboundCall(t, req)
 	answerOutbound(t, h, tr, req.SipCallId)
-	activeCall(t, states, h, req.SipCallId)
+	call := activeCall(t, states, h, req.SipCallId)
 
 	from, to := tr.req.From(), tr.req.To()
 	remote := &sip.FromHeader{Address: to.Address, Params: sip.NewParams()}
-	remote.Params.Add("tag", "remote")
+	remote.Params.Add("tag", string(call.cc.Tag()))
 	for range 2 {
 		bye := sip.NewRequest(sip.BYE, from.Address)
 		bye.AppendHeader(&sip.ToHeader{Address: from.Address, Params: from.Params.Clone()})
@@ -756,7 +756,7 @@ func TestOutboundSignalingEventsNotAnswered(t *testing.T) {
 				require.Eventually(t, func() bool {
 					return slices.Contains(states.EventTypes(), EventProvisionalReceived)
 				}, time.Second, 10*time.Millisecond)
-				call := h.manager.getActiveCall(LocalTag(states.Events()[0].CallID))
+				call := outboundByID(h.manager, LocalTag(states.Events()[0].CallID))
 				call.lkRoom.(*testRoom).room.stopped.Break()
 			},
 			want: EventCancelSent, reason: "hangup",

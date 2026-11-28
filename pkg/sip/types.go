@@ -230,6 +230,25 @@ func LoggerWithHeaders(log logger.Logger, c Signaling) logger.Logger {
 	return log
 }
 
+// Agents trust these attributes, so a trunk's header mapping must not replace them.
+func ownedAttr(name string) bool {
+	switch name {
+	case livekit.AttrSIPCallID,
+		livekit.AttrSIPTrunkID,
+		livekit.AttrSIPDispatchRuleID,
+		livekit.AttrSIPTrunkNumber,
+		livekit.AttrSIPPhoneNumber,
+		livekit.AttrSIPHostName,
+		livekit.AttrSIPCallStatus,
+		livekit.AttrSIPInviteTime,
+		livekit.AttrSIPPinEnteredTime,
+		AttrSIPCallIDFull,
+		AttrSIPCallTag:
+		return true
+	}
+	return false
+}
+
 func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, c Signaling, headers Headers) map[string]string {
 	if attrs == nil {
 		attrs = make(map[string]string)
@@ -264,6 +283,9 @@ func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOp
 	}
 	// Request mapping
 	for hdr, name := range hdrToAttr {
+		if ownedAttr(name) {
+			continue
+		}
 		if h := headers.GetHeader(hdr); h != nil {
 			attrs[name] = h.Value()
 		}

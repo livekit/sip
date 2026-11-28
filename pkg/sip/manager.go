@@ -78,6 +78,7 @@ type callManager struct {
 
 	closing            core.Fuse
 	cmu                sync.RWMutex
+	claimedIDs         map[LocalTag]*callClaim
 	byLocalTag         map[LocalTag]*inboundCall
 	activeCalls        map[LocalTag]*outboundCall
 	provisionalInvites *expirable.LRU[[2]string, LocalTag]
@@ -155,6 +156,7 @@ func newCallManager(tr SIPTransport, cli *Client, region string, conf *config.Co
 		getStateHandler:    getStateHandler,
 		sealer:             sealer,
 		getRoom:            DefaultGetRoomFunc,
+		claimedIDs:         make(map[LocalTag]*callClaim),
 		byLocalTag:         make(map[LocalTag]*inboundCall),
 		activeCalls:        make(map[LocalTag]*outboundCall),
 		pendingTransfers:   make(map[LocalTag]*PendingTransfer),
@@ -169,6 +171,107 @@ func newCallManager(tr SIPTransport, cli *Client, region string, conf *config.Co
 	s.infos.byLocalTag = expirable.NewLRU[LocalTag, *inboundCallInfo](maxCallCache, nil, callCacheTTL)
 	s.initMediaRes()
 	return s
+}
+
+// Shared by an inbound INVITE and its retries; zero for outbound calls.
+type dialogAttempt struct {
+	sipCallID string
+	from      RemoteTag
+}
+
+type callClaim struct {
+	id      LocalTag
+	attempt dialogAttempt
+	cseq    uint32
+	creds   string
+	live    bool // guarded by callManager.cmu
+}
+
+// Returns nil if the ID is taken. A claim whose call does not exist yet loses the ID to a
+// later INVITE of its own attempt: a newer CSeq, or new credentials at the same CSeq, which some UAs send.
+func (cm *callManager) claimCallID(id LocalTag, attempt dialogAttempt, cseq uint32, creds string) *callClaim {
+	cm.cmu.Lock()
+	defer cm.cmu.Unlock()
+	if held := cm.claimedIDs[id]; held != nil {
+		later := cseq > held.cseq || (cseq == held.cseq && creds != "" && creds != held.creds)
+		if held.live || held.attempt == (dialogAttempt{}) || held.attempt != attempt || !later {
+			return nil
+		}
+	}
+	cl := &callClaim{id: id, attempt: attempt, cseq: cseq, creds: creds}
+	cm.claimedIDs[id] = cl
+	return cl
+}
+
+func (cm *callManager) holdsClaim(cl *callClaim) bool {
+	cm.cmu.RLock()
+	defer cm.cmu.RUnlock()
+	return cm.claimedIDs[cl.id] == cl
+}
+
+// Holds the lock while f runs, so a newer INVITE cannot take the ID meanwhile.
+func (cm *callManager) whileClaimed(cl *callClaim, f func()) bool {
+	cm.cmu.RLock()
+	defer cm.cmu.RUnlock()
+	if cm.claimedIDs[cl.id] != cl {
+		return false
+	}
+	f()
+	return true
+}
+
+// After it, nothing can take the ID until the call releases it.
+func (cm *callManager) commitClaim(cl *callClaim) bool {
+	cm.cmu.Lock()
+	defer cm.cmu.Unlock()
+	if cm.claimedIDs[cl.id] != cl {
+		return false
+	}
+	cl.live = true
+	return true
+}
+
+func (cm *callManager) releaseCall(cl *callClaim) {
+	cm.cmu.Lock()
+	defer cm.cmu.Unlock()
+	if cm.claimedIDs[cl.id] != cl {
+		return
+	}
+	delete(cm.claimedIDs, cl.id)
+	delete(cm.byLocalTag, cl.id)
+	delete(cm.activeCalls, cl.id)
+}
+
+func (cm *callManager) inboundDialog(id LocalTag, req *sip.Request) *inboundCall {
+	cm.cmu.RLock()
+	c := cm.byLocalTag[id]
+	cm.cmu.RUnlock()
+	if c == nil || !inDialog(req, c.cc.SIPCallID(), c.cc.Tag()) {
+		return nil
+	}
+	return c
+}
+
+func (cm *callManager) outboundDialog(id LocalTag, req *sip.Request) *outboundCall {
+	cm.cmu.RLock()
+	c := cm.activeCalls[id]
+	cm.cmu.RUnlock()
+	if c == nil || !inDialog(req, c.cc.callID, c.cc.Tag()) {
+		return nil
+	}
+	return c
+}
+
+// RFC 3261 section 12.2.2 matches a dialog by local tag, Call-ID and remote tag. The local
+// tag is the LiveKit call ID, which room members can read, so it alone must not select the call.
+func inDialog(req *sip.Request, sipCallID string, remote RemoteTag) bool {
+	callID, from := req.CallID(), req.From()
+	if callID == nil || from == nil {
+		return false
+	}
+	// An outbound call has no remote tag until it is answered.
+	tag, _ := getTagFrom(from.Params)
+	return remote != "" && callID.Value() == sipCallID && tag == remote
 }
 
 func (cm *callManager) Start(tr SIPTransport, cli *Client, sconf *ServiceConfig) {

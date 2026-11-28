@@ -237,7 +237,7 @@ func (c *sipOutbound) Dialog() *Dialog {
 		Direction:     livekit.SIPCallDirection_SCD_OUTBOUND,
 		CallID:        c.callID,
 		LocalTag:      string(c.id),
-		RemoteTag:     string(c.tag),
+		RemoteTag:     string(c.Tag()),
 		RouteSet:      routeSet(c.inviteOk.GetHeaders("Record-Route"), true),
 		NextLocalCSeq: max(c.nextCSeq, requestCSeq(c.invite)+1),
 		RemoteCSeq:    c.latestInviteCSeq,

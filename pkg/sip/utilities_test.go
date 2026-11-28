@@ -1196,6 +1196,12 @@ func (t *failingRetransmitTx) Respond(res *sip.Response) error {
 	return errors.New("write udp: connection refused")
 }
 
+func outboundByID(cm *callManager, id LocalTag) *outboundCall {
+	cm.cmu.RLock()
+	defer cm.cmu.RUnlock()
+	return cm.activeCalls[id]
+}
+
 // Test util for incrementing prometheus counter metrics.
 func gatherCounter(t testing.TB, name string, labels map[string]string) float64 {
 	t.Helper()

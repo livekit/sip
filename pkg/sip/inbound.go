@@ -89,11 +89,37 @@ func hashPassword(password string) string {
 
 type inboundCallInfo struct {
 	sync.Mutex
-	cseq           uint32
-	cseqAuth       uint32
-	invites        uint32
-	invitesAuth    uint32
-	challengeTimer *time.Timer // pending finalization of a challenged INVITE
+	cseq        uint32
+	cseqAuth    uint32
+	invites     uint32
+	invitesAuth uint32
+	challenge   *pendingChallenge
+	sent        sentChallenge
+}
+
+// A repeat of the INVITE that the last 407 answered gets it again: over UDP, a lost 407
+// leaves the repeat as the UA's only recovery.
+type sentChallenge struct {
+	attempt dialogAttempt
+	cseq    uint32
+	creds   string
+	header  sip.Header
+}
+
+// Its timer finalizes the state unless a retry for the same project and trunk adopts it first.
+type pendingChallenge struct {
+	timer     *time.Timer
+	st        *CallState
+	projectID string
+	trunkID   string
+	done      bool // guarded by the inboundCallInfo lock
+}
+
+func proxyCredentials(r *sip.Request) string {
+	if h := r.GetHeader("Proxy-Authorization"); h != nil {
+		return h.Value()
+	}
+	return ""
 }
 
 func inviteHasAuth(r *sip.Request) bool {
@@ -129,40 +155,57 @@ func (c *inboundCallInfo) countInvite(log logger.Logger, req *sip.Request) {
 	}
 }
 
-// startChallengeTimer calls fire after d unless stopChallengeTimer or another
-// startChallengeTimer comes first. It replaces any pending timer.
-func (c *inboundCallInfo) startChallengeTimer(d time.Duration, fire func()) {
+// A replaced challenge keeps its timer: only an adopter may end a pending state,
+// and a retry for another project or trunk adopts nothing.
+func (c *inboundCallInfo) startChallengeTimer(d time.Duration, st *CallState, r AuthInfo, fire func(*CallState)) {
 	c.Lock()
 	defer c.Unlock()
-	c.stopChallengeTimerLocked()
-	var t *time.Timer
-	t = time.AfterFunc(d, func() {
-		// The timer may have fired just as it was stopped or replaced: only the current one fires.
+	p := &pendingChallenge{st: st, projectID: r.ProjectID, trunkID: r.TrunkID}
+	p.timer = time.AfterFunc(d, func() {
 		c.Lock()
-		current := c.challengeTimer == t
-		if current {
-			c.challengeTimer = nil
+		if c.challenge == p {
+			c.challenge = nil
 		}
+		end := !p.done
+		p.done = true
 		c.Unlock()
-		if current {
-			fire()
+		if end {
+			fire(st)
 		}
 	})
-	c.challengeTimer = t
+	c.challenge = p
 }
 
-// stopChallengeTimer cancels the pending timer, if any.
-func (c *inboundCallInfo) stopChallengeTimer() {
+func (c *inboundCallInfo) recordChallenge(sent sentChallenge) {
 	c.Lock()
 	defer c.Unlock()
-	c.stopChallengeTimerLocked()
+	c.sent = sent
 }
 
-func (c *inboundCallInfo) stopChallengeTimerLocked() {
-	if c.challengeTimer != nil {
-		c.challengeTimer.Stop()
-		c.challengeTimer = nil
+func (c *inboundCallInfo) challengeFor(attempt dialogAttempt, cseq uint32, creds string) sip.Header {
+	c.Lock()
+	defer c.Unlock()
+	if c.sent.header == nil || c.sent.attempt != attempt || c.sent.cseq != cseq || c.sent.creds != creds {
+		return nil
 	}
+	return sip.HeaderClone(c.sent.header)
+}
+
+func (c *inboundCallInfo) takeChallenged(r AuthInfo) *CallState {
+	c.Lock()
+	defer c.Unlock()
+	return c.takeChallengedLocked(r)
+}
+
+func (c *inboundCallInfo) takeChallengedLocked(r AuthInfo) *CallState {
+	p := c.challenge
+	if p == nil || p.done || p.projectID != r.ProjectID || p.trunkID != r.TrunkID {
+		return nil
+	}
+	p.done = true
+	p.timer.Stop()
+	c.challenge = nil
+	return p.st
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -182,12 +225,118 @@ func (cm *callManager) getCallInfo(id LocalTag) *inboundCallInfo {
 	return c
 }
 
+// Without the retry adopting the challenged state, that state's handler never sees the call end.
+func (cm *callManager) adoptChallenged(cc *sipInbound, r AuthInfo) *CallState {
+	info, _ := cm.infos.byLocalTag.Get(cc.ID())
+	if info == nil {
+		return nil
+	}
+	st := info.takeChallenged(r)
+	if st != nil {
+		cc.attachState(st)
+	}
+	return st
+}
+
+func (cm *callManager) answerRepeatedChallenge(req *sip.Request, cc *sipInbound, tx sip.ServerTransaction) bool {
+	info, _ := cm.infos.byLocalTag.Get(cc.ID())
+	if info == nil {
+		return false
+	}
+	h := info.challengeFor(cc.attempt(), cc.InviteCSeq(), proxyCredentials(req))
+	if h == nil {
+		return false
+	}
+	cc.log.Infow("answering a repeated INVITE with its challenge again", "cseq", cc.InviteCSeq())
+	res := newResponse(req, sip.StatusProxyAuthRequired, "Unauthorized", nil)
+	res.AppendHeader(h)
+	_ = tx.Respond(res)
+	return true
+}
+
+// A UA may echo the 407's To tag on a retry that reaches another server, so the opaque carries the tags.
+func (cm *callManager) retriesChallenge(req *sip.Request, cc *sipInbound) toTagProof {
+	cred, err := digest.ParseCredentials(proxyCredentials(req))
+	if err != nil {
+		return toTagNoChallenge
+	}
+	now := time.Now()
+	if cred.Opaque != "" {
+		tags, created, err := openDigestOpaque(cm.sealer, cred.Opaque, cc.SIPCallID())
+		if err == nil && recentChallenge(created, now) && tags == (digestTags{from: cc.Tag(), to: cc.ID()}) {
+			return toTagProven
+		}
+	}
+	// Servers that predate the opaque issue none, and a UA may alter or drop it.
+	created, err := openDigestNonce(cm.sealer, cred.Nonce, cc.SIPCallID())
+	if err != nil || !recentChallenge(created, now) {
+		return toTagNoChallenge
+	}
+	return toTagOnNonce
+}
+
+// How a tagged INVITE outside a dialog shows it retries a 407 that issued its To tag.
+type toTagProof int
+
+const (
+	toTagNoChallenge toTagProof = iota // no challenge of this dialog attempt
+	toTagProven                        // the opaque names the tags
+	toTagOnNonce                       // only the nonce vouches for the tag
+)
+
+// Bounds the challenge's age so a retry cannot revive the ID of a call that has since ended.
+func recentChallenge(created, now time.Time) bool {
+	age := now.Sub(created)
+	return age <= callCacheTTL && age >= -callCacheTTL
+}
+
+func (cm *callManager) admitInvite(req *sip.Request, cc *sipInbound, inDialog bool) (*callClaim, sip.StatusCode, string) {
+	if inDialog {
+		switch cm.retriesChallenge(req, cc) {
+		case toTagNoChallenge:
+			return nil, sip.StatusCallTransactionDoesNotExists, "no-dialog"
+		case toTagOnNonce:
+			// Until RequireDigestOpaque, the nonce vouches for the tag as it does on servers that predate the opaque.
+			cm.mon.InviteUnprovenToTag(!cm.conf.RequireDigestOpaque)
+			if cm.conf.RequireDigestOpaque {
+				return nil, sip.StatusCallTransactionDoesNotExists, "unproven-to-tag"
+			}
+			cc.toTagUnproven = true
+		}
+	}
+	claim := cm.claimCallID(cc.ID(), cc.attempt(), cc.InviteCSeq(), proxyCredentials(req))
+	if claim == nil {
+		status, reason := duplicateInvite(inDialog)
+		return nil, status, reason
+	}
+	return claim, 0, ""
+}
+
+// 482 for a merged request (RFC 3261 section 8.2.2.2), 500 for an in-dialog one out of order (section 12.2.2).
+func duplicateInvite(inDialog bool) (sip.StatusCode, string) {
+	if inDialog {
+		return sip.StatusInternalServerError, "out-of-order"
+	}
+	return sip.StatusLoopDetected, "merged-request"
+}
+
+func (cm *callManager) rejectEarly(cc *sipInbound, status sip.StatusCode, reason string, liveDialog bool) {
+	from, to := cc.From(), cc.To()
+	cm.mon.NewCall(stats.Inbound, from.Host, to.Host).InviteErrorShort(stats.ClientError(reason))
+	cc.log.Infow("rejecting INVITE before auth", "status", status, "cseq", cc.InviteCSeq())
+	if cm.conf.HideInboundPort && !liveDialog {
+		cc.Drop()
+		return
+	}
+	cc.RejectAsKeepAlive(status, "")
+}
+
 // handleInviteAuth performs SIP digest authentication on an inbound INVITE.
 // Returns a Result and an optional Header to attach to responses.
 // Result.Code: StatusOK means authenticated, or no need in auth. Any other code
 // is the response the caller must send, with the header appended if non-nil.
 // TODO(alexfish): Move this into manager.go
-func (cm *callManager) handleInviteAuth(log logger.Logger, req *sip.Request, auth InboundAuth) (Result, sip.Header) {
+func (cm *callManager) handleInviteAuth(log logger.Logger, req *sip.Request, auth InboundAuth, tags digestTags) (Result, sip.Header) {
 	if auth.Realm == "" {
 		auth.Realm = UserAgent
 	}
@@ -217,14 +366,21 @@ func (cm *callManager) handleInviteAuth(log logger.Logger, req *sip.Request, aut
 		sipCallID = h.Value()
 	}
 
-	nonce, err := issueDigestNonce(cm.sealer, sipCallID, time.Now())
+	now := time.Now()
+	nonce, err := issueDigestNonce(cm.sealer, sipCallID, now)
 	if err != nil {
 		log.Errorw("Failed to issue digest nonce", err)
+		return Result{Code: sip.StatusInternalServerError, Status: "Internal error"}, nil
+	}
+	opaque, err := issueDigestOpaque(cm.sealer, sipCallID, tags, now)
+	if err != nil {
+		log.Errorw("Failed to issue digest opaque", err)
 		return Result{Code: sip.StatusInternalServerError, Status: "Internal error"}, nil
 	}
 	chal := digest.Challenge{
 		Realm:     auth.Realm,
 		Nonce:     nonce,
+		Opaque:    opaque,
 		Algorithm: "MD5",
 		Stale:     stale,
 	}
@@ -372,20 +528,24 @@ func (cm *callManager) newState(r AuthInfo, cc *sipInbound) *CallState {
 		SipCallId:     cc.SIPCallID(),
 	}
 	st := NewCallState(cm.getStateHandler(r.ProjectID, r.Observability, initial), initial)
-	cc.state.Store(st)
+	cc.attachState(st)
+	return st
+}
+
+func (c *sipInbound) attachState(st *CallState) {
+	c.state.Store(st)
 	// The INVITE and the 100 Trying happened before the call state existed;
 	// report them now with their original times.
 	st.EmitSignalingEvent(SignalingEvent{
 		Type:      EventInviteReceived,
-		Time:      cc.InviteAt(),
+		Time:      c.InviteAt(),
 		SIPMethod: string(sip.INVITE),
-		CSeq:      cc.InviteCSeq(),
-		Transport: cc.Transport(),
+		CSeq:      c.InviteCSeq(),
+		Transport: c.Transport(),
 	})
-	if tryingTime := cc.TryingAt(); !tryingTime.IsZero() {
-		st.EmitSignalingEvent(inviteResponseEvent(EventTryingSent, tryingTime, int(sip.StatusTrying), cc.InviteCSeq()))
+	if tryingTime := c.TryingAt(); !tryingTime.IsZero() {
+		st.EmitSignalingEvent(inviteResponseEvent(EventTryingSent, tryingTime, int(sip.StatusTrying), c.InviteCSeq()))
 	}
-	return st
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -436,6 +596,8 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		return psrpc.NewError(psrpc.MalformedRequest, fmt.Errorf("cannot parse source IP: %w", err))
 	}
 
+	toTag, _ := GetLocalTagUAS(req)
+	inDialogReq := toTag != ""
 	cc, err = cm.newInbound(req, tx, src, start)
 	if err != nil {
 		cm.log.Warnw("invalid invite", err)
@@ -454,7 +616,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	// Replay cached final rejection for retries reusing the same Call-ID +
 	// From-tag (e.g. provider-level failover after a 4xx). Skips creating
 	// a duplicate call object and the OnSessionEnd side-effects that follow.
-	if cm.rejectedInvites != nil {
+	if cm.rejectedInvites != nil && !inDialogReq {
 		if prev, ok := cm.rejectedInvites.Get([2]string{cc.SIPCallID(), string(cc.Tag())}); ok {
 			log.Debugw("replaying cached INVITE rejection", "status", prev.status, "reason", prev.reason)
 			cc.RespondAndDrop(prev.status, prev.reason)
@@ -464,9 +626,10 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 
 	log.Infow("processing invite")
 
-	cm.cmu.RLock()
-	existing := cm.byLocalTag[cc.ID()]
-	cm.cmu.RUnlock()
+	if cm.answerRepeatedChallenge(req, cc, tx) {
+		return nil
+	}
+	existing := cm.inboundDialog(cc.ID(), req)
 	if existing != nil && existing.cc.InviteCSeq() < cc.InviteCSeq() {
 		if existing.lateAnswerPending.Load() {
 			existing.log().Infow("rejecting reinvite, late answer pending", "cseq", cc.InviteCSeq())
@@ -487,12 +650,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 
 	// Process reinvite for existing outbound calls
 	// TODO(alexfish): Consider moving this to outbound
-	oc := cm.getActiveCall(cc.ID())
+	oc := cm.outboundDialog(cc.ID(), req)
 	newCSeq := cc.InviteCSeq()
 
 	// TODO(alexfish): Reply with an error if the new sequence number is
 	// strictly less than the existing one.
-	if oc != nil && oc.cc.InviteCSeq() < newCSeq {
+	// Equal CSeq retransmits the last re-INVITE, whose 200 went missing.
+	if oc != nil && oc.cc.InviteCSeq() <= newCSeq {
 		localSDP, err := oc.media.GetLocalSDP()
 		if err != nil || len(localSDP) == 0 {
 			oc.log().Warnw("outbound call does not have an SDP", err)
@@ -511,6 +675,22 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		oc.state.EmitDialog(oc.cc.Dialog())
 		return nil
 	}
+
+	if existing != nil || oc != nil {
+		status, reason := duplicateInvite(inDialogReq)
+		cm.rejectEarly(cc, status, reason, true)
+		return nil
+	}
+	claim, status, reason := cm.admitInvite(req, cc, inDialogReq)
+	if claim == nil {
+		cm.rejectEarly(cc, status, reason, false)
+		return nil
+	}
+	defer func() {
+		if call == nil {
+			cm.releaseCall(claim)
+		}
+	}()
 
 	from, to := cc.From(), cc.To()
 
@@ -580,8 +760,17 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		log = log.WithValues("sipTrunk", r.TrunkID)
 	}
 	cmon.SetProvider(providerLabel(r.ProviderInfo))
+	if !cm.holdsClaim(claim) {
+		rejectInvite(stats.ClientError("superseded"))
+		log.Infow("dropping INVITE, a newer one for this call took over during the auth lookup")
+		cc.Drop()
+		return nil
+	}
 
-	state = cm.newState(r, cc)
+	state = cm.adoptChallenged(cc, r)
+	if state == nil {
+		state = cm.newState(r, cc)
+	}
 	state.Flush()
 	state.EmitSignalingEvent(lookupEvent(EventInviteAuthorized, authAt, authDur, authResultName(r.Result)))
 
@@ -628,14 +817,53 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			}
 		}
 		callInfo := cm.getCallInfo(cc.ID())
-		// A new INVITE supersedes the pending challenge.
-		callInfo.stopChallengeTimer()
 		callInfo.countInvite(log, req)
-		status, authHeader := cm.handleInviteAuth(log, req, r.Auth)
+		status, authHeader := cm.handleInviteAuth(log, req, r.Auth, cc.challengedTags())
 		switch status.Code {
 		case sip.StatusOK:
 			// No issue encountered. Proceed with call setup. Don't send 200 here.
 		default: // Any kind of resposne we need to send
+			// Store (call-ID + from tag) to (to tag) mapping
+			// The next INVITE without a To tag takes the stored ID, so never store one the caller may have chosen.
+			if !cc.toTagUnproven {
+				cm.cmu.Lock()
+				cm.provisionalInvites.Add([2]string{cc.SIPCallID(), string(cc.Tag())}, cc.ID())
+				cm.cmu.Unlock()
+			}
+			rejectInvite(stats.ClientError("unauthorized"))
+
+			if status.Code == sip.StatusProxyAuthRequired {
+				callInfo.recordChallenge(sentChallenge{
+					attempt: cc.attempt(),
+					cseq:    cc.InviteCSeq(),
+					creds:   proxyCredentials(req),
+					header:  sip.HeaderClone(authHeader),
+				})
+				// A superseded copy leaves its state to the defer: nothing would adopt it.
+				challengedAt := time.Now()
+				parked := cm.whileClaimed(claim, func() {
+					callInfo.startChallengeTimer(authChallengeTimeout, state, r, func(st *CallState) {
+						log.Infow("auth challenge timed out without authenticated retry; finalizing call as error",
+							"timeout", authChallengeTimeout)
+						st.Update(func(info *livekit.SIPCallInfo) {
+							info.CallStatus = livekit.SIPCallStatus_SCS_ERROR
+							info.Error = "auth challenge issued, no authenticated retry received"
+							info.EndedAtNs = challengedAt.UnixNano()
+							info.CallStatusCode = &livekit.SIPStatus{
+								Code:   livekit.SIPStatusCode(status.Code),
+								Status: status.Status,
+							}
+						})
+						st.EmitSignalingEvent(callEndedEvent(challengedAt, stats.ClientError("unauthorized"), status.Code))
+					})
+				})
+				if parked {
+					state = nil
+				}
+			}
+
+			// The retry can arrive as soon as the answer does, so the call ID must be free by then.
+			cm.releaseCall(claim)
 			res := newResponse(req, status.Code, status.Status, nil)
 			if authHeader != nil {
 				res.AppendHeader(authHeader)
@@ -643,38 +871,8 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			if err := tx.Respond(res); err == nil {
 				cc.setLastStatus(status.Code, status.Status)
 				if status.Code != sip.StatusProxyAuthRequired {
-					// A final rejection, not a 407 challenge.
 					cc.emitRejected(status.Code, status.Status)
 				}
-			}
-
-			// Store (call-ID + from tag) to (to tag) mapping
-			cm.cmu.Lock()
-			cm.provisionalInvites.Add([2]string{cc.SIPCallID(), string(cc.Tag())}, cc.ID())
-			cm.cmu.Unlock()
-			rejectInvite(stats.ClientError("unauthorized"))
-
-			if status.Code == sip.StatusProxyAuthRequired {
-				// 407 sent: defer finalization to the timer or the next INVITE
-				stateRef := state
-				state = nil // Prevents other deferred method from finalizing call
-				challengedAt := time.Now()
-				callInfo.startChallengeTimer(authChallengeTimeout, func() {
-					log.Infow("auth challenge timed out without authenticated retry; finalizing call as error",
-						"timeout", authChallengeTimeout)
-					stateRef.Update(func(info *livekit.SIPCallInfo) {
-						info.CallStatus = livekit.SIPCallStatus_SCS_ERROR
-						info.Error = "auth challenge issued, no authenticated retry received"
-						// EndedAtNs reflects when the call effectively ended.
-						info.EndedAtNs = challengedAt.UnixNano()
-						info.CallStatusCode = &livekit.SIPStatus{
-							Code:   livekit.SIPStatusCode(status.Code),
-							Status: status.Status,
-						}
-					})
-					// Same termination the challenge was counted under in processInvite.
-					stateRef.EmitSignalingEvent(callEndedEvent(challengedAt, stats.ClientError("unauthorized"), status.Code))
-				})
 			}
 			return psrpc.NewErrorf(psrpc.PermissionDenied, "invalid credentials were provided")
 		}
@@ -683,7 +881,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		// ok
 	}
 
-	call = cm.newInboundCall(ctx, tid, log, cmon, cc, callInfo, state, nil)
+	if !cm.commitClaim(claim) {
+		rejectInvite(stats.ClientError("superseded"))
+		log.Infow("dropping INVITE, a newer one for this call took over during the auth lookup")
+		cc.Drop()
+		return nil
+	}
+	call = cm.newInboundCall(ctx, tid, log, cmon, cc, callInfo, state, claim, nil)
 	cc.SetCall(call)
 	call.joinDur = joinDur
 	return call.handleInvite(call.ctx, req, r.TrunkID, cm.conf)
@@ -709,9 +913,7 @@ func (cm *callManager) HandleAck(log *slog.Logger, req *sip.Request, tx sip.Serv
 	if err != nil {
 		return // 2xx ACK requests are a separate tx, and must have to tag
 	}
-	cm.cmu.RLock()
-	c := cm.byLocalTag[tag]
-	cm.cmu.RUnlock()
+	c := cm.inboundDialog(tag, req)
 	if c == nil {
 		return // Not found
 	}
@@ -727,9 +929,7 @@ func (cm *callManager) HandleBye(log *slog.Logger, req *sip.Request, tx sip.Serv
 		return
 	}
 
-	cm.cmu.RLock()
-	c := cm.byLocalTag[tag]
-	cm.cmu.RUnlock()
+	c := cm.inboundDialog(tag, req)
 	if c != nil {
 		receivedAt := time.Now()
 		c.cc.AcceptBye(req, tx)
@@ -801,9 +1001,7 @@ func (cm *callManager) HandleNotify(log *slog.Logger, req *sip.Request, tx sip.S
 		return
 	}
 
-	cm.cmu.RLock()
-	c := cm.byLocalTag[tag]
-	cm.cmu.RUnlock()
+	c := cm.inboundDialog(tag, req)
 	if c != nil {
 		c.log().Infow("NOTIFY")
 		err := c.cc.handleNotify(req, tx)
@@ -825,6 +1023,7 @@ type inboundCall struct {
 	tid               traceid.ID
 	logPtr            atomic.Pointer[logger.Logger]
 	cc                *sipInbound
+	claim             *callClaim
 	mon               *stats.CallMonitor
 	state             *CallState
 	extraAttrs        map[string]string
@@ -860,6 +1059,7 @@ func (cm *callManager) newInboundCall(
 	cc *sipInbound,
 	call *rpc.SIPCall,
 	state *CallState,
+	claim *callClaim,
 	extra map[string]string,
 ) *inboundCall {
 	ctx = context.WithoutCancel(ctx)
@@ -870,6 +1070,7 @@ func (cm *callManager) newInboundCall(
 		tid:        tid,
 		mon:        mon,
 		cc:         cc,
+		claim:      claim,
 		call:       call,
 		state:      state,
 		extraAttrs: extra,
@@ -1774,11 +1975,9 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	if callDurFn := c.callDur; callDurFn != nil {
 		callDurFn()
 	}
-	c.cm.cmu.Lock()
-	delete(c.cm.byLocalTag, c.cc.ID())
-	c.cm.cmu.Unlock()
-
+	// Before the release, so that it can't drop the topic of a next call with this ID.
 	c.cm.DeregisterTransferSIPParticipant(c.cc.ID())
+	c.cm.releaseCall(c.claim)
 
 	// Call the handler asynchronously to avoid blocking
 	if h := c.cm.handler; h != nil {
@@ -2211,6 +2410,8 @@ type sipInbound struct {
 	referDone   chan error
 	src         netip.AddrPort
 	sipInviteAt time.Time // INVITE received; set at creation
+	// The INVITE echoed a To tag that only its nonce vouched for; set before auth.
+	toTagUnproven bool
 
 	mu              sync.RWMutex
 	lastSDP         []byte
@@ -2378,8 +2579,22 @@ func (c *sipInbound) To() sip.Uri {
 	return c.to.Address
 }
 
+// The tags a 407 may seal. A To tag that only a nonce vouched for is left out:
+// sealed, it would let the caller keep an ID it chose once opaques are required.
+func (c *sipInbound) challengedTags() digestTags {
+	tags := digestTags{from: c.tag, to: c.id}
+	if c.toTagUnproven {
+		tags.to = ""
+	}
+	return tags
+}
+
 func (c *sipInbound) ID() LocalTag {
 	return c.id
+}
+
+func (c *sipInbound) attempt() dialogAttempt {
+	return dialogAttempt{sipCallID: c.sipCallID, from: c.tag}
 }
 
 func (c *sipInbound) Tag() RemoteTag {

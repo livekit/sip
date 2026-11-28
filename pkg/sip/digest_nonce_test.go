@@ -101,12 +101,39 @@ func TestDigestNonce(t *testing.T) {
 	}
 }
 
+// Servers that predate the opaque must accept the nonce in a mixed fleet.
+func TestDigestNonceFormat(t *testing.T) {
+	s := newTestSealer(t, "k")
+	now := time.Now()
+	nonce, err := issueDigestNonce(s, "call-1", now)
+	require.NoError(t, err)
+	b, err := base64.RawURLEncoding.DecodeString(nonce)
+	require.NoError(t, err)
+	plain, err := s.Open(nil, b, digestNonceAAD("call-1"))
+	require.NoError(t, err)
+	require.Equal(t, binary.BigEndian.AppendUint64(nil, uint64(now.UnixMicro())), plain)
+}
+
+// Issued by a server that predates the opaque, with key "k" for Call-ID "call-1" at
+// time.UnixMicro(1700000000000000). Old and new servers must open each other's nonces.
+const originNonce = "jlXnPo35SaqAAh_6Ts4r2nfTbxvAaF2xw4_3vqfoFEzO0LHi"
+
+func TestDigestNonceOfOriginServer(t *testing.T) {
+	created, err := openDigestNonce(newTestSealer(t, "k"), originNonce, "call-1")
+	require.NoError(t, err)
+	require.Equal(t, int64(1700000000000000), created.UnixMicro())
+}
+
+// Servers before the opaque accept exactly the sealed time, so this one does too.
 func TestDigestNonceWrongPayload(t *testing.T) {
 	s := newTestSealer(t, "k")
-	b, err := s.Seal(nil, []byte("short"), digestNonceAAD("call-1"))
-	require.NoError(t, err)
-	err = checkDigestNonce(s, base64.RawURLEncoding.EncodeToString(b), "call-1", time.Now())
-	require.ErrorIs(t, err, sealer.ErrInvalid)
+	ts := binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixMicro()))
+	for _, payload := range [][]byte{[]byte("short"), append(ts, 0)} {
+		b, err := s.Seal(nil, payload, digestNonceAAD("call-1"))
+		require.NoError(t, err)
+		err = checkDigestNonce(s, base64.RawURLEncoding.EncodeToString(b), "call-1", time.Now())
+		require.ErrorIs(t, err, sealer.ErrInvalid)
+	}
 }
 
 func TestNewCallManagerRequiresNonces(t *testing.T) {

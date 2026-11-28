@@ -107,6 +107,8 @@ type TestHandler struct {
 	DispatchCallFunc       func(ctx context.Context, info *CallInfo) CallDispatch
 	OnInboundInfoFunc      func(log logger.Logger, call *rpc.SIPCall, headers Headers)
 	OnSessionEndFunc       func(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
+	RegisterTopicFunc      func(sipCallId string) error
+	DeregisterTopicFunc    func(sipCallId string)
 	// FeatureFlags are returned by the default DispatchCall.
 	FeatureFlags map[string]string
 }
@@ -142,12 +144,16 @@ func (h TestHandler) GetMediaProcessor(_ []livekit.SIPFeature, _ map[string]stri
 }
 
 func (h TestHandler) RegisterTransferSIPParticipantTopic(sipCallId string) error {
-	// no-op
+	if h.RegisterTopicFunc != nil {
+		return h.RegisterTopicFunc(sipCallId)
+	}
 	return nil
 }
 
 func (h TestHandler) DeregisterTransferSIPParticipantTopic(sipCallId string) {
-	// no-op
+	if h.DeregisterTopicFunc != nil {
+		h.DeregisterTopicFunc(sipCallId)
+	}
 }
 
 func (h TestHandler) OnInboundInfo(log logger.Logger, call *rpc.SIPCall, headers Headers) {

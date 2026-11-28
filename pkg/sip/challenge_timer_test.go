@@ -27,50 +27,48 @@ const challengeTimerWait = 50 * time.Millisecond
 func TestChallengeTimerFires(t *testing.T) {
 	var c inboundCallInfo
 	fired := make(chan struct{})
-	c.startChallengeTimer(time.Millisecond, func() { close(fired) })
+	c.startChallengeTimer(time.Millisecond, nil, AuthInfo{}, func(*CallState) { close(fired) })
 	select {
 	case <-fired:
 	case <-time.After(time.Second):
 		t.Fatal("timer did not fire")
 	}
 	c.Lock()
-	require.Nil(t, c.challengeTimer)
+	require.Nil(t, c.challenge)
 	c.Unlock()
 }
 
 func TestChallengeTimerStop(t *testing.T) {
 	var c inboundCallInfo
 	var fired atomic.Int32
-	c.startChallengeTimer(10*time.Millisecond, func() { fired.Add(1) })
-	c.stopChallengeTimer()
+	c.startChallengeTimer(10*time.Millisecond, nil, AuthInfo{}, func(*CallState) { fired.Add(1) })
+	c.takeChallenged(AuthInfo{})
 	time.Sleep(challengeTimerWait)
 	require.Zero(t, fired.Load())
 
-	// Stopping with nothing pending is a no-op.
-	c.stopChallengeTimer()
+	require.Nil(t, c.takeChallenged(AuthInfo{}))
 }
 
+// A replaced challenge has no adopter, so its timer must still end its state.
 func TestChallengeTimerReplace(t *testing.T) {
 	var c inboundCallInfo
-	var first, second atomic.Int32
-	c.startChallengeTimer(10*time.Millisecond, func() { first.Add(1) })
-	c.startChallengeTimer(10*time.Millisecond, func() { second.Add(1) })
-	time.Sleep(challengeTimerWait)
-	require.Zero(t, first.Load())
-	require.Equal(t, int32(1), second.Load())
+	var first atomic.Int32
+	c.startChallengeTimer(10*time.Millisecond, nil, AuthInfo{ProjectID: "p_first"}, func(*CallState) { first.Add(1) })
+	c.startChallengeTimer(time.Hour, nil, AuthInfo{ProjectID: "p_second"}, func(*CallState) {})
+	require.Eventually(t, func() bool { return first.Load() == 1 }, time.Second, time.Millisecond)
 }
 
 // A timer that fires while it is being stopped must not call fire.
 func TestChallengeTimerStoppedWhileFiring(t *testing.T) {
 	var c inboundCallInfo
 	var fired atomic.Int32
-	c.startChallengeTimer(time.Millisecond, func() { fired.Add(1) })
+	c.startChallengeTimer(time.Millisecond, nil, AuthInfo{}, func(*CallState) { fired.Add(1) })
 
 	// Hold the lock across expiry, so the timer's callback is blocked on it, as when a
 	// new INVITE stops the timer at the moment it fires.
 	c.Lock()
 	time.Sleep(challengeTimerWait)
-	c.stopChallengeTimerLocked()
+	c.takeChallengedLocked(AuthInfo{})
 	c.Unlock()
 
 	time.Sleep(challengeTimerWait)

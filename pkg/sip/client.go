@@ -142,13 +142,6 @@ func (cm *callManager) CreateSIPParticipant(ctx context.Context, req *rpc.Intern
 	return cm.createSIPParticipant(ctx, req)
 }
 
-// TODO(alexfish): Move this into manager.go
-func (cm *callManager) getActiveCall(tag LocalTag) *outboundCall {
-	cm.cmu.RLock()
-	defer cm.cmu.RUnlock()
-	return cm.activeCalls[tag]
-}
-
 func setUriTransport(p *sip.Uri, tr livekit.SIPTransport) {
 	if tr != livekit.SIPTransport_SIP_TRANSPORT_AUTO {
 		p.UriParams.Add("transport", tr.Name())
@@ -382,6 +375,11 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 		"direction", "outbound",
 	)
 
+	// The call releases it when it closes, including when newCall fails.
+	claim := cm.claimCallID(LocalTag(req.SipCallId), dialogAttempt{}, 0, "")
+	if claim == nil {
+		return nil, psrpc.NewErrorf(psrpc.AlreadyExists, "SIP call %q already exists", req.SipCallId)
+	}
 	req.ParticipantAttributes = maps.Clone(req.ParticipantAttributes) // shallow clone - string/string map. Needed to avoid mutating psrpc req
 	initial := cm.createSIPCallInfo(uri, from, to, req)
 	state := NewCallState(cm.getStateHandler(req.ProjectId, req.Observability, initial), initial)
@@ -430,7 +428,7 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 		mediaConfig:     mconf,
 	}
 	log.Infow("Creating SIP participant")
-	call, err := cm.newCall(ctx, tid, cm.conf, log, LocalTag(req.SipCallId), roomConf, sipConf, state, req.ProjectId)
+	call, err := cm.newCall(ctx, tid, cm.conf, log, claim, roomConf, sipConf, state, req.ProjectId)
 	if err != nil {
 		return nil, err
 	}
@@ -497,9 +495,7 @@ func (cm *callManager) onOutboundBye(req *sip.Request, tx sip.ServerTransaction)
 	ctx, span := Tracer.Start(ctx, "sip.callManager.onOutboundBye")
 	defer span.End()
 	tag, _ := GetLocalTagUAS(req)
-	cm.cmu.RLock()
-	call := cm.activeCalls[tag]
-	cm.cmu.RUnlock()
+	call := cm.outboundDialog(tag, req)
 	if call == nil {
 		return false
 	}
@@ -530,9 +526,7 @@ func (cm *callManager) onOutboundBye(req *sip.Request, tx sip.ServerTransaction)
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) onOutboundNotify(req *sip.Request, tx sip.ServerTransaction) bool {
 	tag, _ := GetLocalTagUAS(req)
-	cm.cmu.RLock()
-	call := cm.activeCalls[tag]
-	cm.cmu.RUnlock()
+	call := cm.outboundDialog(tag, req)
 	if call == nil {
 		return false
 	}

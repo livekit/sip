@@ -82,6 +82,7 @@ type outboundCall struct {
 	sigTs     SignalingTimestamps
 	jitterBuf bool
 	projectID string
+	claim     *callClaim
 
 	byeReceived atomic.Bool // EventByeReceived was emitted
 
@@ -95,7 +96,7 @@ type outboundCall struct {
 }
 
 // TODO(alexfish): Move this into manager.go
-func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config.Config, log logger.Logger, id LocalTag, room RoomConfig, sipConf sipOutboundConfig, state *CallState, projectID string) (*outboundCall, error) {
+func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config.Config, log logger.Logger, claim *callClaim, room RoomConfig, sipConf sipOutboundConfig, state *CallState, projectID string) (*outboundCall, error) {
 	signalLoggingEnabled, _ := strconv.ParseBool(sipConf.featureFlags[signalLoggingFeatureFlag])
 	if sipConf.maxCallDuration <= 0 || sipConf.maxCallDuration > maxCallDuration {
 		sipConf.maxCallDuration = maxCallDuration
@@ -120,9 +121,10 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		sigTs:     SignalingTimestamps{APITime: now},
 		jitterBuf: jitterBuf,
 		projectID: projectID,
+		claim:     claim,
 	}
 	call.stats.Update()
-	call.cc = cm.newOutbound(log, id, sipConf.uri, sipConf.to, sipConf.from, contact, call.setAttrsToHeaders)
+	call.cc = cm.newOutbound(log, claim.id, sipConf.uri, sipConf.to, sipConf.from, contact, call.setAttrsToHeaders)
 	log = log.WithValues("jitterBuf", call.jitterBuf, "sipCallID", call.cc.callID)
 	call.setLog(log)
 	call.cc.emit = state.EmitSignalingEvent
@@ -184,7 +186,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 
 	cm.cmu.Lock()
 	defer cm.cmu.Unlock()
-	cm.activeCalls[id] = call
+	cm.activeCalls[claim.id] = call
 	return call, nil
 }
 
@@ -452,11 +454,9 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 		}
 		c.lkRoomIn = nil
 
-		c.cm.cmu.Lock()
-		delete(c.cm.activeCalls, c.cc.ID())
-		c.cm.cmu.Unlock()
-
+		// Before the release, so that it can't drop the topic of a next call with this ID.
 		c.cm.DeregisterOutboundTransferSIPParticipant(string(c.cc.ID()))
+		c.cm.releaseCall(c.claim)
 
 		// Call the handler asynchronously to avoid blocking
 		if c.cm.handler != nil {
@@ -514,10 +514,7 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 		attrs = make(map[string]string)
 	}
 
-	sipCallID := attrs[livekit.AttrSIPCallID]
-	if sipCallID != "" {
-		c.cm.RegisterOutboundTransferSIPParticipant(sipCallID, c)
-	}
+	c.cm.RegisterOutboundTransferSIPParticipant(string(c.cc.ID()), c)
 
 	attrs[livekit.AttrSIPCallStatus] = CallDialing.Attribute()
 	lkNew.Participant.Attributes = attrs
@@ -991,9 +988,10 @@ type sipOutbound struct {
 	routeHeaders []string
 	preferSRV    bool
 
+	tag    atomic.Pointer[RemoteTag] // set once, by the answer; read without mu by the dialog match
+	callID string
+
 	mu         sync.RWMutex
-	tag        RemoteTag
-	callID     string
 	invite     *sip.Request
 	inviteOk   *sip.Response
 	nextCSeq   uint32
@@ -1052,9 +1050,10 @@ func (c *sipOutbound) ID() LocalTag {
 }
 
 func (c *sipOutbound) Tag() RemoteTag {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.tag
+	if t := c.tag.Load(); t != nil {
+		return *t
+	}
+	return ""
 }
 
 func (c *sipOutbound) SIPCallID() string {
@@ -1229,11 +1228,11 @@ authLoop:
 	if toHeader == nil {
 		return nil, psrpc.NewErrorf(psrpc.Internal, "no To header in INVITE response")
 	}
-	var ok bool
-	c.tag, ok = getTagFrom(toHeader.Params)
+	tag, ok := getTagFrom(toHeader.Params)
 	if !ok {
 		return nil, psrpc.NewErrorf(psrpc.Internal, "no tag in To header in INVITE response")
 	}
+	c.tag.Store(&tag)
 
 	applyInviteResponse(req, resp)
 	return c.inviteOk.Body(), nil

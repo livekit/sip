@@ -431,6 +431,8 @@ type serviceTestConfig struct {
 	// GetStateHandler overrides where CallState flushes go. Defaults to the
 	// no-op RPC handler.
 	GetStateHandler GetStateHandler
+	HideInboundPort bool
+	Interceptors    []HandlerInterceptor
 }
 
 // NewServiceTest builds a test harness that fakes a remote SIP peer and liveKit
@@ -465,6 +467,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		SIPPortListen:      sipPort,
 		RTPPort:            rtcconfig.PortRange{Start: testPortRTPMin, End: testPortRTPMax},
 		SIPRingingInterval: time.Second,
+		HideInboundPort:    options.HideInboundPort,
 		// wsUrl:              "ws://localhost:7880",
 		// ApiKey:             "test",
 		// ApiSecret:          strings.Repeat("k", 32),
@@ -484,7 +487,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 	log := logger.NewTestLogger(t)
 
 	cli := NewClient(conf, log)
-	srv := NewServer(conf, log)
+	srv := NewServer(conf, log, WithInterceptors(options.Interceptors...))
 	require.NotNil(t, srv)
 
 	sconf := &ServiceConfig{
@@ -808,29 +811,22 @@ func TestReinvite(t *testing.T) {
 
 		t.Run("miss", func(t *testing.T) {
 			t.Parallel()
-			call, _ := st.CreateInboundCall(t)
-			serverLocalSDP := call.remoteSDP
-
-			// Re-INVITE
-			req, _, err := call.Invite(call.localSDP)
+			call, ic := st.CreateInboundCall(t)
+			initialRemote := getMediaPortRemoteAddr(t, ic.media)
+			newOffer, err := sdp.NewOfferWith(defaultCodecs, netip.MustParseAddr("9.8.7.6"), 12345, sdp.EncryptionNone)
 			require.NoError(t, err)
-			resp := st.TestUA.TransactionRequest(t, req, true)
-			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "reinvite for outbound call should get 200 OK")
-			require.Equal(t, serverLocalSDP, resp.Body(), "reinvite 200 OK should return server local SDP")
-
-			// re-INVITE with different tag
-			oldTag := call.remoteTag
-			call.remoteTag = "miss-" + call.remoteTag
-			t.Cleanup(func() {
-				req := call.NewRequest(sip.BYE)
-				st.TestUA.TransactionRequest(t, req, true)
-				call.remoteTag = oldTag
-			})
-			req, _, err = call.Invite(call.localSDP)
+			newOfferBytes, err := newOffer.SDP.Marshal()
 			require.NoError(t, err)
-			resp = st.TestUA.TransactionRequest(t, req, true)
-			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "reinvite for outbound call should get 200 OK")
-			require.NotEqual(t, serverLocalSDP, resp.Body(), "reinvite for new call should return new server local SDP")
+
+			unknownTag := *call
+			unknownTag.remoteTag = "miss-" + call.remoteTag
+			for _, d := range append(outsideDialog(call), &unknownTag) {
+				req, _, err := d.Invite(newOfferBytes)
+				require.NoError(t, err)
+				resp := st.TestUA.TransactionRequest(t, req, true)
+				require.Equal(t, sip.StatusCallTransactionDoesNotExists, resp.StatusCode)
+			}
+			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, ic.media), "a re-INVITE from outside the dialog must not move the media")
 		})
 
 		t.Run("no_body", func(t *testing.T) {
@@ -924,23 +920,21 @@ func TestReinvite(t *testing.T) {
 		t.Run("miss", func(t *testing.T) {
 			t.Parallel()
 			call, oc, _ := st.CreateOutboundCall(t)
-			serverLocalSDP, err := getMediaPort(t, oc.media).GetLocalSDP()
+			initialRemote := getMediaPortRemoteAddr(t, oc.media)
+			newOffer, err := sdp.NewOfferWith(defaultCodecs, netip.MustParseAddr("9.8.7.6"), 12345, sdp.EncryptionNone)
+			require.NoError(t, err)
+			newOfferBytes, err := newOffer.SDP.Marshal()
 			require.NoError(t, err)
 
-			// Re-INVITE
-			req, _, err := call.Invite(call.localSDP)
-			require.NoError(t, err)
-			resp := st.TestUA.TransactionRequest(t, req, false)
-			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "reinvite for outbound call should get 200 OK")
-			require.Equal(t, serverLocalSDP, resp.Body(), "reinvite 200 OK should return server local SDP")
-
-			// re-INVITE with different tag
-			call.remoteTag = "miss-" + call.remoteTag
-			req, _, err = call.Invite(call.localSDP)
-			require.NoError(t, err)
-			resp = st.TestUA.TransactionRequest(t, req, false)
-			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "reinvite for outbound call should get 200 OK")
-			require.NotEqual(t, serverLocalSDP, resp.Body(), "reinvite for new call should return new server local SDP")
+			unknownTag := *call
+			unknownTag.remoteTag = "miss-" + call.remoteTag
+			for _, d := range append(outsideDialog(call), &unknownTag) {
+				req, _, err := d.Invite(newOfferBytes)
+				require.NoError(t, err)
+				resp := st.TestUA.TransactionRequest(t, req, false)
+				require.Equal(t, sip.StatusCallTransactionDoesNotExists, resp.StatusCode)
+			}
+			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, oc.media), "a re-INVITE from outside the dialog must not move the media")
 		})
 
 		t.Run("incompatible_codec", func(t *testing.T) {

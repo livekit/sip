@@ -137,6 +137,11 @@ type Config struct {
 	// Setting it to true makes SIP server silently drop INVITE requests if it gets a negative Auth or Dispatch response.
 	// Doing so hides our SIP endpoint from (a low effort) port scanners.
 	HideInboundPort bool `yaml:"hide_inbound_port"`
+	// Rejects an authenticated retry that echoes the 407's To tag unless the challenge's
+	// opaque proves that tag; a retry without a To tag is not affected. Servers before
+	// the opaque issue none, so enable it only once every server sharing the digest keys
+	// issues one and livekit_sip_invite_unproven_to_tag{result="admitted"} stays at zero.
+	RequireDigestOpaque bool `yaml:"require_digest_opaque"`
 	// DisableRejectedInviteCache turns off the per-server cache that replays
 	// a final INVITE rejection (keyed by Call-ID + From-tag) for retries
 	// reusing the same identifiers.

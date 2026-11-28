@@ -39,31 +39,86 @@ func digestNonceAAD(sipCallID string) []byte {
 // issueDigestNonce returns a nonce for a digest challenge: the creation time sealed for the Call-ID.
 // Any server sharing the sealer's keys can verify it, so the retry may reach another server.
 func issueDigestNonce(s sealer.Sealer, sipCallID string, now time.Time) (string, error) {
+	return sealWithTime(s, digestNonceAAD(sipCallID), now, nil)
+}
+
+// checkDigestNonce verifies that nonce was issued for the Call-ID within digestNonceTTL.
+func checkDigestNonce(s sealer.Sealer, nonce, sipCallID string, now time.Time) error {
+	created, err := openDigestNonce(s, nonce, sipCallID)
+	if err != nil {
+		return err
+	}
+	// Symmetric bound: the issuer may be another server whose clock runs ahead.
+	if age := now.Sub(created); age > digestNonceTTL || age < -digestNonceTTL {
+		return fmt.Errorf("%w: age %v", errDigestNonceExpired, age)
+	}
+	return nil
+}
+
+func openDigestNonce(s sealer.Sealer, nonce, sipCallID string) (time.Time, error) {
+	created, rest, err := openSealedTime(s, nonce, digestNonceAAD(sipCallID))
+	if err != nil {
+		return time.Time{}, err
+	}
+	if len(rest) != 0 {
+		return time.Time{}, fmt.Errorf("%w: timestamp length %d", sealer.ErrInvalid, 8+len(rest))
+	}
+	return created, nil
+}
+
+type digestTags struct {
+	from RemoteTag
+	to   LocalTag
+}
+
+func digestOpaqueAAD(sipCallID string) []byte {
+	return append([]byte("sip-digest-opaque\x00"), sipCallID...)
+}
+
+// A UA returns the opaque unchanged (RFC 2617 section 3.2.1), so any server can verify the tags.
+// The nonce keeps its old format for servers that predate the opaque.
+func issueDigestOpaque(s sealer.Sealer, sipCallID string, tags digestTags, now time.Time) (string, error) {
+	// The From tag's length prefix keeps a byte the caller put in it from ever reading as the To tag.
+	rest := binary.AppendUvarint(nil, uint64(len(tags.from)))
+	rest = append(rest, tags.from...)
+	rest = append(rest, tags.to...)
+	return sealWithTime(s, digestOpaqueAAD(sipCallID), now, rest)
+}
+
+// Returns the tags and creation time of an opaque; the caller bounds its age.
+func openDigestOpaque(s sealer.Sealer, opaque, sipCallID string) (digestTags, time.Time, error) {
+	created, rest, err := openSealedTime(s, opaque, digestOpaqueAAD(sipCallID))
+	if err != nil {
+		return digestTags{}, time.Time{}, err
+	}
+	n, size := binary.Uvarint(rest)
+	if size <= 0 || n > uint64(len(rest)-size) {
+		return digestTags{}, time.Time{}, fmt.Errorf("%w: bad From tag length", sealer.ErrInvalid)
+	}
+	rest = rest[size:]
+	return digestTags{from: RemoteTag(rest[:n]), to: LocalTag(rest[n:])}, created, nil
+}
+
+func sealWithTime(s sealer.Sealer, aad []byte, now time.Time, rest []byte) (string, error) {
 	plain := binary.BigEndian.AppendUint64(nil, uint64(now.UnixMicro()))
-	b, err := s.Seal(nil, plain, digestNonceAAD(sipCallID))
+	b, err := s.Seal(nil, append(plain, rest...), aad)
 	if err != nil {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// checkDigestNonce verifies that nonce was issued for the Call-ID within digestNonceTTL.
-func checkDigestNonce(s sealer.Sealer, nonce, sipCallID string, now time.Time) error {
-	b, err := base64.RawURLEncoding.DecodeString(nonce)
+func openSealedTime(s sealer.Sealer, value string, aad []byte) (time.Time, []byte, error) {
+	b, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
-		return fmt.Errorf("%w: %w", sealer.ErrInvalid, err)
+		return time.Time{}, nil, fmt.Errorf("%w: %w", sealer.ErrInvalid, err)
 	}
-	plain, err := s.Open(nil, b, digestNonceAAD(sipCallID))
+	plain, err := s.Open(nil, b, aad)
 	if err != nil {
-		return err
+		return time.Time{}, nil, err
 	}
-	if len(plain) != 8 {
-		return fmt.Errorf("%w: timestamp length %d", sealer.ErrInvalid, len(plain))
+	if len(plain) < 8 {
+		return time.Time{}, nil, fmt.Errorf("%w: timestamp length %d", sealer.ErrInvalid, len(plain))
 	}
-	created := time.UnixMicro(int64(binary.BigEndian.Uint64(plain)))
-	// Symmetric bound: the issuer may be another server whose clock runs ahead.
-	if age := now.Sub(created); age > digestNonceTTL || age < -digestNonceTTL {
-		return fmt.Errorf("%w: age %v", errDigestNonceExpired, age)
-	}
-	return nil
+	return time.UnixMicro(int64(binary.BigEndian.Uint64(plain))), plain[8:], nil
 }

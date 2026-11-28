@@ -153,13 +153,14 @@ func TestOutboundDialog(t *testing.T) {
 
 	c := &sipOutbound{
 		id:       "local-tag",
-		tag:      "remote-tag",
 		uri:      &reqURI,
 		from:     from,
 		to:       to,
 		invite:   invite,
 		nextCSeq: 1,
 	}
+	remote := RemoteTag("remote-tag")
+	c.tag.Store(&remote)
 	require.Nil(t, c.Dialog(), "no dialog before the answer")
 
 	c.inviteOk = ok

@@ -65,6 +65,7 @@ type Monitor struct {
 	inviteReq                *prometheus.CounterVec
 	inviteAccept             *prometheus.CounterVec
 	inviteErr                *prometheus.CounterVec
+	inviteUnprovenToTag      *prometheus.CounterVec
 	callsActive              *prometheus.GaugeVec
 	callsTerminated          *prometheus.CounterVec
 	callsTerminationFailures *prometheus.CounterVec
@@ -160,6 +161,14 @@ func (m *Monitor) Start(conf *config.Config) error {
 		Help:        "Number of rejected SIP INVITE requests",
 		ConstLabels: prometheus.Labels{"node_id": conf.NodeID},
 	}, []string{"dir", "to", "provider", "reason"}))
+
+	m.inviteUnprovenToTag = mustRegister(m, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   "livekit",
+		Subsystem:   "sip",
+		Name:        "invite_unproven_to_tag",
+		Help:        "Number of authenticated SIP INVITE retries that echo the challenge's To tag without an opaque that proves it",
+		ConstLabels: prometheus.Labels{"node_id": conf.NodeID},
+	}, []string{"result"}))
 
 	m.callsActive = mustRegister(m, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace:   "livekit",
@@ -379,6 +388,16 @@ func (m *Monitor) IdleCPU() float64 {
 
 func (m *Monitor) InviteReqRaw(dir CallDir) {
 	m.inviteReqRaw.Inc()
+}
+
+// InviteUnprovenToTag counts a retry whose echoed To tag only its nonce vouches
+// for: admitted while digest opaques are not required, rejected once they are.
+func (m *Monitor) InviteUnprovenToTag(admitted bool) {
+	result := "rejected"
+	if admitted {
+		result = "admitted"
+	}
+	m.inviteUnprovenToTag.WithLabelValues(result).Inc()
 }
 
 func (m *Monitor) NewCall(dir CallDir, fromHost, toHost string) *CallMonitor {
