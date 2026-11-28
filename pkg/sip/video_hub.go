@@ -78,19 +78,22 @@ func (r *videoHubs) acquire(log logger.Logger, target videoHubTarget, mconf vide
 	key := target.key()
 	h := r.hubs[key]
 	if h == nil {
+		h = &videoHub{
+			log:    log.WithComponent("video-hub").WithValues("room", target.Room),
+			target: target,
+			tracks: make(map[string]*hubTrack),
+			people: make(map[string]hubPerson),
+			views:  make(map[videomix.View]int),
+			done:   make(chan struct{}),
+		}
 		mconf.Log = log
+		// Who is on a grid tile decides which cameras are decoded.
+		mconf.OnLayout = h.refresh
 		mixer, err := r.newMixer(mconf)
 		if err != nil {
 			return nil, nil, err
 		}
-		h = &videoHub{
-			log:    log.WithComponent("video-hub").WithValues("room", target.Room),
-			target: target,
-			mixer:  mixer,
-			tracks: make(map[string]*hubTrack),
-			views:  make(map[videomix.View]int),
-			done:   make(chan struct{}),
-		}
+		h.mixer = mixer
 		r.hubs[key] = h
 		go h.run(r.connect)
 	}
@@ -129,12 +132,19 @@ type hubPub interface {
 // hubTrack is a room video track fed to the mixer.
 type hubTrack struct {
 	pub        hubPub
+	owner      string // identity of the publisher
 	kind       videomix.InputKind
 	muted      bool
 	subscribed bool
 	lastKF     time.Time
 	pli        func() // asks the publisher for a keyframe; set while the track is fed
 	feedGen    int    // counts feeds, so a stale feed does not remove its successor's input
+}
+
+// hubPerson is a room participant as the grid names it.
+type hubPerson struct {
+	name   string
+	person bool // a SIP/H.323 endpoint or a WebRTC user: a tile even with the camera off
 }
 
 // videoHub composes one room's video: a hidden subscriber feeding a videomix.Mixer.
@@ -147,6 +157,7 @@ type videoHub struct {
 	mu     sync.Mutex
 	room   hubRoom
 	tracks map[string]*hubTrack  // by track SID
+	people map[string]hubPerson  // room participants, by identity
 	views  map[videomix.View]int // outputs per view; they decide which tracks are subscribed
 	closed bool
 	done   chan struct{}
@@ -205,9 +216,28 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 		return nil, err
 	}
 	cb := &lksdk.RoomCallback{
+		OnParticipantConnected: func(rp *lksdk.RemoteParticipant) {
+			h.participantJoined(rp.Identity(), rp.Name(), countsForLayout(rp.Kind()))
+		},
+		OnParticipantDisconnected: func(rp *lksdk.RemoteParticipant) {
+			h.participantLeft(rp.Identity())
+		},
+		OnActiveSpeakersChanged: func(ps []lksdk.Participant) {
+			ids := make([]string, 0, len(ps))
+			for _, p := range ps {
+				ids = append(ids, p.Identity())
+			}
+			h.mixer.SetActiveSpeakers(ids)
+		},
 		ParticipantCallback: lksdk.ParticipantCallback{
+			OnMetadataChanged: func(_ string, p lksdk.Participant) {
+				// Participant updates carry name changes too.
+				if rp, ok := p.(*lksdk.RemoteParticipant); ok {
+					h.participantJoined(rp.Identity(), rp.Name(), countsForLayout(rp.Kind()))
+				}
+			},
 			OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
-				h.trackPublished(pub)
+				h.trackPublished(pub, rp.Identity())
 			},
 			OnTrackMuted: func(pub lksdk.TrackPublication, _ lksdk.Participant) {
 				h.trackMuted(pub.SID(), true)
@@ -228,9 +258,10 @@ func connectHubRoom(h *videoHub) (hubRoom, error) {
 		return nil, err
 	}
 	for _, rp := range room.GetRemoteParticipants() {
+		h.participantJoined(rp.Identity(), rp.Name(), countsForLayout(rp.Kind()))
 		for _, pub := range rp.TrackPublications() {
 			if rpub, ok := pub.(*lksdk.RemoteTrackPublication); ok {
-				h.trackPublished(rpub)
+				h.trackPublished(rpub, rp.Identity())
 			}
 		}
 	}
@@ -263,7 +294,59 @@ func composableCodec(kind lksdk.TrackKind, source livekit.TrackSource, mime stri
 	return "", 0, false
 }
 
-func (h *videoHub) trackPublished(pub *lksdk.RemoteTrackPublication) {
+// participantJoined records a participant, or its new name, for the grid.
+func (h *videoHub) participantJoined(identity, name string, person bool) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.people[identity] = hubPerson{name: name, person: person}
+	p := h.participantLocked(identity)
+	h.mu.Unlock()
+	h.mixer.SetParticipant(p)
+}
+
+func (h *videoHub) participantLeft(identity string) {
+	h.mu.Lock()
+	delete(h.people, identity)
+	h.mu.Unlock()
+	h.mixer.RemoveParticipant(identity)
+}
+
+// participantLocked is a participant as the mixer sees it: Camera is set while one of its
+// cameras is on.
+// REQUIRES: h.mu held.
+func (h *videoHub) participantLocked(identity string) videomix.Participant {
+	pp := h.people[identity]
+	p := videomix.Participant{Identity: identity, Name: pp.name, Person: pp.person}
+	for _, t := range h.tracks {
+		if t.owner == identity && t.kind == videomix.InputCamera && !t.muted {
+			p.Camera = true
+		}
+	}
+	return p
+}
+
+// cameraChanged tells the mixer that a participant's camera was published, turned on or off, or removed.
+func (h *videoHub) cameraChanged(identity string) {
+	if identity == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	_, known := h.people[identity]
+	p := h.participantLocked(identity)
+	h.mu.Unlock()
+	if known || p.Camera {
+		h.mixer.SetParticipant(p)
+	}
+}
+
+func (h *videoHub) trackPublished(pub *lksdk.RemoteTrackPublication, owner string) {
 	_, kind, ok := composableCodec(pub.Kind(), pub.Source(), pub.MimeType())
 	if !ok {
 		return
@@ -273,8 +356,9 @@ func (h *videoHub) trackPublished(pub *lksdk.RemoteTrackPublication) {
 		h.mu.Unlock()
 		return
 	}
-	h.tracks[pub.SID()] = &hubTrack{pub: pub, kind: kind, muted: pub.IsMuted()}
+	h.tracks[pub.SID()] = &hubTrack{pub: pub, owner: owner, kind: kind, muted: pub.IsMuted()}
 	h.mu.Unlock()
+	h.cameraChanged(owner)
 	h.refresh()
 }
 
@@ -287,9 +371,10 @@ func (h *videoHub) trackMuted(sid string, muted bool) {
 		return
 	}
 	t.muted = muted
-	pli := t.pli
+	pli, owner := t.pli, t.owner
 	h.mu.Unlock()
 	h.mixer.SetInputVisible(sid, !muted)
+	h.cameraChanged(owner)
 	if !muted && pli != nil {
 		pli() // the decoder resumes at a keyframe
 	}
@@ -298,11 +383,12 @@ func (h *videoHub) trackMuted(sid string, muted bool) {
 
 func (h *videoHub) trackGone(sid string) {
 	h.mu.Lock()
-	_, ok := h.tracks[sid]
+	t, ok := h.tracks[sid]
 	delete(h.tracks, sid)
 	h.mu.Unlock()
 	if ok {
 		h.mixer.RemoveInput(sid)
+		h.cameraChanged(t.owner)
 		h.refresh()
 	}
 }
@@ -342,11 +428,11 @@ func (o *hubOutput) Close() {
 }
 
 // trackNeeds reports which tracks the views show, and their simulcast layers.
-// A grid (any view that is not solo) needs every track: a visible screen share is shown alone
-// at full size, hiding the cameras, which then only need their smallest layer; otherwise
-// cameras get the layer for the grid size of the visible cameras. A solo view needs its one
-// track at full size.
-func trackNeeds(tracks map[string]*hubTrack, views map[videomix.View]int) map[string]livekit.VideoQuality {
+// A grid (any view that is not solo) needs the cameras of the participants on its tiles (shown)
+// and every screen share: a visible share is shown alone at full size, hiding the cameras,
+// which then only need their smallest layer; otherwise cameras get the layer for the number
+// of cameras on tiles. A solo view needs its one track at full size.
+func trackNeeds(tracks map[string]*hubTrack, views map[videomix.View]int, shown map[string]bool) map[string]livekit.VideoQuality {
 	grid := false
 	solo := make(map[string]bool)
 	for v := range views {
@@ -362,7 +448,7 @@ func trackNeeds(tracks map[string]*hubTrack, views map[videomix.View]int) map[st
 		case t.muted:
 		case t.kind == videomix.InputScreen:
 			sharing = true
-		default:
+		case shown[t.owner]:
 			cams++
 		}
 	}
@@ -375,7 +461,7 @@ func trackNeeds(tracks map[string]*hubTrack, views map[videomix.View]int) map[st
 		switch {
 		case solo[sid], grid && t.kind == videomix.InputScreen:
 			out[sid] = livekit.VideoQuality_HIGH
-		case grid:
+		case grid && shown[t.owner]:
 			out[sid] = camQ
 		}
 	}
@@ -390,12 +476,13 @@ func (h *videoHub) refresh() {
 		quality livekit.VideoQuality
 		need    bool
 	}
+	shown := h.mixer.ShownParticipants()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
 		return
 	}
-	needs := trackNeeds(h.tracks, h.views)
+	needs := trackNeeds(h.tracks, h.views, shown)
 	changes := make([]change, 0, len(h.tracks))
 	for sid, t := range h.tracks {
 		q, need := needs[sid]
@@ -417,8 +504,8 @@ func (h *videoHub) refresh() {
 	}
 }
 
-// gridQuality picks the simulcast layer for n tiles in a grid: one tile fills the picture,
-// up to four share it at half size, more get quarter-size tiles.
+// gridQuality picks the simulcast layer for n cameras on a grid: one fills the picture, up to
+// four share it at half size, more get tiles of a third or less.
 func gridQuality(n int) livekit.VideoQuality {
 	switch {
 	case n <= 1:

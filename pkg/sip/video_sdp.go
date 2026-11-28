@@ -70,6 +70,9 @@ type VideoLayout string
 const (
 	VideoLayoutSpeaker VideoLayout = "speaker"
 	VideoLayoutGrid    VideoLayout = "grid"
+	// VideoLayoutAuto, the default, forwards the other side's camera in a 1:1 call (SIP, H.323 or
+	// WebRTC) and sends the grid while 3 or more people are in the room.
+	VideoLayoutAuto VideoLayout = "auto"
 )
 
 func (o *VideoOptions) bitrateKbps() int {

@@ -179,10 +179,14 @@ type VideoConfig struct {
 	// MaxBitrateKbps is the most video bitrate we ask SIP endpoints to send (b=AS / b=TIAS). Default 2048.
 	MaxBitrateKbps int `yaml:"max_bitrate_kbps"`
 	// Layout is what SIP endpoints see of the room:
-	//   "speaker" (default): the active speaker's camera, forwarded without transcoding.
+	//   "auto" (default): "speaker" in a 1:1 call (2 people in the room, whether SIP/H.323 endpoints
+	//   or WebRTC users), "grid" while 3 or more people are in it. Agents, egress and ingress don't
+	//   count. Needs the composite image; otherwise it is "speaker".
+	//   "speaker": the active speaker's camera, forwarded without transcoding.
 	//   "grid": every camera composed into one picture (needs a build with the gst tag).
+	// Unknown values mean "speaker".
 	// Endpoints limited to H.264 packetization mode 0 cannot take forwarded video: they get the grid
-	// in either layout, when available.
+	// in every layout, when available.
 	Layout string `yaml:"layout"`
 	// Composite configures the grid picture.
 	Composite VideoCompositeConfig `yaml:"composite"`
@@ -195,6 +199,9 @@ type VideoCompositeConfig struct {
 	FPS    int `yaml:"fps"`    // default 15
 	// HWAccel is "auto" (default), "vaapi", "nvenc" or "none".
 	HWAccel string `yaml:"hw_accel"`
+	// MaxTiles is the most tiles in the grid (default 9, at least 2). With more participants,
+	// the last tile shows "+N" and the most recent speakers get the others.
+	MaxTiles int `yaml:"max_tiles"`
 }
 
 // RegistrarConfig configures the SIP registrar.

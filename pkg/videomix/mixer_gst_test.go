@@ -38,10 +38,21 @@ import (
 // rtpSource generates live H.264 RTP like a room publisher: videotestsrc ! x264enc ! rtph264pay ! appsink.
 func rtpSource(t *testing.T, ctx context.Context, pattern string, w, h int, out func(*rtp.Packet)) {
 	t.Helper()
+	rtpSourceWith(t, ctx, pattern, w, h, "constrained-baseline", out)
+}
+
+// rtpSourceWith is rtpSource with an H.264 profile. A main profile stream has B-frames: its
+// decoder reports latency, like a real camera's.
+func rtpSourceWith(t *testing.T, ctx context.Context, pattern string, w, h int, profile string, out func(*rtp.Packet)) {
+	t.Helper()
 	initGst()
+	enc := "x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15"
+	if profile != "constrained-baseline" {
+		enc = "x264enc speed-preset=ultrafast key-int-max=15 bframes=2"
+	}
 	desc := fmt.Sprintf("videotestsrc is-live=true pattern=%s ! video/x-raw,width=%d,height=%d,framerate=15/1 ! "+
-		"x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 ! video/x-h264,profile=constrained-baseline ! "+
-		"rtph264pay config-interval=-1 mtu=1200 pt=96 ! appsink name=sink sync=false", pattern, w, h)
+		"%s ! video/x-h264,profile=%s ! "+
+		"rtph264pay config-interval=-1 mtu=1200 pt=96 ! appsink name=sink sync=false", pattern, w, h, enc, profile)
 	pipeline, err := gst.NewPipelineFromString(desc)
 	require.NoError(t, err)
 	sinkEl, err := pipeline.GetElementByName("sink")
@@ -414,4 +425,67 @@ func TestMixerCPU(t *testing.T) {
 			calls, m.Stats().Groups, mix, mix/float64(calls))
 	}
 	cancel()
+}
+
+// TestMixerGridTilesForCamerasOff: a person with the camera off gets an initials tile, named;
+// the grid is no longer black.
+func TestMixerGridTilesForCamerasOff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newTestMixer(t)
+	spec := OutputSpec{Width: 320, Height: 180, BitrateKbps: 512, PacketizationMode: 1}
+	dec := newDecoder(t, ctx)
+	_, err := m.AddOutput(spec, View{Exclude: "poly"}, dec.writeRTP)
+	require.NoError(t, err)
+	lumaSettles(t, dec, black, "nobody else: black")
+
+	m.SetParticipant(Participant{Identity: "poly", Name: "Poly", Person: true})
+	m.SetParticipant(Participant{Identity: "alice", Name: "Alice Smith", Person: true})
+	lumaSettles(t, dec, func(l float64) bool { return l > 42 && l < 120 }, "alice's initials tile")
+	assert.Equal(t, map[string]bool{"alice": true}, m.ShownParticipants())
+
+	// Her camera comes on: the tile shows it.
+	in, err := m.AddInput("alice-cam", InputInfo{Owner: "alice", Codec: CodecH264})
+	require.NoError(t, err)
+	rtpSource(t, ctx, "white", 320, 180, func(p *rtp.Packet) { _ = in.WriteRTP(p) })
+	m.SetParticipant(Participant{Identity: "alice", Name: "Alice Smith", Person: true, Camera: true})
+	lumaSettles(t, dec, white, "her camera, with her name at the bottom left")
+
+	m.RemoveParticipant("alice")
+	m.RemoveInput("alice-cam")
+	lumaSettles(t, dec, black, "she left")
+}
+
+// TestMixerGridSurvivesCameraStopping: a camera that stops sending (turned off in the browser)
+// must not freeze the grid, even when another camera's decoder adds latency.
+func TestMixerGridSurvivesCameraStopping(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := newTestMixer(t)
+	spec := OutputSpec{Width: 320, Height: 180, BitrateKbps: 512, PacketizationMode: 1}
+	dec := newDecoder(t, ctx)
+	_, err := m.AddOutput(spec, View{Exclude: "poly"}, dec.writeRTP)
+	require.NoError(t, err)
+	m.SetParticipant(Participant{Identity: "poly", Name: "Poly", Person: true})
+
+	// alice: a camera whose decoder adds latency (B-frames); bob: a camera that will stop.
+	for _, who := range []string{"alice", "bob"} {
+		m.SetParticipant(Participant{Identity: who, Name: who, Person: true, Camera: true})
+	}
+	alice, err := m.AddInput("alice-cam", InputInfo{Owner: "alice", Codec: CodecH264})
+	require.NoError(t, err)
+	rtpSourceWith(t, ctx, "white", 320, 180, "main", func(p *rtp.Packet) { _ = alice.WriteRTP(p) })
+	bob, err := m.AddInput("bob-cam", InputInfo{Owner: "bob", Codec: CodecH264})
+	require.NoError(t, err)
+	bobCtx, stopBob := context.WithCancel(ctx)
+	rtpSource(t, bobCtx, "white", 320, 180, func(p *rtp.Packet) { _ = bob.WriteRTP(p) })
+	require.Eventually(t, func() bool { f, _, _ := dec.stats(); return f >= 15 }, 15*time.Second, 50*time.Millisecond)
+
+	// bob turns his camera off: his RTP stops and his tile shows initials.
+	stopBob()
+	m.SetInputVisible("bob-cam", false)
+	m.SetParticipant(Participant{Identity: "bob", Name: "bob", Person: true})
+	before, _, _ := dec.stats()
+	require.Eventually(t, func() bool { f, _, _ := dec.stats(); return f > before+30 }, 15*time.Second, 50*time.Millisecond,
+		"the grid keeps running while a camera is silent")
 }

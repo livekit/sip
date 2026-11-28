@@ -119,6 +119,11 @@ type roomVideoOut struct {
 	// They call back into roomVideoOut, so they must not run while mu is held.
 	post []func()
 
+	// gridWhenGroup shows the composed picture while 3 or more people are in the room (this call
+	// and at least 2 in people): layout auto. In a 1:1 call the other side's camera is forwarded.
+	gridWhenGroup bool
+	people        map[string]bool // identities of remote SIP/H.323 endpoints and WebRTC users
+
 	// Composed pictures, used only when startComposite is set, by forwarder source ID.
 	// compMu serializes starting and stopping them; comps is guarded by mu.
 	startComposite compositeStarter
@@ -153,6 +158,7 @@ func newRoomVideoOut(log logger.Logger, out videoRTPWriter, quality livekit.Vide
 		linger:         compositeLinger,
 		now:            time.Now,
 		tracks:         make(map[string]*roomVideoTrack),
+		people:         make(map[string]bool),
 		comps:          make(map[string]*composedSub),
 		startComposite: composite,
 	}
@@ -209,16 +215,45 @@ func (v *roomVideoOut) removeTrack(sid string) {
 	v.removeLocked(sid)
 }
 
+// groupLocked reports whether 3 or more people are in the room: this call and 2 others.
+// REQUIRES: v.mu held.
+func (v *roomVideoOut) groupLocked() bool { return len(v.people) >= 2 }
+
+// participantJoined records a participant in the room. Those that count are people: SIP/H.323
+// endpoints and WebRTC users, not agents, egress or ingress.
+func (v *roomVideoOut) participantJoined(identity string, counts bool) {
+	if !counts {
+		return
+	}
+	v.mu.Lock()
+	defer v.unlock()
+	if v.closed || v.people[identity] {
+		return
+	}
+	v.people[identity] = true
+	if v.gridWhenGroup && len(v.people) == 2 {
+		v.log.Infow("3 or more people in the room: sending the grid", "participant", identity)
+	}
+	v.selectLocked()
+}
+
 // removeParticipant forgets every track of a participant that left.
 func (v *roomVideoOut) removeParticipant(identity string) {
 	v.mu.Lock()
 	defer v.unlock()
+	if v.people[identity] {
+		delete(v.people, identity)
+		if v.gridWhenGroup && len(v.people) == 1 {
+			v.log.Infow("1:1 call: forwarding video", "left", identity)
+		}
+	}
 	for _, sid := range slices.Clone(v.order) {
 		if t := v.tracks[sid]; t != nil && t.identity == identity {
 			v.removeLocked(sid)
 		}
 	}
 	v.speakers = slices.DeleteFunc(v.speakers, func(s string) bool { return s == identity })
+	v.selectLocked() // the room may be down to 1:1, with or without tracks
 }
 
 func (v *roomVideoOut) removeLocked(sid string) {
@@ -269,6 +304,7 @@ func (v *roomVideoOut) sourceForLocked(target string) string {
 
 // selectLocked decides what the endpoint should see:
 //   - while anyone shares their screen, the composed picture (it shows only the share);
+//   - with gridWhenGroup (layout auto), while 3 or more people are in the room, the composed picture;
 //   - else the camera of the most recent speaker that has one on;
 //   - else the current camera if still on, or the first camera that is on;
 //   - else the composed picture (black).
@@ -282,7 +318,7 @@ func (v *roomVideoOut) selectLocked() {
 	}
 	canCompose := v.startComposite != nil
 	want := ""
-	if canCompose && v.sharingLocked() {
+	if canCompose && (v.sharingLocked() || v.gridWhenGroup && v.groupLocked()) {
 		want = compositeSourceID
 	}
 	if want == "" {

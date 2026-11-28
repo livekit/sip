@@ -36,8 +36,51 @@ import (
 type fakeMixer struct {
 	closed atomic.Bool
 
-	mu     sync.Mutex
-	hidden map[string]bool
+	mu       sync.Mutex
+	hidden   map[string]bool
+	people   map[string]videomix.Participant
+	speakers []string
+}
+
+func (m *fakeMixer) SetParticipant(p videomix.Participant) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.people == nil {
+		m.people = make(map[string]videomix.Participant)
+	}
+	m.people[p.Identity] = p
+}
+
+func (m *fakeMixer) RemoveParticipant(identity string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.people, identity)
+}
+
+func (m *fakeMixer) SetActiveSpeakers(ids []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.speakers = ids
+}
+
+// ShownParticipants: every person and camera fits on the grid.
+func (m *fakeMixer) ShownParticipants() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool)
+	for id, p := range m.people {
+		if p.Person || p.Camera {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func (m *fakeMixer) participant(identity string) (videomix.Participant, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.people[identity]
+	return p, ok
 }
 
 func (m *fakeMixer) AddInput(string, videomix.InputInfo) (videomix.Input, error) { return nil, nil }
@@ -186,7 +229,7 @@ func TestCompositeSpec(t *testing.T) {
 func TestVideoLayoutConfig(t *testing.T) {
 	conf := &config.Config{}
 	conf.Video.Enabled = true
-	assert.Equal(t, VideoLayoutSpeaker, videoOptions(conf, nil).Layout, "default")
+	assert.Equal(t, VideoLayoutAuto, videoOptions(conf, nil).Layout, "default")
 	conf.Video.Layout = "grid"
 	conf.Video.Composite.Width = 960
 	conf.Video.Composite.HWAccel = "vaapi"
@@ -233,30 +276,35 @@ func TestComposableCodec(t *testing.T) {
 }
 
 func TestTrackNeeds(t *testing.T) {
-	cam := func() *hubTrack { return &hubTrack{kind: videomix.InputCamera} }
-	tracks := map[string]*hubTrack{"a": cam(), "b": cam()}
+	cam := func(owner string) *hubTrack { return &hubTrack{owner: owner, kind: videomix.InputCamera} }
+	tracks := map[string]*hubTrack{"a": cam("pa"), "b": cam("pb")}
 	grid := map[videomix.View]int{{Exclude: "poly"}: 1}
+	shown := map[string]bool{"pa": true, "pb": true}
 
-	assert.Empty(t, trackNeeds(tracks, nil), "no view: nothing subscribed")
-	assert.Equal(t, map[string]livekit.VideoQuality{"a": livekit.VideoQuality_MEDIUM, "b": livekit.VideoQuality_MEDIUM}, trackNeeds(tracks, grid))
+	assert.Empty(t, trackNeeds(tracks, nil, shown), "no view: nothing subscribed")
+	assert.Equal(t, map[string]livekit.VideoQuality{"a": livekit.VideoQuality_MEDIUM, "b": livekit.VideoQuality_MEDIUM}, trackNeeds(tracks, grid, shown))
+
+	// Only cameras of participants on a tile are decoded.
+	assert.Equal(t, map[string]livekit.VideoQuality{"a": livekit.VideoQuality_HIGH}, trackNeeds(tracks, grid, map[string]bool{"pa": true}),
+		"pb has no tile: not decoded, and pa's camera alone fills the picture")
 
 	tracks["b"].muted = true
-	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, grid)["a"], "one camera on fills the picture")
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, grid, shown)["a"], "one camera on fills the picture")
 
-	tracks["s"] = &hubTrack{kind: videomix.InputScreen}
-	q := trackNeeds(tracks, grid)
+	tracks["s"] = &hubTrack{owner: "pc", kind: videomix.InputScreen}
+	q := trackNeeds(tracks, grid, shown)
 	assert.Equal(t, livekit.VideoQuality_HIGH, q["s"], "the share is shown full size")
 	assert.Equal(t, livekit.VideoQuality_LOW, q["a"], "cameras are hidden while sharing")
 
 	tracks["s"].muted = true
-	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, grid)["a"], "a paused share does not hide cameras")
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, grid, shown)["a"], "a paused share does not hide cameras")
 
 	// A solo view needs only its track, at full size.
 	solo := map[videomix.View]int{{Solo: "b"}: 1}
-	assert.Equal(t, map[string]livekit.VideoQuality{"b": livekit.VideoQuality_HIGH}, trackNeeds(tracks, solo))
+	assert.Equal(t, map[string]livekit.VideoQuality{"b": livekit.VideoQuality_HIGH}, trackNeeds(tracks, solo, shown))
 	both := map[videomix.View]int{{Solo: "b"}: 1, {Exclude: "poly"}: 2}
-	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, both)["b"], "the larger need wins")
-	assert.Len(t, trackNeeds(tracks, both), 3)
+	assert.Equal(t, livekit.VideoQuality_HIGH, trackNeeds(tracks, both, shown)["b"], "the larger need wins")
+	assert.Len(t, trackNeeds(tracks, both, shown), 3)
 }
 
 func TestVideoHubSubscribesForViews(t *testing.T) {
@@ -268,9 +316,12 @@ func TestVideoHubSubscribesForViews(t *testing.T) {
 		views:  make(map[videomix.View]int),
 		done:   make(chan struct{}),
 	}
+	h.people = make(map[string]hubPerson)
 	a, b := camera("TR_a"), camera("TR_b")
-	h.tracks["TR_a"] = &hubTrack{pub: a, kind: videomix.InputCamera}
-	h.tracks["TR_b"] = &hubTrack{pub: b, kind: videomix.InputCamera}
+	h.tracks["TR_a"] = &hubTrack{pub: a, owner: "pa", kind: videomix.InputCamera}
+	h.tracks["TR_b"] = &hubTrack{pub: b, owner: "pb", kind: videomix.InputCamera}
+	h.cameraChanged("pa")
+	h.cameraChanged("pb")
 	h.refresh()
 	assert.False(t, a.isSubscribed(), "nothing is decoded without an output")
 
@@ -298,22 +349,66 @@ func TestVideoHubTrackMuted(t *testing.T) {
 		log:    logger.NewTestLogger(t),
 		mixer:  mixer,
 		tracks: make(map[string]*hubTrack),
+		people: make(map[string]hubPerson),
 		views:  map[videomix.View]int{{}: 1},
 		done:   make(chan struct{}),
 	}
+	h.participantJoined("alice", "Alice", true)
 	pub := camera("TR_cam")
 	plis := 0
-	h.tracks["TR_cam"] = &hubTrack{pub: pub, kind: videomix.InputCamera, pli: func() { plis++ }}
+	h.tracks["TR_cam"] = &hubTrack{pub: pub, owner: "alice", kind: videomix.InputCamera, pli: func() { plis++ }}
 
 	h.trackMuted("TR_cam", true)
 	assert.True(t, mixer.isHidden("TR_cam"), "a camera turned off leaves the picture")
 	assert.Zero(t, plis)
+	p, _ := mixer.participant("alice")
+	assert.Equal(t, videomix.Participant{Identity: "alice", Name: "Alice", Person: true}, p, "her tile shows initials")
 
 	h.trackMuted("TR_cam", false)
 	assert.False(t, mixer.isHidden("TR_cam"))
 	assert.Equal(t, 1, plis, "turned back on, it is decoded from a keyframe")
 	assert.Equal(t, livekit.VideoQuality_HIGH, pub.quality)
+	p, _ = mixer.participant("alice")
+	assert.True(t, p.Camera)
 
 	h.trackMuted("TR_unknown", true)
 	assert.False(t, mixer.isHidden("TR_unknown"))
+}
+
+func TestVideoHubParticipants(t *testing.T) {
+	mixer := &fakeMixer{}
+	h := &videoHub{
+		log:    logger.NewTestLogger(t),
+		mixer:  mixer,
+		tracks: make(map[string]*hubTrack),
+		people: make(map[string]hubPerson),
+		views:  map[videomix.View]int{{Exclude: "sip_61"}: 1},
+		done:   make(chan struct{}),
+	}
+	h.participantJoined("sip_61", "Phone 61", true)
+	h.participantJoined("bob", "Bob", true)
+	h.participantJoined("agent", "Assistant", false)
+	p, ok := mixer.participant("bob")
+	require.True(t, ok)
+	assert.Equal(t, videomix.Participant{Identity: "bob", Name: "Bob", Person: true}, p, "camera off")
+
+	// The agent publishes a camera: Camera is set, and its camera is decoded.
+	pub := camera("TR_agent")
+	h.mu.Lock()
+	h.tracks["TR_agent"] = &hubTrack{pub: pub, owner: "agent", kind: videomix.InputCamera}
+	h.mu.Unlock()
+	h.cameraChanged("agent")
+	p, _ = mixer.participant("agent")
+	assert.True(t, p.Camera)
+	h.refresh()
+	assert.True(t, pub.isSubscribed())
+
+	// A rename updates the tile.
+	h.participantJoined("bob", "Robert", true)
+	p, _ = mixer.participant("bob")
+	assert.Equal(t, "Robert", p.Name)
+
+	h.participantLeft("bob")
+	_, ok = mixer.participant("bob")
+	assert.False(t, ok)
 }

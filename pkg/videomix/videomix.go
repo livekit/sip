@@ -77,6 +77,9 @@ const (
 	HWAccelNone  HWAccel = "none"  // software only (x264 / libav)
 )
 
+// DefaultMaxTiles is the default number of tiles in a grid (3×3).
+const DefaultMaxTiles = 9
+
 // Config configures a Mixer.
 type Config struct {
 	// Width and Height of the composed picture. Outputs are scaled down from it.
@@ -86,7 +89,15 @@ type Config struct {
 	HWAccel HWAccel
 	// KeyframeMinInterval rate-limits forced keyframes per output group.
 	KeyframeMinInterval time.Duration
-	Log                 logger.Logger
+	// MaxTiles is the most tiles a grid shows (default 9, at least 2). With more participants,
+	// the last tile shows how many have none, and recent speakers get the others.
+	MaxTiles int
+	// SpeakerDwell is the least time between two promotions of a speaker to a tile (default 2s).
+	SpeakerDwell time.Duration
+	// OnLayout, if set, is called (on its own goroutine) when the set of participants shown on
+	// grids changes. See Mixer.ShownParticipants.
+	OnLayout func()
+	Log      logger.Logger
 }
 
 func (c *Config) applyDefaults() {
@@ -102,6 +113,13 @@ func (c *Config) applyDefaults() {
 	}
 	if c.KeyframeMinInterval <= 0 {
 		c.KeyframeMinInterval = time.Second
+	}
+	if c.MaxTiles <= 0 {
+		c.MaxTiles = DefaultMaxTiles
+	}
+	c.MaxTiles = max(c.MaxTiles, 2)
+	if c.SpeakerDwell <= 0 {
+		c.SpeakerDwell = 2 * time.Second
 	}
 	if c.Log == nil {
 		c.Log = logger.GetLogger()
@@ -216,42 +234,15 @@ type layoutInput struct {
 	Visible bool
 }
 
-// viewLayout places the inputs of one view, given in the order they were added. A solo view
-// shows its one input full frame while it is visible. Otherwise inputs that are hidden, or
-// owned by the excluded identity, are left out; while a screen share is visible, the most
-// recently added one fills the picture alone, else the cameras share a grid.
+// soloLayout places a solo view: its one input full frame while it is visible.
 // Inputs missing from the result are not shown.
-func viewLayout(inputs []layoutInput, view View, w, h int) map[string]Rect {
-	if view.Solo != "" {
-		for _, in := range inputs {
-			if in.ID == view.Solo && in.Visible {
-				return map[string]Rect{in.ID: {0, 0, w, h}}
-			}
-		}
-		return map[string]Rect{}
-	}
-	exclude := view.Exclude
-	shown := make([]layoutInput, 0, len(inputs))
-	screen := ""
+func soloLayout(inputs []layoutInput, solo string, w, h int) map[string]Rect {
 	for _, in := range inputs {
-		if !in.Visible || (exclude != "" && in.Owner == exclude) {
-			continue
+		if in.ID == solo && in.Visible {
+			return map[string]Rect{in.ID: {0, 0, w, h}}
 		}
-		if in.Kind == InputScreen {
-			screen = in.ID
-			continue
-		}
-		shown = append(shown, in)
 	}
-	if screen != "" {
-		return map[string]Rect{screen: {0, 0, w, h}}
-	}
-	rects := gridLayout(len(shown), w, h)
-	out := make(map[string]Rect, len(shown))
-	for i, in := range shown {
-		out[in.ID] = rects[i]
-	}
-	return out
+	return map[string]Rect{}
 }
 
 // Input receives the RTP packets of one room video track.
@@ -280,6 +271,16 @@ type Mixer interface {
 	// SetInputVisible shows or hides an input, e.g. when its camera is turned off or on.
 	SetInputVisible(id string, visible bool)
 	RemoveInput(id string)
+	// SetParticipant adds or updates a room participant: grids give a tile to people (camera on
+	// or off) and to participants with a camera on, named at the bottom left.
+	SetParticipant(p Participant)
+	RemoveParticipant(identity string)
+	// SetActiveSpeakers reports the room's current speakers, loudest first. When a grid has more
+	// participants than tiles, recent speakers get the tiles.
+	SetActiveSpeakers(identities []string)
+	// ShownParticipants are the identities on a tile of some grid view, or presenting.
+	// Cameras of other participants need not be fed.
+	ShownParticipants() map[string]bool
 	// AddOutput subscribes a call to a composed picture, as selected by view.
 	// onPacket receives RTP packets with a continuous sequence and timeline; the caller
 	// rewrites SSRC and payload type.

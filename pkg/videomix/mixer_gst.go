@@ -19,6 +19,7 @@ package videomix
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -39,7 +40,7 @@ func initGst() { initOnce.Do(func() { gst.Init(nil) }) }
 // Available reports whether video composition is built in and the required elements exist.
 func Available() bool {
 	initGst()
-	for _, name := range []string{"compositor", "appsrc", "appsink", "rtph264depay", "h264parse"} {
+	for _, name := range []string{"compositor", "appsrc", "appsink", "rtph264depay", "h264parse", "imagefreeze"} {
 		if gst.Find(name) == nil {
 			return false
 		}
@@ -143,6 +144,13 @@ type gstMixer struct {
 	views  map[View]*gstView
 	closed bool
 
+	// Grid state: participants by identity, identities in join order, most recent speaker first.
+	participants map[string]Participant
+	joinOrder    []string
+	speakers     []string
+	shown        map[string]bool // ShownParticipants, as last reported
+	retry        *time.Timer     // replans when a deferred promotion is due
+
 	busDone chan struct{}
 }
 
@@ -152,11 +160,13 @@ func New(conf Config) (Mixer, error) {
 	conf.applyDefaults()
 	initGst()
 	m := &gstMixer{
-		conf:    conf,
-		log:     conf.Log.WithComponent("videomix"),
-		inputs:  make(map[string]*gstInput),
-		views:   make(map[View]*gstView),
-		busDone: make(chan struct{}),
+		conf:         conf,
+		log:          conf.Log.WithComponent("videomix"),
+		inputs:       make(map[string]*gstInput),
+		views:        make(map[View]*gstView),
+		participants: make(map[string]Participant),
+		shown:        make(map[string]bool),
+		busDone:      make(chan struct{}),
 	}
 	var err error
 	m.pipeline, err = gst.NewPipeline("sip-videomix")
@@ -220,13 +230,26 @@ func (m *gstMixer) stopElements(elems []*gst.Element) {
 }
 
 // gstView is one composed picture: black background + compositor ! tee, feeding encoder groups.
-// What it shows is selected by view.
+// What it shows is selected by view. A grid view also has an overlay on top of the cameras:
+// appsrc ! imagefreeze ! videoconvert ! compositor, showing names, initials and "+N".
 type gstView struct {
 	view   View
 	elems  []*gst.Element
 	comp   *gst.Element
 	tee    *gst.Element
 	groups map[OutputSpec]*gstGroup
+
+	planner *gridPlanner // nil for a solo view
+	overlay *gstOverlay  // nil for a solo view
+}
+
+// gstOverlay renders a grid view's overlay off the mixer lock: the latest plan wins.
+type gstOverlay struct {
+	src  *app.Source
+	pad  *gst.Pad // on the compositor
+	last string   // fingerprint of the last plan sent; guarded by gstMixer.mu
+	reqs chan []Tile
+	done chan struct{}
 }
 
 // gstLink is one input's branch into one view: input tee ! queue ! compositor sink pad.
@@ -284,6 +307,13 @@ func (m *gstMixer) newViewLocked(view View) (*gstView, error) {
 	for i := len(chain) - 1; i >= 0; i-- {
 		chain[i].SyncStateWithParent()
 	}
+	if view.Solo == "" {
+		v.planner = &gridPlanner{}
+		if err := m.addOverlayLocked(v); err != nil {
+			// The grid still works, without names.
+			m.log.Warnw("cannot add video grid overlay", err, "view", view.String())
+		}
+	}
 	for _, id := range m.order {
 		if err := m.linkLocked(m.inputs[id], v); err != nil {
 			m.log.Warnw("cannot link video input to view", err, "id", id, "view", view.String())
@@ -303,6 +333,9 @@ func (m *gstMixer) removeViewLocked(v *gstView) {
 		return
 	}
 	delete(m.views, v.view)
+	if v.overlay != nil {
+		close(v.overlay.done)
+	}
 	elems := slices.Clone(v.elems)
 	var wg sync.WaitGroup
 	for _, in := range m.inputs {
@@ -398,6 +431,7 @@ func (m *gstMixer) AddInput(id string, info InputInfo) (Input, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The compositor's pads only accept fully specified raw caps, interlace mode included.
 	src.SetCaps(gst.NewCapsFromString(fmt.Sprintf("application/x-rtp,media=video,clock-rate=%d,encoding-name=%s", clockRate, encName)))
 	_ = src.SetProperty("is-live", true)
 	_ = src.SetProperty("do-timestamp", true)
@@ -549,23 +583,135 @@ func (m *gstMixer) removeLocked(id string) {
 	m.log.Debugw("video mixer input removed", "id", id)
 }
 
-// relayoutLocked places every input in every view.
+// overlayZOrder keeps a grid's overlay above its cameras.
+const overlayZOrder = 1 << 20
+
+// addOverlayLocked adds a grid view's overlay branch.
+func (m *gstMixer) addOverlayLocked(v *gstView) error {
+	src, err := app.NewAppSrc()
+	if err != nil {
+		return err
+	}
+	src.SetCaps(gst.NewCapsFromString(fmt.Sprintf("video/x-raw,format=RGBA,width=%d,height=%d,framerate=%d/1,interlace-mode=progressive,pixel-aspect-ratio=1/1",
+		m.conf.Width, m.conf.Height, m.conf.FPS)))
+	src.SetArg("format", "time")
+	_ = src.SetProperty("is-live", true)
+	_ = src.SetProperty("do-timestamp", true)
+	els, err := newElements("imagefreeze", "videoconvert", "queue")
+	if err != nil {
+		return err
+	}
+	freeze, convert, queue := els[0], els[1], els[2]
+	_ = freeze.SetProperty("is-live", true)
+	_ = freeze.SetProperty("allow-replace", true)
+	// A live imagefreeze reports almost no buffering. Without a queue, a camera branch whose
+	// decoder adds latency makes the compositor's latency invalid (max < min): it then no longer
+	// times out a camera that stops sending, e.g. one turned off, and the whole picture freezes.
+	// A queue bounded by buffers only makes the branch's max latency unbounded.
+	_ = queue.SetProperty("max-size-buffers", uint(2))
+	_ = queue.SetProperty("max-size-time", uint64(0))
+	_ = queue.SetProperty("max-size-bytes", uint(0))
+	queue.SetArg("leaky", "downstream")
+	chain := []*gst.Element{src.Element, freeze, convert, queue}
+	if err := m.pipeline.AddMany(chain...); err != nil {
+		return err
+	}
+	if err := gst.ElementLinkMany(chain...); err != nil {
+		_ = m.pipeline.RemoveMany(chain...)
+		return err
+	}
+	pad := v.comp.GetRequestPad("sink_%u")
+	if pad == nil {
+		_ = m.pipeline.RemoveMany(chain...)
+		return errors.New("cannot get compositor pad")
+	}
+	_ = pad.SetProperty("zorder", uint(overlayZOrder))
+	if r := queue.GetStaticPad("src").Link(pad); r != gst.PadLinkOK {
+		v.comp.ReleaseRequestPad(pad)
+		_ = m.pipeline.RemoveMany(chain...)
+		return fmt.Errorf("cannot link overlay: %v", r)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		chain[i].SyncStateWithParent()
+	}
+	v.elems = append(v.elems, chain...)
+	ov := &gstOverlay{src: src, pad: pad, reqs: make(chan []Tile, 1), done: make(chan struct{})}
+	v.overlay = ov
+	go m.renderOverlays(ov)
+	return nil
+}
+
+// renderOverlays draws and pushes a view's overlay for each new plan until the view is removed.
+func (m *gstMixer) renderOverlays(ov *gstOverlay) {
+	for {
+		select {
+		case <-ov.done:
+			return
+		case tiles := <-ov.reqs:
+			pix := straightAlpha(renderOverlay(tiles, m.conf.Width, m.conf.Height))
+			if r := ov.src.PushBuffer(gst.NewBufferFromBytes(pix)); r != gst.FlowOK {
+				m.log.Debugw("cannot push video grid overlay", "result", r)
+			}
+		}
+	}
+}
+
+// sendOverlayLocked queues a view's overlay for drawing if its plan changed.
+func (ov *gstOverlay) sendLocked(tiles []Tile) {
+	key := fmt.Sprint(tiles)
+	if key == ov.last {
+		return
+	}
+	ov.last = key
+	select {
+	case <-ov.reqs: // replaced by the newer plan
+	default:
+	}
+	ov.reqs <- tiles
+}
+
+// relayoutLocked places every input in every view, and redraws the grids' overlays.
 func (m *gstMixer) relayoutLocked() {
+	if m.closed {
+		return
+	}
 	inputs := make([]layoutInput, 0, len(m.order))
 	for _, id := range m.order {
 		in := m.inputs[id]
 		inputs = append(inputs, layoutInput{ID: id, Owner: in.info.Owner, Kind: in.info.Kind, Visible: in.visible})
 	}
+	st := newPlanState(m.participants, m.joinOrder, m.speakers, inputs, m.conf.MaxTiles)
+	now := time.Now()
+	var retry time.Duration
+	shown := make(map[string]bool)
 	for _, v := range m.views {
-		rects := viewLayout(inputs, v.view, m.conf.Width, m.conf.Height)
+		var rects map[string]Rect
+		if v.planner == nil {
+			rects = soloLayout(inputs, v.view.Solo, m.conf.Width, m.conf.Height)
+		} else {
+			tiles, after := v.planner.plan(st, v.view.Exclude, m.conf.Width, m.conf.Height, now, m.conf.SpeakerDwell)
+			if after > 0 && (retry == 0 || after < retry) {
+				retry = after
+			}
+			shownIdentities(tiles, shown)
+			rects = make(map[string]Rect, len(tiles))
+			for _, t := range tiles {
+				if t.InputID != "" {
+					rects[t.InputID] = t.Rect
+				}
+			}
+			if v.overlay != nil {
+				v.overlay.sendLocked(tiles)
+			}
+		}
 		for i, id := range m.order {
 			link := m.inputs[id].links[v]
 			if link == nil {
 				continue
 			}
 			pad := link.compPad
-			r, shown := rects[id]
-			if !shown {
+			r, ok := rects[id]
+			if !ok {
 				_ = pad.SetProperty("alpha", float64(0))
 				continue
 			}
@@ -577,6 +723,65 @@ func (m *gstMixer) relayoutLocked() {
 			_ = pad.SetProperty("alpha", float64(1))
 		}
 	}
+	if retry > 0 && m.retry == nil {
+		m.retry = time.AfterFunc(retry, func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.retry = nil
+			m.relayoutLocked()
+		})
+	}
+	if !maps.Equal(shown, m.shown) {
+		m.shown = shown
+		if fn := m.conf.OnLayout; fn != nil {
+			go fn()
+		}
+	}
+}
+
+func (m *gstMixer) SetParticipant(p Participant) {
+	if p.Identity == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	old, ok := m.participants[p.Identity]
+	if ok && old == p {
+		return
+	}
+	if !ok {
+		m.joinOrder = append(m.joinOrder, p.Identity)
+	}
+	m.participants[p.Identity] = p
+	m.relayoutLocked()
+}
+
+func (m *gstMixer) RemoveParticipant(identity string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.participants[identity]; !ok {
+		return
+	}
+	delete(m.participants, identity)
+	m.joinOrder = slices.DeleteFunc(m.joinOrder, func(s string) bool { return s == identity })
+	m.speakers = slices.DeleteFunc(m.speakers, func(s string) bool { return s == identity })
+	m.relayoutLocked()
+}
+
+func (m *gstMixer) SetActiveSpeakers(identities []string) {
+	if len(identities) == 0 {
+		return // silence: keep the order
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.speakers = speakerOrder(m.speakers, identities)
+	m.relayoutLocked()
+}
+
+func (m *gstMixer) ShownParticipants() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return maps.Clone(m.shown)
 }
 
 // gstGroup is one encoder branch of a view: tee ! queue ! videoscale ! caps ! encoder ! caps ! h264parse ! caps ! appsink.
@@ -844,6 +1049,14 @@ func (m *gstMixer) Close() {
 		return
 	}
 	m.closed = true
+	if m.retry != nil {
+		m.retry.Stop()
+	}
+	for _, v := range m.views {
+		if v.overlay != nil {
+			close(v.overlay.done)
+		}
+	}
 	m.mu.Unlock()
 	_ = m.pipeline.SetState(gst.StateNull)
 	<-m.busDone

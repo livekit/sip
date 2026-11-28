@@ -106,7 +106,11 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 		return nil
 	}
 	layout := VideoLayout(conf.Video.Layout)
-	if layout != VideoLayoutGrid {
+	switch layout {
+	case "":
+		layout = VideoLayoutAuto
+	case VideoLayoutSpeaker, VideoLayoutGrid, VideoLayoutAuto:
+	default:
 		layout = VideoLayoutSpeaker
 	}
 	c := conf.Video.Composite
@@ -114,10 +118,11 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 		MaxBitrateKbps: conf.Video.MaxBitrateKbps,
 		Layout:         layout,
 		Mixer: videomix.Config{
-			Width:   c.Width,
-			Height:  c.Height,
-			FPS:     c.FPS,
-			HWAccel: videomix.HWAccel(c.HWAccel),
+			Width:    c.Width,
+			Height:   c.Height,
+			FPS:      c.FPS,
+			HWAccel:  videomix.HWAccel(c.HWAccel),
+			MaxTiles: c.MaxTiles,
 		},
 	}
 }
@@ -125,7 +130,7 @@ func videoOptions(conf *config.Config, flags map[string]string) *VideoOptions {
 // videoPublisher is a room that can publish SIP video and send room video to SIP. *Room implements it.
 type videoPublisher interface {
 	NewVideoTrack(onKeyframe func()) (VideoWriter, error)
-	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter) *videoForwarder
+	SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter, gridWhenGroup bool) *videoForwarder
 	videoHubTarget() (videoHubTarget, bool)
 	// localIdentity is the call's participant identity: composed pictures sent to the call leave it out.
 	localIdentity() string
@@ -259,9 +264,12 @@ func connectVideo(log logger.Logger, media MediaPort, room RoomInterface, infoKe
 			return out.RequestKeyframe, release, nil
 		}
 	}
-	fw := pub.SetVideoOutput(v, quality, composite)
+	// With layout auto, the grid is sent while 3 or more people are in the room, and the other
+	// side's camera forwarded in a 1:1 call.
+	gridWhenGroup := opts != nil && opts.Layout == VideoLayoutAuto && composite != nil
+	fw := pub.SetVideoOutput(v, quality, composite, gridWhenGroup)
 	v.OnKeyframeRequest(fw.RequestKeyframe)
-	log.Infow("forwarding room video to SIP", "quality", quality.String(), "composite", composite != nil)
+	log.Infow("forwarding room video to SIP", "quality", quality.String(), "composite", composite != nil, "gridWhenGroup", gridWhenGroup)
 	return nil
 }
 
@@ -319,12 +327,20 @@ func subscribeComposite(log logger.Logger, v VideoPort, pub videoPublisher, opts
 
 // SetVideoOutput starts sending room video to the SIP endpoint through out, following the
 // active speaker; composite, if set, provides the composed picture for screen shares and for
-// rooms with no H.264 camera on. It returns the forwarder, whose RequestKeyframe should be called when the
-// SIP endpoint asks for a keyframe.
-func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter) *videoForwarder {
+// rooms with no H.264 camera on, and with gridWhenGroup, while 3 or more people are in the room. It
+// returns the forwarder, whose RequestKeyframe should be called when the SIP endpoint asks for a
+// keyframe.
+func (r *Room) SetVideoOutput(out videoRTPWriter, quality livekit.VideoQuality, composite compositeStarter, gridWhenGroup bool) *videoForwarder {
 	vo := newRoomVideoOut(r.log, out, quality, composite)
+	vo.gridWhenGroup = gridWhenGroup
 	if old := r.videoOut.Swap(vo); old != nil {
 		old.close()
+	}
+	// Participants already in the room; later ones arrive through participantJoin.
+	if room := r.room.Load(); room != nil {
+		for _, rp := range room.GetRemoteParticipants() {
+			vo.participantJoined(rp.Identity(), countsForLayout(rp.Kind()))
+		}
 	}
 	// Tracks published before this call; later ones arrive through subscribeTo.
 	if room := r.room.Load(); room != nil && r.subscribe.Load() {
@@ -364,4 +380,10 @@ func (r *Room) forwardVideo(log logger.Logger, track *webrtc.TrackRemote, pub *l
 			log.Debugw("cannot forward room video", "error", err)
 		}
 	}
+}
+
+// countsForLayout reports whether a participant of this kind is a person for layout auto: SIP and
+// H.323 endpoints (which join as SIP participants) and WebRTC users, not agents, egress or ingress.
+func countsForLayout(kind lksdk.ParticipantKind) bool {
+	return kind == lksdk.ParticipantStandard || kind == lksdk.ParticipantSIP
 }

@@ -64,7 +64,7 @@ Standards and endpoint behaviour supported:
 | | Default image | Image with `ENABLE_VIDEO_COMPOSITE=1` |
 |---|---|---|
 | Layout `speaker` (active speaker) | yes | yes |
-| Layout `grid` (all cameras composed) | no, falls back to `speaker` | yes |
+| Layout `grid` (participants composed, named, up to `max_tiles`) | no, falls back to `speaker` | yes |
 | Endpoints that only accept packetization mode 0 | get no room video | get the grid |
 | Rooms whose browsers publish VP8 only | the endpoint gets no room video | the grid decodes VP8 |
 | CPU per call | very low (packet forwarding) | see [Sizing](#10-sizing) |
@@ -159,12 +159,13 @@ logging:
 video:
   enabled: true                   # off by default
   max_bitrate_kbps: 2048          # most video we ask SIP endpoints to send (b=AS / b=TIAS)
-  layout: speaker                 # "speaker" (default) or "grid" (needs the composite image)
+  layout: auto                    # "auto" (default), "speaker" or "grid" (auto and grid need the composite image)
   composite:                      # used by "grid", and for mode-0-only endpoints
     width: 1280                   # size of the composed picture (default 1280x720)
     height: 720
     fps: 15                       # default 15; 30 roughly doubles encoder CPU
     hw_accel: auto                # auto | vaapi | nvenc | none
+    max_tiles: 9                  # most tiles in the grid (default 9); more people: "+N" tile
 ```
 
 ### 4.2 Video options
@@ -173,9 +174,10 @@ video:
 |---|---|---|
 | `video.enabled` | `false` | Offer and accept H.264 video on SIP calls. When `false`, nothing about calls changes. |
 | `video.max_bitrate_kbps` | `2048` | The most video bitrate we ask the SIP endpoint to send us, advertised as `b=AS` and `b=TIAS`. Composed video sent to an endpoint is also capped by this value and by the endpoint's own `b=TIAS`. |
-| `video.layout` | `speaker` | `speaker`: the active speaker's camera, forwarded without transcoding. `grid`: all cameras composed into one picture; needs the composite image, and falls back to `speaker` otherwise. Unknown values mean `speaker`. |
+| `video.layout` | `auto` | `speaker`: the active speaker's camera, forwarded without transcoding. `grid`: all cameras composed into one picture; needs the composite image, and falls back to `speaker` otherwise. `auto`: `speaker` in a 1:1 call, meaning 2 people in the room in any mix: SIP↔SIP, SIP↔H.323, H.323↔H.323, or an endpoint with one WebRTC user. `grid` while 3 or more people are in the room. People are SIP/H.323 endpoints and regular WebRTC users (browser or app, camera on or off); agents, egress and ingress don't count. In a 1:1 with a WebRTC user whose camera is VP8/VP9, that one camera is still transcoded, because endpoints take only H.264. Switches happen at keyframes, and the grid stops 30 s after it was last shown. Needs the composite image (otherwise it is `speaker`). Unknown values mean `speaker`. |
 | `video.composite.width` / `height` | `1280` / `720` | Size of the composed picture. Each endpoint gets it scaled to what it can receive: 1280×720, 768×432, 640×360 or 320×180, depending on its `max-fs` or level. |
 | `video.composite.fps` | `15` | Frame rate of the grid. |
+| `video.composite.max_tiles` | `9` | Most tiles in the grid (at least 2). Every SIP/H.323 endpoint and WebRTC user gets a tile, camera on or off; agents get one only with a camera on. Each tile shows the participant's name at the bottom left; a tile whose camera is off shows their initials in the centre. With more participants than tiles, the last tile shows "+N" and the others go to the most recent speakers: someone without a tile who speaks takes, in place, the tile of whoever spoke least recently (at most one swap every 2 s). Cameras of participants without a tile aren't decoded. |
 | `video.composite.hw_accel` | `auto` | `auto` uses VA-API (if `/dev/dri/renderD128` exists) or NVENC (if the plugin loads), otherwise x264. `none` forces software. Mode-0 endpoints always use x264, since hardware encoders can't limit slice size. |
 
 ### 4.3 Per-call switch: the `sip.video` feature flag
@@ -940,7 +942,10 @@ H.323 calls get the same video as SIP calls, with the same settings (`video.enab
 
 - **The endpoint's camera** is published into the room as an H.264 track, without transcoding.
 - **Room video to the endpoint** follows `video.layout`: `speaker` forwards the active speaker's H.264 camera
-  without transcoding; `grid` sends the room's composed picture, sized for the endpoint.
+  without transcoding; `grid` sends the room's composed picture, sized for the endpoint; `auto` (the default)
+  forwards in a 1:1 call (an extension call between a SIP phone and an H.323 endpoint transcodes no video,
+  and neither does an endpoint alone with one WebRTC user on H.264) and sends the grid while 3 or more people
+  are in the room.
 
 Both call directions are covered: an endpoint calling a room, and calls to an endpoint (SIP phone, H.323
 endpoint or room calling its extension).

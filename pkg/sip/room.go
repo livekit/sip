@@ -357,6 +357,9 @@ func (r *Room) Room() *lksdk.Room {
 func (r *Room) participantJoin(rp *lksdk.RemoteParticipant) {
 	log := r.roomLog.WithValues("participant", rp.Identity(), "participantID", rp.SID())
 	log.Debugw("participant joined")
+	if vo := r.videoOut.Load(); vo != nil {
+		vo.participantJoined(rp.Identity(), countsForLayout(rp.Kind()))
+	}
 	switch rp.Kind() {
 	case lksdk.ParticipantSIP:
 		// Avoid a deadlock where two SIP participant join a room and won't publish their track.

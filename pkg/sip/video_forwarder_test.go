@@ -537,3 +537,80 @@ func TestRoomVideoOutTranscodesVP8Speaker(t *testing.T) {
 	assert.Equal(t, "TR_alice", current(vo))
 	assert.Empty(t, pending(vo))
 }
+
+// TestRoomVideoOutAuto: layout auto forwards the other side's camera in a 1:1 call, whether that
+// side is a SIP/H.323 endpoint or a WebRTC user, and sends the grid while 3 or more people are in
+// the room. Agents, egress and ingress do not count.
+func TestRoomVideoOutAuto(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, comp.start)
+	vo.gridWhenGroup = true
+	vo.linger = 50 * time.Millisecond
+	defer vo.close()
+
+	// 1:1 with another endpoint: its H.264 camera is forwarded, nothing is composed.
+	poly := camera("TR_poly")
+	vo.addTrack(poly, "sip_52798953")
+	vo.participantJoined("sip_52798953", true)
+	require.NoError(t, vo.fw.WriteRTP("TR_poly", vpkt(1, 0, testKeyframe)))
+	require.Equal(t, "TR_poly", current(vo))
+	starts, _ := comp.counts()
+	require.Zero(t, starts)
+
+	// An agent joins: still 1:1, still forwarded.
+	vo.participantJoined("agent-1", false)
+	assert.Empty(t, pending(vo))
+	assert.Equal(t, "TR_poly", current(vo))
+
+	// A browser user joins (camera off): 3 people, the grid.
+	vo.participantJoined("alice", true)
+	assert.Equal(t, compositeSourceID, pending(vo))
+	comp.keyframe(1)
+	assert.Equal(t, compositeSourceID, current(vo))
+
+	// Speakers do not take the picture away from the grid while 3 people are there.
+	vo.activeSpeakers([]string{"sip_52798953"})
+	assert.Equal(t, compositeSourceID, current(vo))
+	assert.Empty(t, pending(vo))
+
+	// She leaves: 1:1 again, back to forwarding, and the grid stops after lingering.
+	vo.removeParticipant("alice")
+	assert.Equal(t, "TR_poly", pending(vo))
+	require.NoError(t, vo.fw.WriteRTP("TR_poly", vpkt(2, 3000, testKeyframe)))
+	assert.Equal(t, "TR_poly", current(vo))
+	require.Eventually(t, func() bool { _, stops := comp.counts(); return stops == 1 }, time.Second, 5*time.Millisecond)
+}
+
+// TestRoomVideoOutAutoWebRTC1to1: an endpoint alone with one WebRTC user forwards that user's
+// camera; a second endpoint joining makes 3 people and the grid.
+func TestRoomVideoOutAutoWebRTC1to1(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, comp.start)
+	vo.gridWhenGroup = true
+	defer vo.close()
+
+	vo.addTrack(camera("TR_alice"), "alice")
+	vo.participantJoined("alice", true)
+	require.NoError(t, vo.fw.WriteRTP("TR_alice", vpkt(1, 0, testKeyframe)))
+	require.Equal(t, "TR_alice", current(vo))
+	starts, _ := comp.counts()
+	require.Zero(t, starts)
+
+	// Another SIP/H.323 endpoint joins: the grid.
+	vo.participantJoined("sip_100", true)
+	assert.Equal(t, compositeSourceID, pending(vo))
+}
+
+// Without gridWhenGroup (layout speaker), a group changes nothing.
+func TestRoomVideoOutSpeakerIgnoresGroups(t *testing.T) {
+	comp := &fakeComposite{}
+	vo := newRoomVideoOut(logger.NewTestLogger(t), &fakeVideoOut{}, livekit.VideoQuality_HIGH, comp.start)
+	defer vo.close()
+	vo.participantJoined("sip_52798953", true)
+	vo.addTrack(camera("TR_poly"), "sip_52798953")
+	require.NoError(t, vo.fw.WriteRTP("TR_poly", vpkt(1, 0, testKeyframe)))
+	vo.participantJoined("alice", true)
+	vo.participantJoined("bob", true)
+	assert.Empty(t, pending(vo))
+	assert.Equal(t, "TR_poly", current(vo))
+}

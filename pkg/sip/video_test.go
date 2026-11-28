@@ -355,6 +355,11 @@ func TestVideoOptionsFromConfig(t *testing.T) {
 	require.NotNil(t, o)
 	assert.Equal(t, 900, o.MaxBitrateKbps)
 	assert.Nil(t, videoOptions(conf, map[string]string{videoFeatureFlag: "false"}), "flag turns it off per call")
+
+	for layout, want := range map[string]VideoLayout{"": VideoLayoutAuto, "speaker": VideoLayoutSpeaker, "grid": VideoLayoutGrid, "auto": VideoLayoutAuto, "mosaic": VideoLayoutSpeaker} {
+		conf.Video.Layout = layout
+		assert.Equal(t, want, videoOptions(conf, nil).Layout, layout)
+	}
 }
 
 type recordingVideoWriter struct {
