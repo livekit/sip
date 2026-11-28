@@ -497,7 +497,7 @@ func (cm *callManager) createSIPParticipantWith(ctx context.Context, req *rpc.In
 // of the failure (busy, unavailable); otherwise it returns at once.
 func (cm *callManager) callExtensionFromRoom(ctx context.Context, log logger.Logger, req *rpc.InternalCreateSIPParticipantRequest, ext string, from *sip.FromHeader) (*rpc.InternalCreateSIPParticipantResponse, error) {
 	log = log.WithValues("callID", req.SipCallId, "room", req.RoomName, "extension", ext, "direction", "outbound")
-	bindings, err := cm.registrar.LookupAll(ctx, ext)
+	bindings, err := cm.extensionBindings(ctx, ext)
 	if err != nil {
 		return nil, psrpc.NewError(psrpc.Unavailable, fmt.Errorf("looking up extension: %w", err))
 	}

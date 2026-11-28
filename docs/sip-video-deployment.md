@@ -614,6 +614,10 @@ WebRTC users can join it.
 - **Anything else:** a registered endpoint dialing a name that is not a registered extension (a meeting ID such
   as `my-test-room`) takes the usual path: trunk match, then dispatch rules. An inbound trunk must match these
   calls, as for any SIP call.
+- **Numbering:** extension numbers and meeting-room IDs are one number space, unique across SIP endpoints,
+  H.323 endpoints and rooms. Every call from a registered endpoint (SIP or H.323) or a room is routed the same
+  way: a number with registered devices rings them; anything else is a meeting, routed by the dispatch rules.
+  An extension with no device registered is therefore treated as a meeting ID, which no rule matches.
 - **Calls from elsewhere:** calls whose From host is not the registrar's domain or one of its aliases are not
   affected: they take the trunk and dispatch path as before.
 
@@ -831,7 +835,9 @@ A registered H.323 endpoint dials a room the way a SIP phone does, and is in the
    - Its DRQ gets DCF.
 
 Open TCP 1720 inbound, in addition to UDP 1719 and the RTP range. On a Poly, dial the room by its name or number
-with the H.323 call type. To try it without an endpoint:
+with the H.323 call type. Dial the plain number (`1001`): a Poly dialing an address (`1001@crc.daakia.ai`) places
+an audio-only call (it asks the gatekeeper for 128 kbit/s and offers no video), though we accept both forms and
+route them alike. To try it without an endpoint:
 
 ```bash
 go run ./test/h323client -gk <server>:1719 -e164 1001 -h323id roomA -call my-test-room -duration 20s

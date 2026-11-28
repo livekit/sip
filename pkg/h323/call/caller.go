@@ -446,14 +446,7 @@ func closeOnce(mu *sync.Mutex, ch chan struct{}) {
 	}
 }
 
-func (c *Caller) deliverDTMF(digits string) {
-	for _, d := range digits {
-		select {
-		case c.dtmf <- string(d):
-		default:
-		}
-	}
-}
+func (c *Caller) deliverDTMF(digits string) { deliverDigits(c.dtmf, digits) }
 
 // keepalive sends empty TPKT packets on our connections until the call ends.
 func (c *Caller) keepalive() {
@@ -741,11 +734,8 @@ func (c *Caller) sendStatus() {
 	c.mu.Lock()
 	state := c.state
 	c.mu.Unlock()
-	err := c.send(q931.Status, &h225.UserInformation{Body: h225.BodyStatus, Status: &h225.Status{CallIdentifier: c.p.CallIdentifier}}, func(m *q931.Message) {
-		m.SetCause(q931.CauseResponseToStatusEnq)
-		m.Set(q931.IECallState, []byte{state})
-	})
-	if err != nil {
+	ui, prepare := statusMessage(c.p.CallIdentifier, state)
+	if err := c.send(q931.Status, ui, prepare); err != nil {
 		c.log.Debugw("cannot send Status", "error", err.Error())
 	}
 }

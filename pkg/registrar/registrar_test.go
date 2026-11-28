@@ -597,3 +597,26 @@ Content-Length: 0
 	assert.False(t, r.IsRegisteredSource(ctx, "2002", inv("203.0.113.1:5060")), "someone else claiming 2002")
 	assert.False(t, r.IsRegisteredSource(ctx, "2003", inv("198.51.100.7:5060")), "not registered")
 }
+
+func TestAliasUser(t *testing.T) {
+	const testDomain = "crc.daakia.ai"
+	r := newTestRegistrar(t, nil) // its alias is 148.113.58.122
+	for _, c := range []struct {
+		alias, user string
+		ours        bool
+	}{
+		{"52798953", "52798953", true},
+		{"my-test-room", "my-test-room", true},
+		{"52798953@" + testDomain, "52798953", true},
+		{"52798953@" + strings.ToUpper(testDomain), "52798953", true},
+		{"h323:52798953@148.113.58.122", "52798953", true},
+		{"sip:1001@148.113.58.122:5060", "1001", true},
+		{"1001@other.example.com", "1001@other.example.com", false},
+		{"@" + testDomain, "@" + testDomain, false},
+		{"", "", false},
+	} {
+		user, ours := r.AliasUser(c.alias)
+		assert.Equal(t, c.user, user, c.alias)
+		assert.Equal(t, c.ours, ours, c.alias)
+	}
+}

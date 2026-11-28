@@ -100,6 +100,33 @@ func (r *Registrar) ExtensionOf(uri sip.Uri) (string, bool) {
 	return uri.User, true
 }
 
+// AliasUser returns the user an H.323 alias names in our domain: the alias itself (a number or
+// name), or its user part when it is an address user@host whose host is our domain or one of
+// its aliases ("52798953@crc.daakia.ai", "h323:52798953@148.113.58.122"). A scheme (h323:,
+// sip:, sips:, tel:) is ignored. For an address of another domain it returns the alias
+// unchanged and false.
+func (r *Registrar) AliasUser(alias string) (user string, ours bool) {
+	s := alias
+	if i := strings.IndexByte(s, ':'); i > 0 {
+		switch strings.ToLower(s[:i]) {
+		case "h323", "sip", "sips", "tel":
+			s = s[i+1:]
+		}
+	}
+	at := strings.LastIndexByte(s, '@')
+	if at < 0 {
+		return s, s != ""
+	}
+	host := s[at+1:]
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if s[:at] == "" || !r.IsOurDomain(host) {
+		return alias, false
+	}
+	return s[:at], true
+}
+
 // AddAlias makes host address this registrar too: the node's own IP, so endpoints configured
 // with the server's address rather than its domain register without extra configuration.
 func (r *Registrar) AddAlias(host string) {

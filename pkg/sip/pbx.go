@@ -105,6 +105,19 @@ type pbxLeg struct {
 	ended   bool
 }
 
+// extensionBindings returns the live devices, SIP and H.323, registered for a number.
+//
+// Numbers are unique across extensions and meeting rooms, whichever kind of endpoint (SIP,
+// H.323, WebRTC) uses them. So every call from a registered endpoint or a room is routed the
+// same way: a number with registered devices is an extension call (ring them through a room);
+// anything else is a meeting, which the dispatch rules route.
+func (cm *callManager) extensionBindings(ctx context.Context, number string) ([]*registrar.Binding, error) {
+	if cm.registrar == nil || number == "" {
+		return nil, nil
+	}
+	return cm.registrar.LookupAll(ctx, number)
+}
+
 // pbxIdentity is a participant identity for one side of one call: an extension may be in a call
 // twice (e.g. calling from two devices), and identities must be unique in a room.
 func pbxIdentity(ext, callID string) string {

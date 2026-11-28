@@ -640,19 +640,27 @@ func (c *Call) sendStatus() {
 		state = 0x0A // active
 	}
 	c.mu.Unlock()
-	err := c.send(q931.Status, &h225.UserInformation{Body: h225.BodyStatus, Status: &h225.Status{CallIdentifier: c.setup.CallIdentifier}}, func(m *q931.Message) {
-		m.SetCause(q931.CauseResponseToStatusEnq)
-		m.Set(q931.IECallState, []byte{state})
-	})
-	if err != nil {
+	ui, prepare := statusMessage(c.setup.CallIdentifier, state)
+	if err := c.send(q931.Status, ui, prepare); err != nil {
 		c.log.Debugw("cannot send Status", "error", err.Error())
 	}
 }
 
-func (c *Call) deliverDTMF(digits string) {
+// statusMessage is a Status answering a StatusEnquiry, with the Q.931 call state.
+func statusMessage(callID h225.GUID, state byte) (*h225.UserInformation, func(*q931.Message)) {
+	return &h225.UserInformation{Body: h225.BodyStatus, Status: &h225.Status{CallIdentifier: callID}}, func(m *q931.Message) {
+		m.SetCause(q931.CauseResponseToStatusEnq)
+		m.Set(q931.IECallState, []byte{state})
+	}
+}
+
+func (c *Call) deliverDTMF(digits string) { deliverDigits(c.dtmf, digits) }
+
+// deliverDigits queues digits one by one, dropping them when nobody reads.
+func deliverDigits(ch chan string, digits string) {
 	for _, d := range digits {
 		select {
-		case c.dtmf <- string(d):
+		case ch <- string(d):
 		default:
 		}
 	}

@@ -453,6 +453,8 @@ func DecodeOpenLogicalChannel(b []byte) (*OpenLogicalChannel, error) {
 	return olc, r.Err()
 }
 
+// decodeOLC decodes an OpenLogicalChannel. On error, what was decoded is still returned (at
+// least the channel number), so that the channel can be refused.
 func decodeOLC(r *per.Reader) (*OpenLogicalChannel, error) {
 	ext := r.Bit()
 	opt := r.Preamble(1)
@@ -464,7 +466,7 @@ func decodeOLC(r *per.Reader) (*OpenLogicalChannel, error) {
 	}
 	dt, err := decodeDataType(r)
 	if err != nil {
-		return nil, err
+		return m, err
 	}
 	m.Forward = dt
 	switch idx, cext := r.Choice(3, true); {
@@ -476,7 +478,7 @@ func decodeOLC(r *per.Reader) (*OpenLogicalChannel, error) {
 	case cext: // none
 		r.OpenType()
 	default:
-		return nil, ErrUnsupported // H.222, H.223, V.76
+		return m, ErrUnsupported // H.222, H.223, V.76
 	}
 	if fext {
 		r.SkipExtensions()
@@ -487,7 +489,7 @@ func decodeOLC(r *per.Reader) (*OpenLogicalChannel, error) {
 		ropt := r.Preamble(1)
 		dt, err := decodeDataType(r)
 		if err != nil {
-			return nil, err
+			return m, err
 		}
 		m.Reverse = &dt
 		if ropt[0] {
@@ -500,7 +502,7 @@ func decodeOLC(r *per.Reader) (*OpenLogicalChannel, error) {
 			case cext:
 				r.OpenType()
 			default:
-				return nil, ErrUnsupported
+				return m, ErrUnsupported
 			}
 		}
 		if rext {
@@ -698,8 +700,8 @@ func Determine(local, remote MasterSlaveDetermination) (master, ok bool) {
 // Capability sets
 
 // TerminalCapabilitySet. Received sets are decoded up to the first capability table entry we
-// cannot skip (video and data capabilities have no length prefix): endpoints list their audio
-// capabilities first, so what we need is read.
+// cannot skip: audio, H.264 and the H.261/H.263 entries before it are read; data capabilities
+// (no length prefix) end the decoding, and endpoints list them last.
 type TerminalCapabilitySet struct {
 	SeqNum uint8
 	// Audio are the receive audio capabilities: those we announce, or those the remote
@@ -993,6 +995,7 @@ func decodeOne(r *per.Reader) (m *Message, complete bool, err error) {
 		case m.Kind == Request && typ == ReqOLC:
 			olc, err := decodeOLC(r)
 			if err != nil {
+				m.Channel = olc.Channel // to refuse it
 				return m, false, err
 			}
 			m.OLC = olc

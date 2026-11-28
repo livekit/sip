@@ -66,14 +66,10 @@ func (s *Server) onARQ(ctx context.Context, m *h225.AdmissionRequest, raw []byte
 			log.Infow("ARQ to answer a call we did not place, refused")
 			return arj(h225.ARJRequestDenied)
 		}
-		bw := m.BandWidth
-		if bw == 0 {
-			bw = defaultBandwidth
-		}
 		log.Debugw("H.323 answer admitted")
 		return &h225.AdmissionConfirm{
 			RequestSeqNum:      m.RequestSeqNum,
-			BandWidth:          bw,
+			BandWidth:          grantedBandwidth(m),
 			CallModel:          h225.CallModelDirect,
 			DestCallSignalAddr: h225.NewTransportAddress(s.CallSignalAddress()),
 		}
@@ -101,10 +97,7 @@ func (s *Server) onARQ(ctx context.Context, m *h225.AdmissionRequest, raw []byte
 			return arj(h225.ARJSecurityDenial)
 		}
 	}
-	bw := m.BandWidth
-	if bw == 0 {
-		bw = defaultBandwidth
-	}
+	bw := grantedBandwidth(m)
 	dialed := make([]string, 0, len(m.DestinationInfo))
 	for _, a := range m.DestinationInfo {
 		dialed = append(dialed, a.Value)
@@ -118,6 +111,14 @@ func (s *Server) onARQ(ctx context.Context, m *h225.AdmissionRequest, raw []byte
 		CallModel:          h225.CallModelDirect,
 		DestCallSignalAddr: h225.NewTransportAddress(dst),
 	}
+}
+
+// grantedBandwidth is the bandwidth an ARQ gets: what it asks for, or the default.
+func grantedBandwidth(m *h225.AdmissionRequest) uint32 {
+	if m.BandWidth == 0 {
+		return defaultBandwidth
+	}
+	return m.BandWidth
 }
 
 func (s *Server) onDRQ(m *h225.DisengageRequest, src netip.AddrPort) h225.Message {

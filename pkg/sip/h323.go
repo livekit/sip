@@ -35,7 +35,6 @@ import (
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
-	"github.com/livekit/sipgo/sip"
 
 	"github.com/livekit/sip/pkg/h323/call"
 	"github.com/livekit/sip/pkg/h323/h225"
@@ -45,10 +44,13 @@ import (
 	"github.com/livekit/sip/pkg/stats"
 )
 
-// H.323 calls into LiveKit rooms. A registered H.323 endpoint calls a room the way a SIP phone
-// does: LiveKit's trunk authentication and dispatch rules pick the room, and the call's audio
-// goes through the same media port (RTP, codecs, jitter buffer) and room (mixing, publishing).
-// Only the signalling differs: H.225.0 and H.245 (pkg/h323/call) instead of SIP and SDP.
+// H.323 calls. A registered H.323 endpoint calls a room the way a SIP phone does (LiveKit's trunk
+// authentication and dispatch rules pick the room), or an extension (extensionBindings: its
+// devices ring through the caller's room). Endpoints are called as extension call legs
+// (h323_outbound.go). Audio and video go through the same media port (RTP, codecs, jitter
+// buffer, video port) and room (mixing, publishing, forwarding, grid) as SIP calls
+// (h323_video.go); only the signalling differs: H.225.0 and H.245 (pkg/h323/call) instead of
+// SIP and SDP.
 
 // H323Caller is the registered endpoint placing a call.
 type H323Caller struct {
@@ -202,6 +204,26 @@ func (cm *callManager) h323ConfigureMedia(log logger.Logger, media MediaPort, st
 	return nil
 }
 
+// h323PublishToRoom publishes the endpoint's audio (through proc, when set) and DTMF into the
+// room. It returns the room's DTMF writer, for digits the endpoint sends by H.245.
+func h323PublishToRoom(room RoomInterface, media MediaPort, proc msdk.PCM16Processor) (msdk.WriteCloser[string], error) {
+	inbound, err := room.GetInboundAudioWriter()
+	if err != nil {
+		return nil, err
+	}
+	if proc != nil {
+		inbound = proc(inbound)
+	}
+	if old := media.WriteInboundAudioTo(inbound); old != nil {
+		old.Close()
+	}
+	roomDTMF := room.GetInboundDTMFWriter(rtp.DefClockRate)
+	if old := media.WriteInboundDTMFTo(roomDTMF); old != nil {
+		old.Close()
+	}
+	return roomDTMF, nil
+}
+
 // h323WireRoom plugs the room's audio and DTMF into the media port.
 func h323WireRoom(room RoomInterface, media MediaPort) {
 	if old := room.WriteOutboundAudioTo(media.GetOutboundAudioWriter()); old != nil {
@@ -265,6 +287,11 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 		return
 	}
 	dest := s.Destination()
+	ours := true
+	if cm.registrar != nil {
+		// "52798953@crc.daakia.ai" dials extension 52798953.
+		dest, ours = cm.registrar.AliasUser(dest)
+	}
 	if dest == "" {
 		log.Infow("H.323 call without a destination, rejected")
 		c.Reject(h225.RCBadFormatAddress, q931.CauseUnallocatedNumber)
@@ -280,8 +307,8 @@ func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 	// A call to a registered extension rings its devices through the caller's room, as from a
 	// SIP phone; anything else (a meeting) goes through the dispatch rules.
 	var pbx *pbxCall
-	if cm.registrar != nil {
-		if all, err := cm.registrar.LookupAll(ctx, dest); err != nil {
+	if ours {
+		if all, err := cm.extensionBindings(ctx, dest); err != nil {
 			log.Warnw("cannot look up extension", err, "extension", dest)
 		} else if len(all) > 0 {
 			name := caller.DisplayName
@@ -491,20 +518,11 @@ func (h *h323Call) run(ctx context.Context) error {
 	if err := registerCallRPC(h.lkRoom, h); err != nil {
 		h.log.Warnw("cannot register call RPC", err)
 	}
-	inbound, err := h.lkRoom.GetInboundAudioWriter()
+	proc := cm.handler.GetMediaProcessor(disp.EnabledFeatures, disp.FeatureFlags, string(h.id), MediaProcessorOpts{InputSampleRate: RoomSampleRate})
+	roomDTMF, err := h323PublishToRoom(h.lkRoom, h.media, proc)
 	if err != nil {
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ServerError("publish"))
 		return err
-	}
-	if proc := cm.handler.GetMediaProcessor(disp.EnabledFeatures, disp.FeatureFlags, string(h.id), MediaProcessorOpts{InputSampleRate: RoomSampleRate}); proc != nil {
-		inbound = proc(inbound)
-	}
-	if old := h.media.WriteInboundAudioTo(inbound); old != nil {
-		old.Close()
-	}
-	roomDTMF := h.lkRoom.GetInboundDTMFWriter(rtp.DefClockRate)
-	if old := h.media.WriteInboundDTMFTo(roomDTMF); old != nil {
-		old.Close()
 	}
 
 	if h.pbx != nil {
@@ -541,19 +559,6 @@ func (h *h323Call) setStatus(v CallStatus) {
 	if r := h.lkRoom.Room(); r != nil {
 		r.LocalParticipant.SetAttributes(map[string]string{livekit.AttrSIPCallStatus: v.Attribute()})
 	}
-}
-
-// causeForStatus is the Q.850 cause telling the H.323 caller why the callee did not answer.
-func causeForStatus(status sip.StatusCode) byte {
-	switch status {
-	case sip.StatusBusyHere, 600, 603:
-		return q931.CauseUserBusy
-	case sip.StatusNotFound:
-		return q931.CauseUnallocatedNumber
-	case sip.StatusTemporarilyUnavailable, sip.StatusRequestTimeout:
-		return q931.CauseNoAnswer
-	}
-	return q931.CauseNormalUnspecified
 }
 
 // ringExtension alerts the caller while the callee's devices ring. It returns false when the

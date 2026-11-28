@@ -23,7 +23,7 @@ import (
 
 	"github.com/frostbyte73/core"
 
-	"github.com/livekit/media-sdk/rtp"
+	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/utils/guid"
@@ -73,25 +73,11 @@ type h323OutboundCall struct {
 	status   int // the SIP status of a failure
 	answered bool
 	callDur  func() time.Duration
+	roomDTMF msdk.WriteCloser[string] // set once answered
 	video    callVideo
 }
 
 var errH323Disabled = errors.New("H.323 calls are not enabled")
-
-// sipStatusForCause maps the Q.850 cause an endpoint gave to a SIP status.
-func sipStatusForCause(cause byte) int {
-	switch cause {
-	case q931.CauseUserBusy:
-		return 486
-	case 18, q931.CauseNoAnswer:
-		return 480
-	case q931.CauseCallRejected:
-		return 603
-	case q931.CauseUnallocatedNumber, q931.CauseNoRouteToDest:
-		return 404
-	}
-	return 480
-}
 
 func h323SIPStatus(code int, reason string) error {
 	return &livekit.SIPStatus{Code: livekit.SIPStatusCode(code), Status: reason}
@@ -281,17 +267,14 @@ func (h *h323OutboundCall) Dial(ctx context.Context) error {
 		return h.fail(fmt.Errorf("media: %v: %w", err, h323SIPStatus(488, "Media failed")))
 	}
 	h323WireRoom(h.lkRoom, h.media)
-	inbound, err := h.lkRoom.GetInboundAudioWriter()
+	roomDTMF, err := h323PublishToRoom(h.lkRoom, h.media, nil)
 	if err != nil {
 		c.Release(q931.CauseTemporaryFailure)
 		return h.fail(err)
 	}
-	if old := h.media.WriteInboundAudioTo(inbound); old != nil {
-		old.Close()
-	}
-	if old := h.media.WriteInboundDTMFTo(h.lkRoom.GetInboundDTMFWriter(rtp.DefClockRate)); old != nil {
-		old.Close()
-	}
+	h.mu.Lock()
+	h.roomDTMF = roomDTMF
+	h.mu.Unlock()
 	h.lkRoom.Subscribe()
 	h.setStatus(CallActive)
 	vctx, vcancel := context.WithCancel(context.Background())
@@ -332,9 +315,8 @@ func (h *h323OutboundCall) fail(err error) error {
 // WaitClose runs the answered call until it ends.
 func (h *h323OutboundCall) WaitClose(ctx context.Context) {
 	h.mu.Lock()
-	c := h.caller
+	c, roomDTMF := h.caller, h.roomDTMF
 	h.mu.Unlock()
-	roomDTMF := h.lkRoom.GetInboundDTMFWriter(rtp.DefClockRate)
 	ticker := time.NewTicker(stateUpdateTick)
 	defer ticker.Stop()
 	for {

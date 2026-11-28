@@ -187,3 +187,22 @@ func TestVideoCommands(t *testing.T) {
 	require.True(t, ms[0].VideoFastUpdate)
 	require.Equal(t, RespTCSAck, ms[1].Type)
 }
+
+// An OLC we cannot decode (a T.120 data channel) still reports its channel number, to be refused.
+func TestUndecodableOLCChannel(t *testing.T) {
+	b := encodeMessage(Request, ReqOLC, func(w *per.Writer) {
+		w.Bit(false)
+		w.Bit(false)
+		w.Constrained(7, 1, 65535)
+		w.Bit(false)
+		w.Bit(false)
+		w.Choice(4, 6, true) // data: DataApplicationCapability, not decoded
+		w.Bits(0, 16)
+	})
+	ms, err := Decode(b)
+	require.Error(t, err)
+	require.Len(t, ms, 1)
+	require.Equal(t, ReqOLC, ms[0].Type)
+	require.Nil(t, ms[0].OLC)
+	require.EqualValues(t, 7, ms[0].Channel)
+}

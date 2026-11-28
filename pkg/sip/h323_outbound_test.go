@@ -127,12 +127,16 @@ func withExtension(t *testing.T, e *testEndpoint) func(tt *h323Test) {
 }
 
 func dialExtension(t *testing.T, tt *h323Test, ext string) *call.Caller {
+	called := h225.DialedDigits(ext)
+	if !h225.ValidAlias(called) {
+		called = h225.H323ID(ext) // an address: "2002@crc.daakia.ai"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c, err := call.Dial(ctx, call.DialParams{
 		Addr:       tt.l.Addr().String(),
 		Calling:    []h225.AliasAddress{h225.DialedDigits("1001")},
-		Called:     []h225.AliasAddress{h225.DialedDigits(ext)},
+		Called:     []h225.AliasAddress{called},
 		EndpointID: "ep1",
 		LocalRTP:   netip.MustParseAddrPort("127.0.0.1:42000"),
 		LocalRTCP:  netip.MustParseAddrPort("127.0.0.1:42001"),
@@ -208,6 +212,26 @@ func TestH323CallsH323Extension(t *testing.T) {
 		ac := tt.h.manager.ActiveCalls()
 		return ac.Inbound == 0 && ac.Outbound == 0
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+// An H.323 endpoint dials the extension as an address of our domain, as a Poly does.
+func TestH323CallsExtensionByAddress(t *testing.T) {
+	e := newTestEndpoint(t, 0)
+	tt := newH323Test(t, true, withExtension(t, e))
+	caller := dialExtension(t, tt, "2002@"+testDomain)
+	select {
+	case callee := <-e.calls:
+		require.Equal(t, "2002", callee.Setup().Destination())
+	case <-time.After(5 * time.Second):
+		t.Fatal("the extension did not ring")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := caller.Wait(ctx)
+	require.NoError(t, err)
+	tt.mu.Lock()
+	require.Empty(t, tt.dispatch, "not a meeting")
+	tt.mu.Unlock()
 }
 
 func TestH323ExtensionBusy(t *testing.T) {

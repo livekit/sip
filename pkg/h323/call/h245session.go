@@ -176,7 +176,8 @@ func (s *h245Session) handle(msgs []*h245.Message) [][]byte {
 		case m.Kind == h245.Request && m.Type == h245.ReqOLC && m.OLC != nil:
 			out = append(out, s.onOLC(m.OLC)...)
 		case m.Kind == h245.Request && m.Type == h245.ReqOLC:
-			out = append(out, h245.EncodeOLCReject(1, h245.OLCRejectDataTypeNotSupported))
+			// Not decodable (a data channel, an encrypted one...): refuse the channel it names.
+			out = append(out, h245.EncodeOLCReject(max(m.Channel, 1), h245.OLCRejectDataTypeNotSupported))
 		case m.Kind == h245.Request && m.Type == h245.ReqCLC:
 			out = append(out, h245.EncodeCLCAck(m.Channel))
 		case m.Kind == h245.Request && m.Type == h245.ReqRoundTripDelay:
