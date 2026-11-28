@@ -226,7 +226,7 @@ type RegistrarConfig struct {
 	H323 GatekeeperConfig `yaml:"h323"`
 }
 
-// GatekeeperConfig configures the H.323 gatekeeper (H.225.0 RAS). Registration only for now.
+// GatekeeperConfig configures the H.323 gatekeeper (H.225.0 RAS) and H.323 calls.
 type GatekeeperConfig struct {
 	Enabled bool `yaml:"enabled"`
 	// GatekeeperID is the gatekeeperIdentifier sent to endpoints. Default: registrar.domain.
@@ -242,11 +242,16 @@ type GatekeeperConfig struct {
 	// NATMaxTTL caps registrations from behind NAT (source address differs from the RAS address
 	// the endpoint declares), so its keepalives hold the NAT binding open. Default 120.
 	NATMaxTTL int `yaml:"nat_max_ttl"`
+	// H46018TTL caps registrations from behind NAT of endpoints that use H.460.18 (NAT traversal
+	// of call signalling), so their keepalives hold open the NAT binding through which we tell
+	// them about incoming calls. 5 to 30 seconds; default 20.
+	H46018TTL int `yaml:"h46018_ttl"`
 	// TimestampWindow is how far an H.235 token's timestamp may be from our clock. Default 5m.
 	TimestampWindow time.Duration `yaml:"timestamp_window"`
 
-	// CallPort is the TCP port of H.225.0 call signalling: registered endpoints call rooms
-	// through it. Default 1720.
+	// CallPort is the TCP port of H.225.0 call signalling: registered endpoints call rooms and
+	// extensions through it, and endpoints behind NAT connect to it for calls to them
+	// (H.460.18). Default 1720.
 	CallPort int `yaml:"call_port"`
 	// DisableCalls keeps H.323 to registration only: admission requests are refused and
 	// nothing listens on CallPort.
@@ -337,6 +342,8 @@ func (r *RegistrarConfig) applyDefaults() error {
 		def(&g.MinTTL, 30)
 		def(&g.MaxTTL, 3600)
 		def(&g.NATMaxTTL, 120)
+		def(&g.H46018TTL, 20)
+		g.H46018TTL = min(max(g.H46018TTL, 5), 30)
 		if g.MaxTTL < g.MinTTL {
 			g.MaxTTL = g.MinTTL
 		}

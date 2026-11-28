@@ -23,13 +23,10 @@ package call
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,6 +119,8 @@ type AnswerParams struct {
 	LocalRTCP netip.AddrPort
 	// Codecs we accept, in order of preference.
 	Codecs []h245.AudioCodec
+	// Video, when set, offers H.264 video (negotiated after the answer; see Video).
+	Video *LocalVideo
 }
 
 // EndReason says why a call ended.
@@ -153,15 +152,7 @@ type Call struct {
 	released  bool
 	end       EndReason
 	pending   []*h245.Message // H.245 received before Connect
-	// H.245 state.
-	ourMSD     h245.MasterSlaveDetermination
-	tcsSeq     uint8
-	h245Used   bool
-	remoteOLC  *h245.OpenLogicalChannel // their audio channel (no fast start)
-	ourOLCAck  *h245.OpenLogicalChannelAck
-	negotiated chan struct{}
-	answer     *AnswerParams
-	ourCodec   h245.AudioCodec
+	h245      *h245Session
 
 	// h245Conn is the separate H.245 connection, for callers that do not tunnel H.245.
 	h245Conn  net.Conn
@@ -174,20 +165,29 @@ type Call struct {
 // Accept reads a call's Setup from a new signalling connection. It returns an error, having
 // closed the connection, when no valid Setup arrives.
 func Accept(conn net.Conn, conf Config, log logger.Logger) (*Call, error) {
-	src, _ := netip.ParseAddrPort(conn.RemoteAddr().String())
-	src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
-	_ = conn.SetReadDeadline(time.Now().Add(setupTimeout))
-	pkt, err := q931.ReadTPKT(conn)
-	_ = conn.SetReadDeadline(time.Time{})
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("call: reading Setup: %w", err)
-	}
-	msg, err := q931.Decode(pkt)
+	msg, err := readFirst(conn)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
+	return acceptSetup(conn, msg, conf, log)
+}
+
+// readFirst reads the first message of a new signalling connection.
+func readFirst(conn net.Conn) (*q931.Message, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(setupTimeout))
+	pkt, err := q931.ReadTPKT(conn)
+	_ = conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return nil, fmt.Errorf("call: reading Setup: %w", err)
+	}
+	return q931.Decode(pkt)
+}
+
+// acceptSetup starts an incoming call from its Setup.
+func acceptSetup(conn net.Conn, msg *q931.Message, conf Config, log logger.Logger) (*Call, error) {
+	src, _ := netip.ParseAddrPort(conn.RemoteAddr().String())
+	src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
 	if msg.Type != q931.Setup || msg.UserUser == nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("call: expected Setup, got %s", msg.Type)
@@ -218,18 +218,17 @@ func Accept(conn net.Conn, conf Config, log logger.Logger) (*Call, error) {
 	}
 	setup.FastStart, _ = h245.ParseFastStart(s.FastStart)
 
-	var sdn [4]byte
-	_, _ = rand.Read(sdn[:])
 	c := &Call{
-		conf:       conf,
-		conn:       conn,
-		setup:      setup,
-		log:        log.WithValues("h323CallRef", setup.CallRef, "source", src.String()),
-		ourMSD:     h245.MasterSlaveDetermination{TerminalType: h245.TerminalTypeOurs, StatusDeterminationNumber: binary.BigEndian.Uint32(sdn[:]) & 0xffffff},
-		negotiated: make(chan struct{}),
-		done:       make(chan struct{}),
-		dtmf:       make(chan string, 32),
+		conf:  conf,
+		conn:  conn,
+		setup: setup,
+		log:   log.WithValues("h323CallRef", setup.CallRef, "source", src.String()),
+		done:  make(chan struct{}),
+		dtmf:  make(chan string, 32),
 	}
+	c.h245 = newH245Session(c.log, false)
+	c.h245.onEnd = func() { c.release(-1, q931.CauseNormalClearing, true, "remote hangup") }
+	c.h245.onDTMF = c.deliverDTMF
 	if ui.H245Tunneling {
 		c.queueH245(ui.H245Control)
 	}
@@ -252,6 +251,24 @@ func (c *Call) EndReason() EndReason {
 
 // DTMF delivers digits the caller sends with H.245 user input indications.
 func (c *Call) DTMF() <-chan string { return c.dtmf }
+
+// Video waits, at most grace, for video to be negotiated once answered, and returns it (nil
+// when the call has none).
+func (c *Call) Video(ctx context.Context, grace time.Duration) *VideoMedia {
+	return c.h245.waitVideo(ctx, grace)
+}
+
+// RequestVideoFastUpdate asks the caller for a full picture (a keyframe).
+func (c *Call) RequestVideoFastUpdate() {
+	if pdu := c.h245.fastUpdate(); pdu != nil {
+		if err := c.sendH245(pdu); err != nil {
+			c.log.Debugw("cannot send fast update", "error", err.Error())
+		}
+	}
+}
+
+// OnVideoFastUpdate sets what to call when the caller asks us for a full picture.
+func (c *Call) OnVideoFastUpdate(fn func()) { c.h245.onFastUpdate.Store(&fn) }
 
 // ----------------------------------------------------------------------------------------------
 // Sending
@@ -343,18 +360,7 @@ func (c *Call) SelectCodec(prefer []h245.AudioCodec) (h245.AudioCodec, bool) {
 	return fs.Codec, true
 }
 
-func (c *Call) ourTCS(codecs []h245.AudioCodec) []byte {
-	c.mu.Lock()
-	c.tcsSeq++
-	seq := c.tcsSeq
-	c.h245Used = true
-	c.mu.Unlock()
-	tcs := &h245.TerminalCapabilitySet{SeqNum: seq, TelephoneEventPT: telephoneEventPT}
-	for _, codec := range codecs {
-		tcs.Audio = append(tcs.Audio, h245.Audio{Codec: codec, Frames: 30})
-	}
-	return h245.EncodeTCS(tcs)
-}
+func (c *Call) ourTCS(codecs []h245.AudioCodec) []byte { return c.h245.tcs(codecs) }
 
 // Answer connects the call. With Fast Start, the media is known at once. Otherwise our
 // capabilities go with the Connect, and Answer waits for the caller to open its audio channel
@@ -364,6 +370,8 @@ func (c *Call) Answer(ctx context.Context, p AnswerParams) (*Media, error) {
 		p.Codecs = h245.Preferred
 	}
 	if fs, ok := h245.SelectFastStart(c.setup.FastStart, p.Codecs); ok {
+		// Audio is in the fast start channels; video, if any, opens through H.245.
+		c.h245.setLocal(&localMedia{Video: p.Video})
 		err := c.send(q931.Connect, &h225.UserInformation{
 			Body: h225.BodyConnect,
 			Answer: &h225.Answer{
@@ -380,10 +388,8 @@ func (c *Call) Answer(ctx context.Context, p AnswerParams) (*Media, error) {
 		c.setConnected()
 		return &Media{Codec: fs.Codec, Frames: fs.Frames, Remote: fs.RemoteRTP, FastStart: true}, nil
 	}
-	c.mu.Lock()
-	c.answer = &p
-	c.mu.Unlock()
-	msd := h245.EncodeMSD(c.ourMSD)
+	c.h245.setLocal(&localMedia{RTP: p.LocalRTP, RTCP: p.LocalRTCP, Codecs: audioOf(p.Codecs, 30), Video: p.Video})
+	msd := h245.EncodeMSD(c.h245.ourMSD)
 	answer := &h225.Answer{
 		DestinationInfo:    c.destinationInfo(),
 		ConferenceID:       c.setup.ConferenceID,
@@ -417,18 +423,13 @@ func (c *Call) Answer(ctx context.Context, p AnswerParams) (*Media, error) {
 	ctx, cancel := context.WithTimeout(ctx, negotiationTimeout)
 	defer cancel()
 	select {
-	case <-c.negotiated:
+	case <-c.h245.done():
 	case <-c.done:
 		return nil, ErrEnded
 	case <-ctx.Done():
 		return nil, fmt.Errorf("call: media negotiation: %w", ctx.Err())
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ourOLCAck == nil || c.remoteOLC == nil {
-		return nil, ErrNoMedia
-	}
-	return &Media{Codec: c.ourCodec, Frames: c.remoteOLC.Forward.Audio.Frames, Remote: c.ourOLCAck.MediaChannel}, nil
+	return c.h245.media()
 }
 
 // listenH245 listens for the caller's H.245 connection.
@@ -465,7 +466,6 @@ func (c *Call) acceptH245(ln net.Listener, first ...[]byte) {
 			return
 		}
 		c.h245Conn = conn
-		c.h245Used = true
 		c.mu.Unlock()
 		if err := c.sendH245(first...); err != nil {
 			c.log.Infow("cannot send H.245", "error", err.Error())
@@ -500,7 +500,7 @@ func (c *Call) setConnected() {
 	c.pending = nil
 	c.mu.Unlock()
 	if len(pending) > 0 {
-		if err := c.sendH245(c.handleH245(pending)...); err != nil {
+		if err := c.sendH245(c.h245.handle(pending)...); err != nil {
 			c.log.Debugw("cannot send H.245", "error", err.Error())
 		}
 	}
@@ -527,8 +527,8 @@ func (c *Call) release(reason int, cause byte, byRemote bool, why string) {
 	if c.end.Reason == "" {
 		c.end = EndReason{ByRemote: byRemote, Reason: why}
 	}
-	h245Used := c.h245Used
 	c.mu.Unlock()
+	h245Used := c.h245.isUsed()
 
 	ui := &h225.UserInformation{
 		Body:            h225.BodyReleaseComplete,
@@ -676,105 +676,9 @@ func (c *Call) queueH245(elems [][]byte) {
 		return
 	}
 	c.mu.Unlock()
-	if err := c.sendH245(c.handleH245(msgs)...); err != nil {
+	if err := c.sendH245(c.h245.handle(msgs)...); err != nil {
 		c.log.Debugw("cannot send H.245", "error", err.Error())
 	}
-}
-
-// handleH245 runs the H.245 procedures and returns the replies.
-func (c *Call) handleH245(msgs []*h245.Message) [][]byte {
-	var out [][]byte
-	for _, m := range msgs {
-		c.log.Debugw("H.245 received", "message", m.String())
-		switch {
-		case m.Kind == h245.Request && m.Type == h245.ReqTCS && m.TCS != nil:
-			out = append(out, h245.EncodeTCSAck(m.TCS.SeqNum))
-		case m.Kind == h245.Request && m.Type == h245.ReqMSD && m.MSD != nil:
-			master, ok := h245.Determine(c.ourMSD, *m.MSD)
-			if !ok {
-				master = false // identical numbers: yield
-			}
-			out = append(out, h245.EncodeMSDAck(!master))
-		case m.Kind == h245.Request && m.Type == h245.ReqOLC && m.OLC != nil:
-			out = append(out, c.onOLC(m.OLC)...)
-		case m.Kind == h245.Request && m.Type == h245.ReqOLC:
-			out = append(out, h245.EncodeOLCReject(1, h245.OLCRejectDataTypeNotSupported))
-		case m.Kind == h245.Request && m.Type == h245.ReqCLC:
-			out = append(out, h245.EncodeCLCAck(m.Channel))
-		case m.Kind == h245.Request && m.Type == h245.ReqRoundTripDelay:
-			out = append(out, h245.EncodeRoundTripDelayResponse(m.SeqNum))
-		case m.Kind == h245.Response && m.Type == h245.RespOLCAck && m.OLCAck != nil:
-			c.onOLCAck(m.OLCAck)
-		case m.Kind == h245.Response && m.Type == h245.RespOLCReject:
-			c.log.Infow("caller refused our audio channel")
-			c.negotiationDone()
-		case m.Kind == h245.Command && m.EndSession:
-			go c.release(-1, q931.CauseNormalClearing, true, "remote hangup")
-		case m.Kind == h245.Indication && m.Type == h245.IndUserInput:
-			c.deliverDTMF(m.UserInput)
-		case m.Kind == h245.Request:
-			if fnu, ok := h245.EncodeFunctionNotUnderstood(m); ok {
-				out = append(out, fnu)
-			}
-		}
-	}
-	return out
-}
-
-func (c *Call) negotiationDone() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	select {
-	case <-c.negotiated:
-	default:
-		close(c.negotiated)
-	}
-}
-
-// onOLC answers the caller's channel (no Fast Start): we accept its audio if we support the
-// codec, then open ours with the same codec, since the media port has one codec both ways.
-func (c *Call) onOLC(o *h245.OpenLogicalChannel) [][]byte {
-	c.mu.Lock()
-	p := c.answer
-	c.mu.Unlock()
-	if p == nil || o.Forward.Audio == nil || o.ForwardParams == nil || !slices.Contains(p.Codecs, o.Forward.Audio.Codec) {
-		return [][]byte{h245.EncodeOLCReject(o.Channel, h245.OLCRejectDataTypeNotSupported)}
-	}
-	c.mu.Lock()
-	if c.remoteOLC != nil {
-		c.mu.Unlock()
-		return [][]byte{h245.EncodeOLCReject(o.Channel, h245.OLCRejectUnspecified)}
-	}
-	c.remoteOLC = o
-	c.ourCodec = o.Forward.Audio.Codec
-	c.mu.Unlock()
-	ack := h245.EncodeOLCAck(&h245.OpenLogicalChannelAck{
-		Channel:             o.Channel,
-		SessionID:           o.ForwardParams.SessionID,
-		MediaChannel:        p.LocalRTP,
-		MediaControlChannel: p.LocalRTCP,
-	})
-	audio := *o.Forward.Audio
-	ours := h245.EncodeOLC(&h245.OpenLogicalChannel{
-		Channel: sendChannel,
-		Forward: h245.DataType{Audio: &audio},
-		ForwardParams: &h245.ChannelParams{
-			SessionID:           h245.AudioSession,
-			MediaControlChannel: p.LocalRTCP,
-			SilenceSuppression:  true,
-		},
-	})
-	return [][]byte{ack, ours}
-}
-
-func (c *Call) onOLCAck(a *h245.OpenLogicalChannelAck) {
-	if a.Channel != sendChannel {
-		return
-	}
-	c.mu.Lock()
-	c.ourOLCAck = a
-	c.mu.Unlock()
-	c.negotiationDone()
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -785,6 +689,18 @@ type Listener struct {
 	ln   net.Listener
 	conf Config
 	log  logger.Logger
+
+	mu         sync.Mutex
+	onFacility func(callID h225.GUID, conn net.Conn) bool
+}
+
+// OnFacility sets what takes connections that start with a Facility: endpoints behind NAT
+// connect to us for a call we place to them (H.460.18), and name the call in it. fn reports
+// whether it took the connection; otherwise it is closed.
+func (l *Listener) OnFacility(fn func(callID h225.GUID, conn net.Conn) bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.onFacility = fn
 }
 
 // Listen listens for H.225.0 call signalling on addr (TCP).
@@ -795,6 +711,9 @@ func Listen(addr string, conf Config, log logger.Logger) (*Listener, error) {
 	}
 	return &Listener{ln: ln, conf: conf, log: log}, nil
 }
+
+// Config is the listener's configuration, which calls we place use too.
+func (l *Listener) Config() Config { return l.conf }
 
 // Addr is the listening address.
 func (l *Listener) Addr() netip.AddrPort {
@@ -822,7 +741,17 @@ func (l *Listener) Serve(handle func(*Call)) error {
 			_ = tc.SetKeepAlivePeriod(30 * time.Second)
 		}
 		go func() {
-			c, err := Accept(conn, l.conf, l.log)
+			msg, err := readFirst(conn)
+			if err == nil && msg.Type == q931.Facility {
+				l.handOver(conn, msg)
+				return
+			}
+			var c *Call
+			if err == nil {
+				c, err = acceptSetup(conn, msg, l.conf, l.log)
+			} else {
+				_ = conn.Close()
+			}
 			if err != nil {
 				if !strings.Contains(err.Error(), "EOF") {
 					l.log.Debugw("H.323 connection without a valid Setup", "remote", conn.RemoteAddr().String(), "error", err.Error())
@@ -832,6 +761,25 @@ func (l *Listener) Serve(handle func(*Call)) error {
 			handle(c)
 		}()
 	}
+}
+
+// handOver gives a connection that starts with a Facility to the call it names.
+func (l *Listener) handOver(conn net.Conn, msg *q931.Message) {
+	l.mu.Lock()
+	fn := l.onFacility
+	l.mu.Unlock()
+	var callID h225.GUID
+	if msg.UserUser != nil {
+		if ui, err := h225.DecodeUserInformation(msg.UserUser); err == nil && ui.Facility != nil {
+			callID = ui.Facility.CallIdentifier
+		}
+	}
+	if fn == nil || callID == (h225.GUID{}) || !fn(callID, conn) {
+		l.log.Debugw("H.323 connection with a Facility for no pending call", "remote", conn.RemoteAddr().String())
+		_ = conn.Close()
+		return
+	}
+	l.log.Debugw("H.323 connection for a call we place", "remote", conn.RemoteAddr().String())
 }
 
 // Close stops listening. Calls in progress are not affected.

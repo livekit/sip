@@ -22,7 +22,8 @@
 //
 // Registered endpoints may call rooms: their admission requests point them at our H.225.0
 // call signalling port (pkg/h323/call), where the call joins the room through the SIP service's
-// pipeline. Calls to endpoints are not placed yet.
+// pipeline. Calls to endpoints are placed by the SIP service: Reach opens their call signalling
+// connection, directly or, behind NAT, by asking them to connect to us (H.460.18).
 package gatekeeper
 
 import (
@@ -91,6 +92,10 @@ type Server struct {
 	rasAddr netip.AddrPort
 	// admitted are calls admitted by ARQ, by call identifier, until their Setup arrives.
 	admitted *expirable.LRU[h225.GUID, admission]
+	// placed are calls we place to endpoints, by call identifier, for their answering ARQ.
+	placed *expirable.LRU[h225.GUID, string]
+	// reach tracks calls being announced to endpoints behind NAT (H.460.18).
+	reach reachTable
 
 	mu     sync.Mutex
 	conn   *net.UDPConn
@@ -118,6 +123,8 @@ func New(reg *registrar.Registrar, eps EndpointStore, log logger.Logger) (*Serve
 		newID:    newEndpointID,
 		replay:   expirable.NewLRU[string, string](replayCacheSize, nil, 2*conf.TimestampWindow),
 		admitted: expirable.NewLRU[h225.GUID, admission](admissionCacheSize, nil, admissionTTL),
+		placed:   expirable.NewLRU[h225.GUID, string](admissionCacheSize, nil, placedTTL),
+		reach:    newReachTable(),
 		sem:      make(chan struct{}, maxInFlight),
 		ctx:      ctx,
 		cancel:   cancel,
@@ -288,6 +295,11 @@ func (s *Server) Handle(ctx context.Context, raw []byte, src netip.AddrPort, mul
 			return nil, src
 		}
 		resp = s.onBRQ(m)
+	case *h225.ServiceControlResponse:
+		if !multicast {
+			s.onSCR(m, src)
+		}
+		return nil, src
 	case *h225.Other:
 		if multicast {
 			return nil, src
@@ -527,7 +539,8 @@ func (s *Server) onRRQ(ctx context.Context, m *h225.RegistrationRequest, raw []b
 	now := s.now()
 	ras := firstIP(m.RASAddress)
 	natted := behindNAT(ras, src)
-	ttl := grantTTL(s.conf, m.TimeToLive, natted)
+	h46018 := m.FeatureSet.Has(h225.FeatureH46018)
+	ttl := grantTTL(s.conf, m.TimeToLive, natted, h46018)
 
 	// An endpoint re-registering in full keeps its identifier.
 	id := ""
@@ -588,6 +601,8 @@ func (s *Server) onRRQ(ctx context.Context, m *h225.RegistrationRequest, raw []b
 		CallSignal:   callSignal.String(),
 		RAS:          ras.String(),
 		Source:       src.String(),
+		H46018:       h46018,
+		NATed:        natted,
 		Username:     auth.username,
 		TTL:          ttl,
 		NodeID:       s.reg.NodeID(),
@@ -626,7 +641,7 @@ func (s *Server) onRRQ(ctx context.Context, m *h225.RegistrationRequest, raw []b
 		// The account's number: tell the endpoint its E.164 alias.
 		aliases = append(aliases, extAlias)
 	}
-	log.Infow("H.323 endpoint registered", "endpointID", id, "ttl", ttl, "behindNAT", natted,
+	log.Infow("H.323 endpoint registered", "endpointID", id, "ttl", ttl, "behindNAT", natted, "h46018", h46018,
 		"callSignal", callSignal.String(), "endpointType", m.TerminalType.Kind(), "username", auth.username,
 		"mechanism", mechanismOf(auth.cred), "devices", len(bindings), "replaced", len(replaced))
 	return &h225.RegistrationConfirm{
@@ -637,7 +652,16 @@ func (s *Server) onRRQ(ctx context.Context, m *h225.RegistrationRequest, raw []b
 		EndpointID:        id,
 		TimeToLive:        uint32(ttl),
 		CryptoTokens:      s.annexToken(auth),
+		FeatureSet:        h46018FeatureSet(h46018),
 	}, auth.sign
+}
+
+// h46018FeatureSet is the featureSet of an RCF that enables H.460.18.
+func h46018FeatureSet(on bool) *h225.FeatureSet {
+	if !on {
+		return nil
+	}
+	return &h225.FeatureSet{Supported: []h225.GenericData{{ID: h225.GenericIdentifier{Standard: h225.FeatureH46018}}}}
 }
 
 func validAddrs(ts []h225.TransportAddress) []h225.TransportAddress {
@@ -689,7 +713,8 @@ func (s *Server) onKeepAlive(ctx context.Context, m *h225.RegistrationRequest, r
 	if requested == 0 {
 		requested = uint32(ep.TTL)
 	}
-	ttl := grantTTL(s.conf, requested, behindNAT(ras, src))
+	natted := behindNAT(ras, src)
+	ttl := grantTTL(s.conf, requested, natted, ep.H46018)
 	found := false
 	_, err = s.reg.UpdateBindings(ctx, ep.Extension, now, func(cur []*registrar.Binding) ([]*registrar.Binding, error) {
 		next, ok := refreshBinding(cur, ep.ID, ttl, src, s.reg.NodeID(), now)
@@ -709,7 +734,7 @@ func (s *Server) onKeepAlive(ctx context.Context, m *h225.RegistrationRequest, r
 	if src.String() != ep.Source {
 		log.Infow("H.323 endpoint moved", "from", ep.Source)
 	}
-	ep.Source, ep.TTL, ep.NodeID = src.String(), ttl, s.reg.NodeID()
+	ep.Source, ep.TTL, ep.NodeID, ep.NATed = src.String(), ttl, s.reg.NodeID(), natted
 	ep.ExpiresAt = now.Add(time.Duration(ttl)*time.Second + keepaliveGrace)
 	if err := s.eps.Put(ctx, ep); err != nil {
 		log.Warnw("cannot store H.323 endpoint", err)
@@ -729,6 +754,7 @@ func (s *Server) onKeepAlive(ctx context.Context, m *h225.RegistrationRequest, r
 		EndpointID:        ep.ID,
 		TimeToLive:        uint32(ttl),
 		CryptoTokens:      s.annexToken(auth),
+		FeatureSet:        h46018FeatureSet(ep.H46018 && m.FeatureSet.Has(h225.FeatureH46018)),
 	}, auth.sign
 }
 

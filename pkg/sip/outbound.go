@@ -40,6 +40,7 @@ import (
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/protocol/utils/traceid"
 	"github.com/livekit/psrpc"
+	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/livekit/sipgo"
 	"github.com/livekit/sipgo/sip"
 
@@ -348,6 +349,17 @@ func (c *outboundCall) DialAsync(ctx context.Context) {
 func (c *outboundCall) Closed() <-chan struct{} {
 	return c.stopped.Watch()
 }
+
+// room is the call's room connection (pbxCallee).
+func (c *outboundCall) room() *lksdk.Room {
+	if c.lkRoom == nil {
+		return nil
+	}
+	return c.lkRoom.Room()
+}
+
+// finalStatus is the final status of the INVITE (pbxCallee).
+func (c *outboundCall) finalStatus() int { return c.cc.finalStatusCode() }
 
 func (c *outboundCall) Disconnected() <-chan struct{} {
 	return c.lkRoom.Closed()

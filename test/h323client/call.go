@@ -95,6 +95,23 @@ func (c *client) placeCall(endpointID string, aliases []h225.AliasAddress, vendo
 	}
 	fmt.Printf("<- Connect: codec %s, send RTP to %s, fast start %v\n", m.Codec, m.Remote, m.FastStart)
 
+	received := exchangeMedia(udp, m, caller.Done(), func() int { return int(caller.Cause()) }, caller.Hangup)
+	disengage(c, endpointID, confID, callID)
+	if received == 0 {
+		return fmt.Errorf("no RTP received")
+	}
+	return nil
+}
+
+func disengage(c *client, endpointID string, confID, callID h225.GUID) {
+	if _, err := c.request(&h225.DisengageRequest{EndpointID: endpointID, ConferenceID: confID, Reason: h225.DRQNormalDrop, CallIdentifier: callID}); err != nil {
+		fmt.Println("DRQ:", err)
+	}
+}
+
+// exchangeMedia sends a 1 kHz tone as RTP to m.Remote and counts the RTP received on udp, until
+// the call ends (done) or callDuration passes (then hangup). It returns the packets received.
+func exchangeMedia(udp *net.UDPConn, m *call.Media, done <-chan struct{}, cause func() int, hangup func()) int64 {
 	var received atomic.Int64
 	var from atomic.Value
 	go func() {
@@ -112,7 +129,13 @@ func (c *client) placeCall(endpointID string, aliases []h225.AliasAddress, vendo
 		}
 	}()
 
-	// A 1 kHz tone, 20 ms per packet.
+	pt, encode := uint8(0), g711.EncodeULawTo
+	if m.Codec == h245.G711Alaw64k {
+		pt, encode = 8, g711.EncodeALawTo
+	}
+	if m.Codec == h245.G722_64k {
+		fmt.Println("   G.722 agreed: no tone sent (this client encodes G.711 only)")
+	}
 	var ssrc [4]byte
 	_, _ = rand.Read(ssrc[:])
 	pcm := make([]int16, 160)
@@ -129,11 +152,14 @@ loop:
 	for {
 		select {
 		case <-ticker.C:
+			if m.Codec == h245.G722_64k {
+				continue
+			}
 			for i := range pcm {
 				pcm[i] = int16(8000 * math.Sin(2*math.Pi*1000*float64(int(ts)+i)/8000))
 			}
-			g711.EncodeULawTo(payload, pcm)
-			p := rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: seq, Timestamp: ts, SSRC: uint32(ssrc[0])<<24 | uint32(ssrc[1])<<16 | uint32(ssrc[2])<<8 | uint32(ssrc[3]), Marker: seq == 0}, Payload: payload}
+			encode(payload, pcm)
+			p := rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: pt, SequenceNumber: seq, Timestamp: ts, SSRC: uint32(ssrc[0])<<24 | uint32(ssrc[1])<<16 | uint32(ssrc[2])<<8 | uint32(ssrc[3]), Marker: seq == 0}, Payload: payload}
 			b, _ := p.Marshal()
 			if _, err := udp.WriteToUDPAddrPort(b, m.Remote); err == nil {
 				sent++
@@ -143,26 +169,16 @@ loop:
 		case <-report.C:
 			src, _ := from.Load().(string)
 			fmt.Printf("   RTP sent %d, received %d (from %s)\n", sent, received.Load(), src)
-		case <-caller.Done():
-			fmt.Printf("<- the call was ended by the other side (cause %d)\n", caller.Cause())
+		case <-done:
+			fmt.Printf("<- the call was ended by the other side (cause %d)\n", cause())
 			break loop
 		case <-end:
 			fmt.Println("-> ReleaseComplete")
-			caller.Hangup()
+			hangup()
 			break loop
 		}
 	}
 	src, _ := from.Load().(string)
 	fmt.Printf("   RTP sent %d, received %d (from %s)\n", sent, received.Load(), src)
-	disengage(c, endpointID, confID, callID)
-	if received.Load() == 0 {
-		return fmt.Errorf("no RTP received")
-	}
-	return nil
-}
-
-func disengage(c *client, endpointID string, confID, callID h225.GUID) {
-	if _, err := c.request(&h225.DisengageRequest{EndpointID: endpointID, ConferenceID: confID, Reason: h225.DRQNormalDrop, CallIdentifier: callID}); err != nil {
-		fmt.Println("DRQ:", err)
-	}
+	return received.Load()
 }

@@ -53,7 +53,8 @@ const (
 	AttrPBXExtension = "sip.pbx.extension"
 )
 
-// pbxCall is one extension call: the caller's inbound leg and the callee legs.
+// pbxCall is one extension call: the caller's leg (SIP or H.323; none when a room calls the
+// extension) and the callee legs.
 type pbxCall struct {
 	cm       *callManager
 	log      logger.Logger
@@ -63,22 +64,43 @@ type pbxCall struct {
 	room     string
 	callID   string // the caller's call ID, to name participants
 
+	// For calls from a room (CreateSIPParticipant): the participant the request asked for, and
+	// where the room is. With one device, its leg takes the requested identity.
+	fromRoom   bool
+	identity   string
+	name       string
+	attrs      map[string]string
+	wsURL      string
+	projectID  string
+	maxCallDur time.Duration
+
 	answered chan struct{}       // closed when a callee leg answers
 	failed   chan sip.StatusCode // receives the status for the caller when every leg failed
 
 	mu         sync.Mutex
 	legs       []*pbxLeg
-	winner     *outboundCall
+	winner     pbxCallee
 	callerUp   bool // the caller's leg is connected
 	callerGone bool
 	done       bool // answered, or failed, or abandoned by the caller
 	hangCaller func()
 }
 
+// pbxCallee is a callee leg's call: SIP (*outboundCall) or H.323 (*h323OutboundCall).
+type pbxCallee interface {
+	CloseWith(ctx context.Context, end EndCall) bool
+	Closed() <-chan struct{}
+	Participant() ParticipantInfo
+	// room is the leg's room connection, nil when it is gone.
+	room() *lksdk.Room
+	// finalStatus is the SIP status the leg failed with (0 when unknown).
+	finalStatus() int
+}
+
 type pbxLeg struct {
 	binding *registrar.Binding
 	cancel  context.CancelFunc
-	call    *outboundCall
+	call    pbxCallee
 	status  int // final SIP status, once the leg failed
 	ended   bool
 }
@@ -97,12 +119,13 @@ func pbxIdentity(ext, callID string) string {
 }
 
 // newPBXCall prepares an extension call from caller to callee's live bindings.
-// A device calling its own extension rings the extension's other devices only.
-func (cm *callManager) newPBXCall(log logger.Logger, caller registrar.Caller, callee string, bindings []*registrar.Binding, src string, callID string) *pbxCall {
-	if callee == caller.Extension {
+// A device calling its own extension rings the extension's other devices only: self tells the
+// calling device's bindings.
+func (cm *callManager) newPBXCall(log logger.Logger, caller registrar.Caller, callee string, bindings []*registrar.Binding, self func(b *registrar.Binding) bool, callID string) *pbxCall {
+	if callee == caller.Extension && self != nil {
 		others := make([]*registrar.Binding, 0, len(bindings))
 		for _, b := range bindings {
-			if b.Received != src {
+			if !self(b) {
 				others = append(others, b)
 			}
 		}
@@ -185,12 +208,26 @@ func (p *pbxCall) ring(ctx context.Context, hangCaller func()) {
 	p.log.Infow("ringing extension", "room", p.room, "devices", len(p.bindings))
 }
 
-// dial runs one callee leg until it answers or fails.
-func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
-	b := leg.binding
-	conf := p.cm.registrar.Config()
-	domain := p.cm.registrar.Domain()
-	sipCallID := guid.New("SCL_")
+// newPBXRoomCall prepares a call from a room to an extension (CreateSIPParticipant to a
+// registered extension of our domain): its devices are dialed into the room, without a caller
+// leg.
+func (cm *callManager) newPBXRoomCall(log logger.Logger, req *rpc.InternalCreateSIPParticipantRequest, caller registrar.Caller, callee string, bindings []*registrar.Binding) *pbxCall {
+	p := cm.newPBXCall(log, caller, callee, bindings, nil, req.SipCallId)
+	p.room = req.RoomName
+	p.fromRoom = true
+	p.identity = req.ParticipantIdentity
+	p.name = req.ParticipantName
+	p.attrs = req.ParticipantAttributes
+	p.wsURL = req.WsUrl
+	p.projectID = req.ProjectId
+	p.maxCallDur = req.MaxCallDuration.AsDuration()
+	p.callerUp = true
+	p.log = p.log.WithValues("room", p.room)
+	return p
+}
+
+// legParticipant is the identity, name and attributes of a callee leg's participant.
+func (p *pbxCall) legParticipant(b *registrar.Binding, sipCallID string) (string, string, map[string]string) {
 	identity := pbxIdentity(p.callee, sipCallID)
 	attrs := map[string]string{
 		AttrPBXCall:      "true",
@@ -202,6 +239,41 @@ func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
 	if b.DisplayName != "" {
 		name = b.DisplayName + " (" + p.callee + ")"
 	}
+	if p.fromRoom {
+		if p.identity != "" && len(p.bindings) == 1 {
+			identity = p.identity
+		}
+		if p.name != "" {
+			name = p.name
+		}
+		for k, v := range p.attrs {
+			if _, ok := attrs[k]; !ok {
+				attrs[k] = v
+			}
+		}
+	}
+	return identity, name, attrs
+}
+
+// legWsURL is where the callee legs join the room.
+func (p *pbxCall) legWsURL() string {
+	if p.wsURL != "" {
+		return p.wsURL
+	}
+	return p.cm.conf.WsUrl
+}
+
+// dial runs one callee leg until it answers or fails.
+func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
+	if leg.binding.Protocol == registrar.ProtocolH323 {
+		p.dialH323(ctx, leg)
+		return
+	}
+	b := leg.binding
+	conf := p.cm.registrar.Config()
+	domain := p.cm.registrar.Domain()
+	sipCallID := guid.New("SCL_")
+	identity, name, attrs := p.legParticipant(b, sipCallID)
 	log := p.log.WithValues("device", b.Contact, "destination", b.Received, "transport", b.Transport)
 	dest, _, ok := registrar.DestinationOf(b)
 	if !ok {
@@ -220,9 +292,13 @@ func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
 		ParticipantIdentity:   identity,
 		ParticipantName:       name,
 		ParticipantAttributes: attrs,
-		WsUrl:                 p.cm.conf.WsUrl,
+		WsUrl:                 p.legWsURL(),
+		ProjectId:             p.projectID,
 		RingingTimeout:        durationpb.New(conf.RingingTimeout),
 		WaitUntilAnswered:     true,
+	}
+	if p.maxCallDur > 0 {
+		req.MaxCallDuration = durationpb.New(p.maxCallDur)
 	}
 	_, err := p.cm.createSIPParticipantWith(ctx, req, &outboundOptions{
 		destination: dest,
@@ -232,11 +308,16 @@ func (p *pbxCall) dial(ctx context.Context, leg *pbxLeg) {
 			p.mu.Unlock()
 		},
 	})
+	p.legDone(log, leg, err)
+}
+
+// legDone records the outcome of a leg's dialing.
+func (p *pbxCall) legDone(log logger.Logger, leg *pbxLeg, err error) {
 	if err != nil {
 		status := int(sip.StatusTemporarilyUnavailable)
 		p.mu.Lock()
 		if leg.call != nil {
-			if s := leg.call.cc.finalStatusCode(); s >= 300 {
+			if s := leg.call.finalStatus(); s >= 300 {
 				status = s
 			}
 		}
@@ -282,7 +363,7 @@ func (p *pbxCall) legAnswered(leg *pbxLeg) {
 	}
 	if winner != nil {
 		go func() {
-			<-winner.stopped.Watch()
+			<-winner.Closed()
 			p.calleeEnded()
 		}()
 	}
@@ -365,11 +446,7 @@ func (p *pbxCall) callerEnded() {
 		p.cancel()
 		return
 	}
-	var room *lksdk.Room
-	if winner.lkRoom != nil {
-		room = winner.lkRoom.Room()
-	}
-	if othersInRoom(room) {
+	if othersInRoom(winner.room()) {
 		p.log.Infow("caller hung up; others remain in the room, keeping the callee")
 		return
 	}
@@ -390,8 +467,8 @@ func (p *pbxCall) calleeEnded() {
 		return
 	}
 	var room *lksdk.Room
-	if winner != nil && winner.lkRoom != nil {
-		room = winner.lkRoom.Room()
+	if winner != nil {
+		room = winner.room()
 	}
 	if othersInRoom(room) {
 		p.log.Infow("callee hung up; others remain in the room, keeping the caller")

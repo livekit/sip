@@ -187,12 +187,10 @@ func runService(ctx context.Context, c *cli.Command) error {
 				return fmt.Errorf("h323 call signalling: %w", err)
 			}
 			defer l.Close()
+			// Endpoints behind NAT connect to the call port for calls to them (H.460.18).
+			l.OnFacility(gk.OnFacility)
 			go func() {
-				err := manager.ServeH323(l, func(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (string, bool) {
-					c, ok := gk.CallerOf(ctx, src, callID, endpointID)
-					return c.Extension, ok
-				})
-				if err != nil {
+				if err := manager.ServeH323(l, h323Directory{gk}); err != nil {
 					log.Errorw("H.323 call signalling stopped", err)
 				}
 			}()
@@ -213,6 +211,22 @@ func runService(ctx context.Context, c *cli.Command) error {
 
 	return svc.Run()
 }
+
+// h323Directory is the gatekeeper, as the SIP service's H.323 calls use it.
+type h323Directory struct {
+	gk *gatekeeper.Server
+}
+
+func (d h323Directory) CallerOf(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (sip.H323Caller, bool) {
+	c, ok := d.gk.CallerOf(ctx, src, callID, endpointID)
+	return sip.H323Caller{EndpointID: c.EndpointID, Extension: c.Extension}, ok
+}
+
+func (d h323Directory) Reach(ctx context.Context, endpointID string, callID h225.GUID) (net.Conn, error) {
+	return d.gk.Reach(ctx, endpointID, callID)
+}
+
+func (d h323Directory) CallSignalAddress() netip.AddrPort { return d.gk.CallSignalAddress() }
 
 func getConfig(c *cli.Command, initialize bool) (*config.Config, error) {
 	configFile := c.String("config")

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"sync/atomic"
 	"time"
@@ -34,11 +35,13 @@ import (
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/protocol/utils/guid"
 	"github.com/livekit/psrpc"
+	"github.com/livekit/sipgo/sip"
 
 	"github.com/livekit/sip/pkg/h323/call"
 	"github.com/livekit/sip/pkg/h323/h225"
 	"github.com/livekit/sip/pkg/h323/h245"
 	"github.com/livekit/sip/pkg/h323/q931"
+	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/stats"
 )
 
@@ -47,9 +50,30 @@ import (
 // goes through the same media port (RTP, codecs, jitter buffer) and room (mixing, publishing).
 // Only the signalling differs: H.225.0 and H.245 (pkg/h323/call) instead of SIP and SDP.
 
-// H323CallerFunc identifies the registered endpoint placing a call: its extension, or false when
-// the call does not come from a registered endpoint.
-type H323CallerFunc func(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (extension string, ok bool)
+// H323Caller is the registered endpoint placing a call.
+type H323Caller struct {
+	EndpointID  string
+	Extension   string
+	DisplayName string
+}
+
+// H323Directory is the gatekeeper, as calls see it.
+type H323Directory interface {
+	// CallerOf identifies the registered endpoint placing a call, or returns false when the call
+	// does not come from a registered endpoint.
+	CallerOf(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (H323Caller, bool)
+	// Reach opens the call signalling connection of a call to a registered endpoint (H.460.18
+	// behind NAT), and admits its answer.
+	Reach(ctx context.Context, endpointID string, callID h225.GUID) (net.Conn, error)
+	// CallSignalAddress is our call signalling address, as endpoints reach it.
+	CallSignalAddress() netip.AddrPort
+}
+
+// h323Env is what calls to H.323 endpoints need: the gatekeeper and our call configuration.
+type h323Env struct {
+	dir  H323Directory
+	conf call.Config
+}
 
 // h323Codecs maps H.245 audio capabilities to media-sdk codecs and static payload types.
 var h323Codecs = map[h245.AudioCodec]struct {
@@ -108,11 +132,91 @@ func h323AllowedCodecs(set *msdk.CodecSet) []h245.AudioCodec {
 	return out
 }
 
-// ServeH323 answers H.323 calls accepted by l until it is closed.
-func (cm *callManager) ServeH323(l *call.Listener, callerOf H323CallerFunc) error {
+// ServeH323 answers H.323 calls accepted by l until it is closed, and lets calls to H.323
+// endpoints be placed with the same configuration.
+func (cm *callManager) ServeH323(l *call.Listener, dir H323Directory) error {
+	cm.cmu.Lock()
+	cm.h323 = &h323Env{dir: dir, conf: l.Config()}
+	cm.cmu.Unlock()
 	return l.Serve(func(c *call.Call) {
-		cm.handleH323(c, callerOf)
+		cm.handleH323(c, dir)
 	})
+}
+
+func (cm *callManager) h323Env() *h323Env {
+	cm.cmu.RLock()
+	defer cm.cmu.RUnlock()
+	return cm.h323
+}
+
+// newH323MediaPort is the media port of an H.323 call: no SDP, symmetric RTP.
+// video, when set, allocates a video port too.
+func (cm *callManager) newH323MediaPort(log logger.Logger, mon *stats.CallMonitor, st *Stats, mconf *sipMediaConfig, video *VideoOptions) (MediaPort, error) {
+	return NewMediaPort(log, mon, &MediaOptions{
+		IP:                  cm.sconf.MediaIP,
+		Ports:               cm.conf.RTPPort,
+		MediaTimeoutInitial: cm.conf.MediaTimeoutInitial,
+		MediaTimeout:        mconf.MediaTimeout,
+		// Endpoints behind NAT declare private addresses: send where their RTP comes from.
+		SymmetricRTP:        true,
+		Stats:               &st.Port,
+		DrainingIdleTimeout: cm.conf.RTPDrainingIdleTimeout,
+		DrainingDuration:    cm.conf.RTPDrainingDuration,
+		Codecs:              mconf.Codecs,
+		DTMFAudio:           cm.conf.AudioDTMF,
+		DropAudioDuringDTMF: mconf.DropAudioDuringDTMF,
+		Video:               video,
+	}, RoomSampleRate)
+}
+
+// h323LocalMedia is a media port's RTP and RTCP addresses.
+func (cm *callManager) h323LocalMedia(media MediaPort) (rtp, rtcp netip.AddrPort, err error) {
+	pp, ok := media.(interface{ Port() int })
+	if !ok {
+		return rtp, rtcp, errors.New("media port has no local port")
+	}
+	rtp = netip.AddrPortFrom(cm.sconf.MediaIP, uint16(pp.Port()))
+	return rtp, netip.AddrPortFrom(rtp.Addr(), rtp.Port()+1), nil
+}
+
+// h323ConfigureMedia configures the media port with the negotiated codec and address.
+func (cm *callManager) h323ConfigureMedia(log logger.Logger, media MediaPort, state *CallState, m *call.Media, local netip.AddrPort) error {
+	mc, err := h323MediaConfig(h323MediaCodecs(media), m.Codec, local, m.Remote)
+	if err != nil {
+		return err
+	}
+	dp, ok := media.(DirectMediaPort)
+	if !ok {
+		return errors.New("media port cannot be configured without SDP")
+	}
+	if err := dp.ConfigureDirect(mc); err != nil {
+		return err
+	}
+	log.Infow("H.323 media", "codec", m.Codec.String(), "remote", m.Remote.String(), "fastStart", m.FastStart)
+	if state != nil {
+		state.DeferUpdate(func(info *livekit.SIPCallInfo) {
+			info.AudioCodec = mc.Audio.Info.SDPName()
+		})
+	}
+	media.SetTimeout(cm.conf.MediaTimeoutInitial, cm.conf.MediaTimeout)
+	return nil
+}
+
+// h323WireRoom plugs the room's audio and DTMF into the media port.
+func h323WireRoom(room RoomInterface, media MediaPort) {
+	if old := room.WriteOutboundAudioTo(media.GetOutboundAudioWriter()); old != nil {
+		old.Close()
+	}
+	if old := room.WriteOutboundDTMFTo(media.GetOutboundDTMFWriter()); old != nil {
+		old.Close()
+	}
+}
+
+func h323MediaCodecs(media MediaPort) *msdk.CodecSet {
+	if mp, ok := media.(*mediaPort); ok {
+		return mp.codecs
+	}
+	return defaultCodecs
 }
 
 type h323Call struct {
@@ -130,6 +234,8 @@ type h323Call struct {
 	dtmf    chan dtmf.Event
 	done    atomic.Bool
 	project string
+	pbx     *pbxCall // set for a call to a registered extension
+	video   callVideo
 }
 
 // EndCall ends the call from the room (lk.sip.EndCall).
@@ -141,7 +247,7 @@ func (h *h323Call) EndCall(_ context.Context, _ map[string]string) error {
 	return nil
 }
 
-func (cm *callManager) handleH323(c *call.Call, callerOf H323CallerFunc) {
+func (cm *callManager) handleH323(c *call.Call, dir H323Directory) {
 	s := c.Setup()
 	id := LocalTag(guid.New("SCL_"))
 	log := cm.log.WithValues("callID", id, "protocol", "h323", "source", s.Source.String(),
@@ -152,7 +258,7 @@ func (cm *callManager) handleH323(c *call.Call, callerOf H323CallerFunc) {
 		c.Reject(h225.RCGatewayResources, q931.CauseTemporaryFailure)
 		return
 	}
-	ext, ok := callerOf(ctx, s.Source.Addr(), s.CallIdentifier, s.EndpointID)
+	caller, ok := dir.CallerOf(ctx, s.Source.Addr(), s.CallIdentifier, s.EndpointID)
 	if !ok {
 		log.Infow("H.323 call from an endpoint that is not registered, rejected")
 		c.Reject(h225.RCSecurityDenied, q931.CauseCallRejected)
@@ -164,13 +270,30 @@ func (cm *callManager) handleH323(c *call.Call, callerOf H323CallerFunc) {
 		c.Reject(h225.RCBadFormatAddress, q931.CauseUnallocatedNumber)
 		return
 	}
-	log = log.WithValues("callerExtension", ext)
+	log = log.WithValues("callerExtension", caller.Extension)
 	if err := c.Proceeding(); err != nil {
 		log.Infow("cannot answer H.323 Setup", "error", err.Error())
 		c.Reject(-1, q931.CauseTemporaryFailure)
 		return
 	}
-	log.Infow("processing H.323 call", "fastStart", len(s.FastStart), "h245Tunneling", s.Tunneling)
+
+	// A call to a registered extension rings its devices through the caller's room, as from a
+	// SIP phone; anything else (a meeting) goes through the dispatch rules.
+	var pbx *pbxCall
+	if cm.registrar != nil {
+		if all, err := cm.registrar.LookupAll(ctx, dest); err != nil {
+			log.Warnw("cannot look up extension", err, "extension", dest)
+		} else if len(all) > 0 {
+			name := caller.DisplayName
+			if name == "" {
+				name = s.DisplayName
+			}
+			pbx = cm.newPBXCall(log, registrar.Caller{Extension: caller.Extension, DisplayName: name}, dest, all, func(b *registrar.Binding) bool {
+				return b.Protocol == registrar.ProtocolH323 && b.DeviceID == caller.EndpointID
+			}, string(id))
+		}
+	}
+	log.Infow("processing H.323 call", "fastStart", len(s.FastStart), "h245Tunneling", s.Tunneling, "extensionCall", pbx != nil)
 
 	domain := ""
 	if cm.registrar != nil {
@@ -181,6 +304,7 @@ func (cm *callManager) handleH323(c *call.Call, callerOf H323CallerFunc) {
 		c:       c,
 		id:      id,
 		log:     log,
+		pbx:     pbx,
 		mon:     cm.mon.NewCall(stats.Inbound, domain, domain),
 		endCall: make(chan EndCall, 1),
 		dtmf:    make(chan dtmf.Event, 16),
@@ -189,7 +313,7 @@ func (cm *callManager) handleH323(c *call.Call, callerOf H323CallerFunc) {
 			SipCallId: hex.EncodeToString(s.CallIdentifier[:]),
 			SourceIp:  s.Source.Addr().String(),
 			Address:   &livekit.SIPUri{User: dest, Host: domain},
-			From:      &livekit.SIPUri{User: ext, Host: domain, Ip: s.Source.Addr().String(), Port: uint32(s.Source.Port())},
+			From:      &livekit.SIPUri{User: caller.Extension, Host: domain, Ip: s.Source.Addr().String(), Port: uint32(s.Source.Port())},
 			To:        &livekit.SIPUri{User: dest, Host: domain},
 		},
 	}
@@ -209,14 +333,14 @@ func (h *h323Call) reject(reason int, cause byte, term stats.Termination) {
 	h.close(EndCall{Status: CallHangup, Term: term})
 }
 
-func (h *h323Call) run(ctx context.Context) error {
-	defer h.mon.SessionDur()()
+// dispatchByRules authenticates the call against the trunks and evaluates the dispatch rules.
+// When it returns false, the call has been rejected.
+func (h *h323Call) dispatchByRules(ctx context.Context) (CallDispatch, string, bool, error) {
 	cm := h.cm
-
 	auth, err := cm.handler.GetAuthCredentials(ctx, h.info)
 	if err != nil {
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ServerError("auth-error"))
-		return err
+		return CallDispatch{}, "", false, err
 	}
 	switch auth.Result {
 	case AuthAccept:
@@ -226,10 +350,10 @@ func (h *h323Call) run(ctx context.Context) error {
 		h.log.Debugw("trunk requires a password; the H.323 endpoint is authenticated by its registration")
 	case AuthQuotaExceeded:
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ClientError("quota"))
-		return psrpc.NewErrorf(psrpc.ResourceExhausted, "quota exceeded")
+		return CallDispatch{}, "", false, psrpc.NewErrorf(psrpc.ResourceExhausted, "quota exceeded")
 	default:
 		h.reject(h225.RCDestinationRejection, q931.CauseCallRejected, stats.ClientError("no-trunk"))
-		return psrpc.NewErrorf(psrpc.PermissionDenied, "no trunk accepts the call")
+		return CallDispatch{}, "", false, psrpc.NewErrorf(psrpc.PermissionDenied, "no trunk accepts the call")
 	}
 	initial := &livekit.SIPCallInfo{
 		CallId:        string(h.id),
@@ -255,11 +379,49 @@ func (h *h323Call) run(ctx context.Context) error {
 	case DispatchAccept, DispatchRequestPin:
 	case DispatchServiceUnavailable:
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ServerError("dispatch-error"))
-		return psrpc.NewErrorf(psrpc.Unavailable, "dispatch rule evaluation unavailable")
+		return disp, auth.TrunkID, false, psrpc.NewErrorf(psrpc.Unavailable, "dispatch rule evaluation unavailable")
 	default:
 		h.log.Infow("H.323 call matches no dispatch rule, rejected")
 		h.reject(h225.RCUnreachableDestination, q931.CauseUnallocatedNumber, stats.ClientError("no-dispatch"))
-		return psrpc.NewErrorf(psrpc.NotFound, "no dispatch rule for call")
+		return disp, auth.TrunkID, false, psrpc.NewErrorf(psrpc.NotFound, "no dispatch rule for call")
+	}
+	return disp, auth.TrunkID, true, nil
+}
+
+// pbxDispatch is the dispatch of an extension call: the caller's room, built here.
+func (h *h323Call) pbxDispatch() CallDispatch {
+	disp, _ := h.pbx.dispatch()
+	initial := &livekit.SIPCallInfo{
+		CallId:        string(h.id),
+		Region:        h.cm.region,
+		FromUri:       h.info.From,
+		ToUri:         h.info.To,
+		CallStatus:    livekit.SIPCallStatus_SCS_CALL_INCOMING,
+		CallDirection: livekit.SIPCallDirection_SCD_INBOUND,
+		CreatedAtNs:   time.Now().UnixNano(),
+		SipCallId:     h.info.SipCallId,
+	}
+	h.state = NewCallState(h.cm.getStateHandler("", nil, initial), initial)
+	h.log = h.log.WithValues("room", disp.Room.RoomName)
+	return disp
+}
+
+func (h *h323Call) run(ctx context.Context) error {
+	defer h.mon.SessionDur()()
+	cm := h.cm
+
+	var (
+		disp    CallDispatch
+		trunkID string
+	)
+	if h.pbx != nil {
+		disp = h.pbxDispatch()
+	} else {
+		var ok bool
+		var err error
+		if disp, trunkID, ok, err = h.dispatchByRules(ctx); !ok {
+			return err
+		}
 	}
 	if disp.MediaConfig == nil {
 		disp.MediaConfig = &livekit.SIPMediaConfig{}
@@ -282,20 +444,7 @@ func (h *h323Call) run(ctx context.Context) error {
 		h.reject(-1, q931.CauseTemporaryFailure, stats.ServerError("no-codecs"))
 		return errors.New("no H.323 codec enabled")
 	}
-	mp, err := NewMediaPort(h.log, h.mon, &MediaOptions{
-		IP:                  cm.sconf.MediaIP,
-		Ports:               cm.conf.RTPPort,
-		MediaTimeoutInitial: cm.conf.MediaTimeoutInitial,
-		MediaTimeout:        mconf.MediaTimeout,
-		// Endpoints behind NAT declare private addresses: send where their RTP comes from.
-		SymmetricRTP:        true,
-		Stats:               &h.stats.Port,
-		DrainingIdleTimeout: cm.conf.RTPDrainingIdleTimeout,
-		DrainingDuration:    cm.conf.RTPDrainingDuration,
-		Codecs:              mconf.Codecs,
-		DTMFAudio:           cm.conf.AudioDTMF,
-		DropAudioDuringDTMF: mconf.DropAudioDuringDTMF,
-	}, RoomSampleRate)
+	mp, err := cm.newH323MediaPort(h.log, h.mon, &h.stats, mconf, videoOptions(cm.conf, disp.FeatureFlags))
 	if err != nil {
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ServerError("media-port"))
 		return err
@@ -317,7 +466,7 @@ func (h *h323Call) run(ctx context.Context) error {
 		}
 		answered = true
 		var ok bool
-		if disp, ok, err = h.pinPrompt(ctx, auth.TrunkID); !ok {
+		if disp, ok, err = h.pinPrompt(ctx, trunkID); !ok {
 			return err
 		}
 	}
@@ -329,7 +478,11 @@ func (h *h323Call) run(ctx context.Context) error {
 	if p.Attributes == nil {
 		p.Attributes = make(map[string]string)
 	}
-	p.Attributes[livekit.AttrSIPCallStatus] = CallActive.Attribute()
+	status := CallActive
+	if h.pbx != nil {
+		status = CallRinging // until the callee answers
+	}
+	p.Attributes[livekit.AttrSIPCallStatus] = status.Attribute()
 	p.Attributes["h323.callerExtension"] = h.info.From.User
 	if err := h.lkRoom.Connect(ctx, cm.conf, cm.withPreferredRegion(rconf)); err != nil {
 		h.reject(h225.RCGatewayResources, q931.CauseTemporaryFailure, stats.ServerError("room-join"))
@@ -354,11 +507,19 @@ func (h *h323Call) run(ctx context.Context) error {
 		old.Close()
 	}
 
+	if h.pbx != nil {
+		if ok, err := h.ringExtension(ctx, disp.RingingTimeout); !ok {
+			return err
+		}
+	}
 	if !answered {
 		if err := h.answer(ctx, codecs); err != nil {
 			h.close(EndCall{Status: callMediaFailed, Term: stats.ClientError("media-negotiation")})
 			return err
 		}
+	}
+	if h.pbx != nil {
+		h.setStatus(CallActive)
 	}
 	h.lkRoom.Subscribe()
 	h.mon.InviteAccept()
@@ -371,52 +532,93 @@ func (h *h323Call) run(ctx context.Context) error {
 		info.StartedAtNs = time.Now().UnixNano()
 	})
 	h.log.Infow("H.323 call connected to room")
+	go h323StartVideo(ctx, h.log, h.media, h.lkRoom, &h.video, h.c)
 	return h.wait(ctx, roomDTMF)
+}
+
+// setStatus sets the call status attribute of the caller's participant.
+func (h *h323Call) setStatus(v CallStatus) {
+	if r := h.lkRoom.Room(); r != nil {
+		r.LocalParticipant.SetAttributes(map[string]string{livekit.AttrSIPCallStatus: v.Attribute()})
+	}
+}
+
+// causeForStatus is the Q.850 cause telling the H.323 caller why the callee did not answer.
+func causeForStatus(status sip.StatusCode) byte {
+	switch status {
+	case sip.StatusBusyHere, 600, 603:
+		return q931.CauseUserBusy
+	case sip.StatusNotFound:
+		return q931.CauseUnallocatedNumber
+	case sip.StatusTemporarilyUnavailable, sip.StatusRequestTimeout:
+		return q931.CauseNoAnswer
+	}
+	return q931.CauseNormalUnspecified
+}
+
+// ringExtension alerts the caller while the callee's devices ring. It returns false when the
+// call ended instead (rejected, or the caller hung up).
+func (h *h323Call) ringExtension(ctx context.Context, timeout time.Duration) (bool, error) {
+	p := h.pbx
+	if err := h.c.Alerting(); err != nil {
+		h.log.Debugw("cannot send Alerting", "error", err.Error())
+	}
+	p.ring(ctx, func() {
+		h.close(EndCall{
+			Status: CallHangup,
+			Term:   stats.Success("other party hung up"),
+			Reason: livekit.DisconnectReason_CLIENT_INITIATED,
+		})
+	})
+	h.log.Infow("ringing extension")
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-p.answered:
+		return true, nil
+	case status := <-p.failed:
+		h.log.Infow("extension call not answered", "status", int(status))
+		h.reject(-1, causeForStatus(status), stats.ClientError(fmt.Sprintf("callee-%d", status)))
+		return false, nil
+	case <-h.c.Done():
+		p.cancel()
+		h.close(EndCall{Status: CallHangup, Term: stats.ClientError("hangup"), Reason: livekit.DisconnectReason_CLIENT_INITIATED})
+		return false, nil
+	case <-ctx.Done():
+		p.cancel()
+		h.reject(-1, q931.CauseNoAnswer, stats.ClientError("max-duration"))
+		return false, nil
+	case <-h.lkRoom.Closed():
+		p.cancel()
+		h.reject(-1, q931.CauseTemporaryFailure, terminationFromRoomDisconnect(h.lkRoom.ClosedReason()))
+		return false, errors.New("room closed")
+	case end := <-h.endCall:
+		p.cancel()
+		h.close(end)
+		return false, nil
+	case <-timer.C:
+		p.cancel()
+		h.reject(-1, q931.CauseNoAnswer, stats.ClientError("no-answer"))
+		return false, nil
+	}
 }
 
 // answer connects the H.323 call and configures the media port with the negotiated codec and
 // address, then plugs the room's audio into it.
 func (h *h323Call) answer(ctx context.Context, codecs []h245.AudioCodec) error {
-	pp, ok := h.media.(interface{ Port() int })
-	if !ok {
-		return errors.New("media port has no local port")
-	}
-	local := netip.AddrPortFrom(h.cm.sconf.MediaIP, uint16(pp.Port()))
-	rtcp := netip.AddrPortFrom(local.Addr(), local.Port()+1)
-	m, err := h.c.Answer(ctx, call.AnswerParams{LocalRTP: local, LocalRTCP: rtcp, Codecs: codecs})
+	local, rtcp, err := h.cm.h323LocalMedia(h.media)
 	if err != nil {
 		return err
 	}
-	mc, err := h323MediaConfig(h.mediaCodecs(), m.Codec, local, m.Remote)
+	m, err := h.c.Answer(ctx, call.AnswerParams{LocalRTP: local, LocalRTCP: rtcp, Codecs: codecs, Video: h.cm.h323LocalVideo(h.media)})
 	if err != nil {
 		return err
 	}
-	dp, ok := h.media.(DirectMediaPort)
-	if !ok {
-		return errors.New("media port cannot be configured without SDP")
-	}
-	if err := dp.ConfigureDirect(mc); err != nil {
+	if err := h.cm.h323ConfigureMedia(h.log, h.media, h.state, m, local); err != nil {
 		return err
 	}
-	h.log.Infow("H.323 media", "codec", m.Codec.String(), "remote", m.Remote.String(), "fastStart", m.FastStart)
-	h.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
-		info.AudioCodec = mc.Audio.Info.SDPName()
-	})
-	h.media.SetTimeout(h.cm.conf.MediaTimeoutInitial, h.cm.conf.MediaTimeout)
-	if old := h.lkRoom.WriteOutboundAudioTo(h.media.GetOutboundAudioWriter()); old != nil {
-		old.Close()
-	}
-	if old := h.lkRoom.WriteOutboundDTMFTo(h.media.GetOutboundDTMFWriter()); old != nil {
-		old.Close()
-	}
+	h323WireRoom(h.lkRoom, h.media)
 	return nil
-}
-
-func (h *h323Call) mediaCodecs() *msdk.CodecSet {
-	if mp, ok := h.media.(*mediaPort); ok {
-		return mp.codecs
-	}
-	return defaultCodecs
 }
 
 // pinPrompt asks for a PIN, as for SIP calls: digits come as RFC 2833 events or H.245 user
@@ -535,9 +737,13 @@ func (h *h323Call) close(end EndCall) {
 	if !h.done.CompareAndSwap(false, true) {
 		return
 	}
+	if h.pbx != nil {
+		defer h.pbx.callerEnded()
+	}
 	h.log.Infow("closing H.323 call", "result", string(end.Term.Result), "reason", end.Term.Reason)
 	h.mon.CallTerminate(end.Term)
 	h.c.Hangup()
+	h.video.close()
 	if h.lkRoom != nil {
 		_ = h.lkRoom.Close()
 	}

@@ -67,6 +67,10 @@ func TestRoundTrips(t *testing.T) {
 	m = one(t, EncodeTCS(&TerminalCapabilitySet{SeqNum: 1, Audio: []Audio{{G722_64k, 20}, {G711Ulaw64k, 30}}, TelephoneEventPT: 101}))
 	require.Equal(t, ReqTCS, m.Type)
 	require.EqualValues(t, 1, m.TCS.SeqNum)
+	require.Equal(t, []Audio{{G722_64k, 20}, {G711Ulaw64k, 30}}, m.TCS.Audio)
+	require.False(t, m.TCS.Partial)
+	require.True(t, m.TCS.HasAudio(G711Ulaw64k))
+	require.False(t, m.TCS.HasAudio(G711Alaw64k))
 
 	m = one(t, EncodeRoundTripDelayRequest(5))
 	require.Equal(t, ReqRoundTripDelay, m.Type)

@@ -139,6 +139,10 @@ const (
 	FacilityRouteCallToMC         = 2
 	FacilityUndefinedReason       = 3
 	facilityRoot                  = 4
+	// Extension alternatives.
+	FacilityConferenceListChoice = facilityRoot + 0
+	FacilityStartH245            = facilityRoot + 1
+	FacilityNoH245               = facilityRoot + 2
 )
 
 // Facility-UUIE.
@@ -146,6 +150,8 @@ type Facility struct {
 	ProtocolID     per.OID
 	Reason         int
 	CallIdentifier GUID
+	// H245Address is where to open the H.245 connection (with FacilityStartH245).
+	H245Address TransportAddress
 }
 
 // Status-UUIE and StatusInquiry-UUIE.
@@ -387,8 +393,11 @@ func decodeFacility(r *per.Reader) *Facility {
 	m.Reason = decodeReason(r, facilityRoot)
 	if ext {
 		r.Extensions(func(i int, s *per.Reader) {
-			if i == 0 {
+			switch i {
+			case 0:
 				m.CallIdentifier = decodeCallIdentifier(s)
+			case 6:
+				m.H245Address = decodeTransportAddress(s)
 			}
 		})
 	}
@@ -398,6 +407,9 @@ func decodeFacility(r *per.Reader) *Facility {
 func (m *Facility) encode(w *per.Writer) {
 	adds := make([][]byte, 10)
 	adds[0] = encodeCallIdentifier(m.CallIdentifier)
+	if m.H245Address.IsValid() {
+		adds[6] = per.Encode(m.H245Address.encode)
+	}
 	adds[8] = boolEnc(false) // multipleCalls, mandatory
 	adds[9] = boolEnc(false) // maintainConnection, mandatory
 	sequence(w, adds, func() {

@@ -87,16 +87,19 @@ type Message struct {
 	OLC        *OpenLogicalChannel
 	OLCAck     *OpenLogicalChannelAck
 	OLCReject  *OpenLogicalChannelReject
-	Channel    uint16 // CloseLogicalChannel, CloseLogicalChannelAck
+	Channel    uint16 // CloseLogicalChannel, CloseLogicalChannelAck, video commands
 	EndSession bool
 	UserInput  string
+	// VideoFastUpdate is a MiscellaneousCommand asking the sender of Channel for a full picture.
+	VideoFastUpdate bool
+	FlowControl     *FlowControl
 }
 
 func (m *Message) String() string {
 	names := map[Kind]map[int]string{
 		Request:    {ReqNonStandard: "NonStandardRequest", ReqMSD: "MasterSlaveDetermination", ReqTCS: "TerminalCapabilitySet", ReqOLC: "OpenLogicalChannel", ReqCLC: "CloseLogicalChannel", ReqChannelClose: "RequestChannelClose", ReqRoundTripDelay: "RoundTripDelayRequest"},
 		Response:   {RespMSDAck: "MasterSlaveDeterminationAck", RespMSDReject: "MasterSlaveDeterminationReject", RespTCSAck: "TerminalCapabilitySetAck", RespTCSReject: "TerminalCapabilitySetReject", RespOLCAck: "OpenLogicalChannelAck", RespOLCReject: "OpenLogicalChannelReject", RespCLCAck: "CloseLogicalChannelAck", RespRoundTripDelay: "RoundTripDelayResponse"},
-		Command:    {CmdEndSession: "EndSessionCommand"},
+		Command:    {CmdEndSession: "EndSessionCommand", CmdMiscellaneous: "MiscellaneousCommand", CmdFlowControl: "FlowControlCommand"},
 		Indication: {IndFNU: "FunctionNotUnderstood", IndOLCConfirm: "OpenLogicalChannelConfirm", IndUserInput: "UserInputIndication"},
 	}
 	if n, ok := names[m.Kind][m.Type]; ok {
@@ -282,6 +285,7 @@ func (a Audio) encode(w *per.Writer) {
 type DataType struct {
 	Null  bool
 	Audio *Audio
+	Video *Video
 }
 
 func decodeDataType(r *per.Reader) (DataType, error) {
@@ -293,6 +297,12 @@ func decodeDataType(r *per.Reader) (DataType, error) {
 	switch idx {
 	case 1:
 		return DataType{Null: true}, nil
+	case 2:
+		v, err := decodeVideo(r)
+		if err != nil {
+			return DataType{}, err
+		}
+		return DataType{Video: &v}, nil
 	case 3:
 		a, err := decodeAudio(r)
 		if err != nil {
@@ -302,16 +312,20 @@ func decodeDataType(r *per.Reader) (DataType, error) {
 	case 0:
 		skipNonStandard(r)
 	}
-	return DataType{}, ErrUnsupported // video, data, encryption
+	return DataType{}, ErrUnsupported // data, encryption
 }
 
 func (d DataType) encode(w *per.Writer) {
-	if d.Audio == nil {
+	switch {
+	case d.Audio != nil:
+		w.Choice(3, 6, true)
+		d.Audio.encode(w)
+	case d.Video != nil:
+		w.Choice(2, 6, true)
+		d.Video.encode(w)
+	default:
 		w.Choice(1, 6, true) // nullData
-		return
 	}
-	w.Choice(3, 6, true)
-	d.Audio.encode(w)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -325,6 +339,8 @@ type ChannelParams struct {
 	DynamicPayloadType  int            // 0 when absent
 	// SilenceSuppression is sent (FALSE) when set, as h323plus does on transmit channels.
 	SilenceSuppression bool
+	// MediaPacketization is the payload format (H.264 packetization mode), when given.
+	MediaPacketization *RTPPayloadType
 }
 
 func decodeChannelParams(r *per.Reader) ChannelParams {
@@ -369,8 +385,14 @@ func decodeChannelParams(r *per.Reader) ChannelParams {
 		p.DynamicPayloadType = int(r.Constrained(96, 127))
 	}
 	if opt[9] {
-		if _, cext := r.Choice(1, true); cext {
-			r.OpenType()
+		if idx, cext := r.Choice(1, true); cext {
+			enc := r.OpenType()
+			if idx == 1 { // rtpPayloadType
+				r.Sub(enc, func(s *per.Reader) {
+					pt := decodeRTPPayloadType(s)
+					p.MediaPacketization = &pt
+				})
+			}
 		}
 	}
 	if ext {
@@ -390,7 +412,7 @@ func (p ChannelParams) encode(w *per.Writer) {
 	w.Bit(p.SilenceSuppression)            // silenceSuppression
 	w.Bit(false)                           // destination
 	w.Bit(p.DynamicPayloadType != 0)       // dynamicRTPPayloadType
-	w.Bit(false)                           // mediaPacketization
+	w.Bit(p.MediaPacketization != nil)     // mediaPacketization
 	w.Constrained(int64(p.SessionID), 0, 255)
 	if p.MediaChannel.IsValid() {
 		encodeTransportAddress(w, p.MediaChannel)
@@ -404,6 +426,9 @@ func (p ChannelParams) encode(w *per.Writer) {
 	}
 	if p.DynamicPayloadType != 0 {
 		w.Constrained(int64(p.DynamicPayloadType), 96, 127)
+	}
+	if p.MediaPacketization != nil {
+		w.ChoiceExt(0, per.Encode(p.MediaPacketization.encode))
 	}
 }
 
@@ -672,20 +697,130 @@ func Determine(local, remote MasterSlaveDetermination) (master, ok bool) {
 // ----------------------------------------------------------------------------------------------
 // Capability sets
 
-// TerminalCapabilitySet. Received sets are only decoded up to their sequence number: that is
-// all an acknowledgement needs.
+// TerminalCapabilitySet. Received sets are decoded up to the first capability table entry we
+// cannot skip (video and data capabilities have no length prefix): endpoints list their audio
+// capabilities first, so what we need is read.
 type TerminalCapabilitySet struct {
 	SeqNum uint8
-	// Audio are the receive audio capabilities we announce (encoding only).
+	// Audio are the receive audio capabilities: those we announce, or those the remote
+	// announced (receiveAudioCapability and receiveAndTransmitAudioCapability), in its order.
 	Audio []Audio
 	// TelephoneEventPT announces RFC 2833 telephone events with this payload type (0: none).
 	TelephoneEventPT int
+	// Video are the receive H.264 capabilities (ours, or the remote's).
+	Video []H264
+	// Packetizations are the payload formats the remote receives (its h2250Capability).
+	Packetizations []RTPPayloadType
+	// Partial reports that decoding stopped before the end of the capability table.
+	Partial bool
+	// Empty reports a set without capability table (H.245's "empty capability set").
+	Empty bool
+}
+
+// H264PacketizationModes reports which H.264 packetization modes the remote said it receives.
+// Endpoints that list none receive mode 1 when they list H.264 at all (H.241 makes it the
+// mandatory one for H.323): known reports whether a list was given.
+func (m *TerminalCapabilitySet) H264PacketizationModes() (mode0, mode1, known bool) {
+	for _, p := range m.Packetizations {
+		switch p.PacketizationMode() {
+		case 0:
+			mode0, known = true, true
+		case 1:
+			mode1, known = true, true
+		}
+	}
+	return mode0, mode1, known
+}
+
+// HasAudio reports whether the remote can receive codec.
+func (m *TerminalCapabilitySet) HasAudio(codec AudioCodec) bool {
+	for _, a := range m.Audio {
+		if a.Codec == codec {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeTCS(r *per.Reader) *TerminalCapabilitySet {
 	r.Bit()
-	r.Preamble(3)
-	return &TerminalCapabilitySet{SeqNum: uint8(r.Constrained(0, 255))}
+	opt := r.Preamble(3)
+	m := &TerminalCapabilitySet{SeqNum: uint8(r.Constrained(0, 255))}
+	r.OID()
+	if r.Err() != nil {
+		m.Partial = true
+		return m
+	}
+	if opt[0] { // multiplexCapability: H.323 sends h2250Capability, an extension alternative
+		idx, ext := r.Choice(4, true)
+		if !ext {
+			m.Partial = true
+			return m
+		}
+		enc := r.OpenType()
+		if idx == 4 {
+			// Its packetization capabilities are useful, but never worth failing the set for.
+			s := per.NewReader(enc)
+			if pts := decodeH2250Capability(s); s.Err() == nil {
+				m.Packetizations = pts
+			}
+		}
+	}
+	if !opt[1] {
+		m.Empty = true
+		return m
+	}
+	n := r.ConstrainedLength(1, 256)
+	for i := 0; i < n && r.Err() == nil; i++ {
+		present := r.Bit()
+		r.Constrained(1, 65535)
+		if !present {
+			continue
+		}
+		idx, ext := r.Choice(12, true)
+		switch {
+		case ext:
+			r.OpenType()
+		case idx == 0:
+			skipNonStandard(r)
+		case idx == 4 || idx == 6: // receive, receiveAndTransmit audio
+			a, err := decodeAudio(r)
+			if err != nil {
+				m.Partial = true
+				return m
+			}
+			m.Audio = append(m.Audio, a)
+		case idx == 5: // transmitAudioCapability
+			if _, err := decodeAudio(r); err != nil {
+				m.Partial = true
+				return m
+			}
+		case idx >= 1 && idx <= 3: // receive, transmit, receiveAndTransmit video
+			v, err := decodeVideo(r)
+			if err != nil {
+				m.Partial = true
+				return m
+			}
+			if v.H264 != nil && idx != 2 {
+				m.Video = append(m.Video, *v.H264)
+			}
+		case idx == 10: // h233EncryptionTransmitCapability
+			r.Boolean()
+		case idx == 11: // h233EncryptionReceiveCapability
+			sext := r.Bit()
+			r.Constrained(0, 255)
+			if sext {
+				r.SkipExtensions()
+			}
+		default: // data
+			m.Partial = true
+			return m
+		}
+	}
+	if r.Err() != nil {
+		m.Partial = true
+	}
+	return m
 }
 
 func encodeMultipoint(w *per.Writer) {
@@ -698,7 +833,9 @@ func encodeMultipoint(w *per.Writer) {
 	w.Bits(0, 6) // six BOOLEANs
 }
 
-func encodeH2250Capability(w *per.Writer) {
+// encodeH2250Capability encodes our H2250Capability; with video, it lists the H.264
+// packetization modes we receive.
+func encodeH2250Capability(w *per.Writer, video bool) {
 	w.Bit(false)
 	w.Constrained(250, 0, 1023) // maximumAudioDelayJitter, ms
 	encodeMultipoint(w)         // receive
@@ -708,12 +845,19 @@ func encodeH2250Capability(w *per.Writer) {
 	w.Boolean(false)
 	w.Boolean(false)
 	w.Boolean(false) // rtcpVideoControlCapability
-	w.Bit(false)     // mediaPacketizationCapability
+	w.Bit(video)     // mediaPacketizationCapability
 	w.Boolean(false)
+	if video {
+		w.Extensions([][]byte{per.Encode(func(w *per.Writer) {
+			w.ConstrainedLength(2, 1, 256)
+			H264Packetization(1, -1).encode(w)
+			H264Packetization(0, -1).encode(w)
+		})})
+	}
 }
 
 func (m *TerminalCapabilitySet) encode(w *per.Writer) {
-	n := len(m.Audio)
+	n := len(m.Audio) + len(m.Video)
 	if m.TelephoneEventPT != 0 {
 		n++
 	}
@@ -723,47 +867,60 @@ func (m *TerminalCapabilitySet) encode(w *per.Writer) {
 	w.Bit(n > 0)
 	w.Constrained(int64(m.SeqNum), 0, 255)
 	w.OID(ProtocolID)
-	w.ChoiceExt(0, per.Encode(encodeH2250Capability)) // h2250Capability
+	w.ChoiceExt(0, per.Encode(func(w *per.Writer) { encodeH2250Capability(w, len(m.Video) > 0) }))
 	if n == 0 {
 		return
 	}
 	w.ConstrainedLength(n, 1, 256)
-	for i, a := range m.Audio {
+	entry := 0
+	var audio, video []int
+	for _, a := range m.Audio {
+		entry++
+		audio = append(audio, entry)
 		w.Bit(true) // capability present
-		w.Constrained(int64(i+1), 1, 65535)
+		w.Constrained(int64(entry), 1, 65535)
 		w.Choice(4, 12, true) // receiveAudioCapability
 		a.encode(w)
 	}
+	te := 0
 	if m.TelephoneEventPT != 0 {
+		entry++
+		te = entry
 		w.Bit(true)
-		w.Constrained(int64(n), 1, 65535)
+		w.Constrained(int64(entry), 1, 65535)
 		w.ChoiceExt(10, per.Encode(func(w *per.Writer) { // receiveRTPAudioTelephonyEventCapability
 			w.Bit(false)
 			w.Constrained(int64(m.TelephoneEventPT), 96, 127)
 			w.OctetString([]byte("0-16"), 0, per.Unbounded) // GeneralString
 		}))
 	}
-	// One descriptor: any one of the audio codecs, together with telephone events.
+	for _, v := range m.Video {
+		entry++
+		video = append(video, entry)
+		w.Bit(true)
+		w.Constrained(int64(entry), 1, 65535)
+		w.Choice(1, 12, true) // receiveVideoCapability
+		v.encode(w)
+	}
+	// One descriptor: any one of the audio codecs, with telephone events, with any one video codec.
+	var sets [][]int
+	for _, set := range [][]int{audio, video} {
+		if len(set) > 0 {
+			sets = append(sets, set)
+		}
+	}
+	if te != 0 {
+		sets = append(sets, []int{te})
+	}
 	w.ConstrainedLength(1, 1, 256)
 	w.Bit(true)
 	w.Constrained(1, 0, 255)
-	sets := 0
-	if len(m.Audio) > 0 {
-		sets++
-	}
-	if m.TelephoneEventPT != 0 {
-		sets++
-	}
-	w.ConstrainedLength(sets, 1, 256)
-	if len(m.Audio) > 0 {
-		w.ConstrainedLength(len(m.Audio), 1, 256)
-		for i := range m.Audio {
-			w.Constrained(int64(i+1), 1, 65535)
+	w.ConstrainedLength(len(sets), 1, 256)
+	for _, set := range sets {
+		w.ConstrainedLength(len(set), 1, 256)
+		for _, e := range set {
+			w.Constrained(int64(e), 1, 65535)
 		}
-	}
-	if m.TelephoneEventPT != 0 {
-		w.ConstrainedLength(1, 1, 256)
-		w.Constrained(int64(n), 1, 65535)
 	}
 }
 
@@ -884,6 +1041,10 @@ func decodeOne(r *per.Reader) (m *Message, complete bool, err error) {
 		case m.Kind == Command && typ == CmdEndSession:
 			m.EndSession = true
 			return m, false, r.Err() // its contents do not matter
+		case m.Kind == Command && typ == CmdMiscellaneous:
+			decodeMiscellaneousCommand(r, m)
+		case m.Kind == Command && typ == CmdFlowControl:
+			decodeFlowControl(r, m)
 		case m.Kind == Indication && typ == IndUserInput:
 			m.UserInput = decodeUserInput(r)
 		default:

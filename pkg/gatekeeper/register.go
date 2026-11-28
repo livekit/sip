@@ -31,7 +31,7 @@ import (
 const keepaliveGrace = 30 * time.Second
 
 // grantTTL is the time to live given to an endpoint that asked for requested seconds (0: none).
-func grantTTL(conf config.GatekeeperConfig, requested uint32, natted bool) int {
+func grantTTL(conf config.GatekeeperConfig, requested uint32, natted, h46018 bool) int {
 	ttl := conf.DefaultTTL
 	if requested > 0 {
 		ttl = int(min(requested, uint32(conf.MaxTTL)))
@@ -39,6 +39,10 @@ func grantTTL(conf config.GatekeeperConfig, requested uint32, natted bool) int {
 	ttl = max(ttl, conf.MinTTL)
 	if natted {
 		ttl = min(ttl, conf.NATMaxTTL)
+		if h46018 {
+			// Its keepalives hold open the NAT binding we announce calls through.
+			ttl = min(ttl, conf.H46018TTL)
+		}
 	}
 	return min(ttl, conf.MaxTTL)
 }

@@ -701,7 +701,8 @@ Losing them is harmless: endpoints register again within one registration period
 
 The registrar can also be an H.323 gatekeeper (H.225.0 RAS). H.323 endpoints register extensions of the same
 domain: an endpoint registering E.164 `1001` becomes extension `1001@crc.daakia.ai`, next to that extension's SIP
-devices. Registered endpoints can also **call rooms with audio** (section 12.8).
+devices. Registered endpoints can also **call rooms with audio** (section 12.8), and **be called** from SIP
+phones, other H.323 endpoints and rooms (section 12.9).
 
 What it does:
 
@@ -718,8 +719,11 @@ What it does:
   verified password token, only the address the endpoint registered from may unregister it.
 - **The same device registering again** (a reboot, a retransmitted RRQ) keeps its identifier and one
   registration. A device moving to another extension frees the old one.
-- **Calls:** see 12.8. LRQ gets LRJ. A SIP endpoint calling an extension that only has H.323 devices gets 480
-  Temporarily Unavailable; extensions with both keep ringing their SIP devices.
+- **H.460.18:** an endpoint announcing H.460.18 in its RRQ (a Poly does: `supportedFeatures {9, 18}`) gets it
+  enabled in the RCF. Behind NAT, its time to live is capped at `h46018_ttl` (default 20 s), so its keepalives
+  hold open the NAT binding we announce calls through (12.9). The log line `H.323 endpoint registered` shows
+  `h46018` and `behindNAT`.
+- **Calls:** see 12.8 and 12.9. LRQ gets LRJ.
 
 Configuration (inside `registrar`, which must be enabled):
 
@@ -736,6 +740,7 @@ registrar:
     min_ttl: 30
     max_ttl: 3600
     nat_max_ttl: 120              # cap when the RRQ comes from another address than the RAS address declared
+    h46018_ttl: 20                # cap for H.460.18 endpoints behind NAT (5 to 30)
     timestamp_window: 5m          # how far an H.235 timestamp may be from our clock
     call_port: 1720               # H.225.0 call signalling (TCP), see 12.8
     disable_calls: false          # true: registration only
@@ -835,8 +840,128 @@ go run ./test/h323client -gk <server>:1719 -e164 1001 -h323id roomA -call my-tes
 It registers, calls, sends a 1 kHz tone as G.711 µ-law, prints the RTP it receives, hangs up, disengages and
 unregisters.
 
-Not supported yet: calls to H.323 endpoints (outbound, extension to extension), video and content, H.460.18/19,
-H.235 media encryption, and Q.931 overlap dialling.
+Video works as for SIP calls (section 12.10). Not supported yet: content (H.239), H.460.19 (media traversal;
+symmetric RTP is used instead), H.235 media encryption, and Q.931 overlap dialling.
+
+### 12.9 Calls to H.323 endpoints
+
+A registered H.323 endpoint rings like a SIP phone. An extension's SIP and H.323 devices ring together, the first
+to answer wins, and the call runs through the room `ext-<caller>` as in 12.1.
+
+**Who can call:**
+
+- **A SIP phone** registered here, dialing the extension (`55555` dials `52798953`).
+- **An H.323 endpoint** registered here, dialing the extension's number. A dialed alias that is not a registered
+  extension (a meeting) goes to the dispatch rules as in 12.8.
+- **A room**, with `CreateSIPParticipant` to the extension through an outbound trunk whose address is our domain
+  (or the VM's IP, an alias):
+
+  ```json
+  {
+    "sip_trunk_id": "<outbound trunk addressed to crc.daakia.ai>",
+    "sip_call_to": "52798953",
+    "room_name": "my-test-room",
+    "participant_identity": "poly",
+    "wait_until_answered": true
+  }
+  ```
+
+  ```bash
+  lk sip participant create participant.json
+  ```
+
+  The SIP service sees that the request URI is one of its own extensions and rings that extension's devices into
+  the requested room itself, instead of sending the INVITE back to itself. With one device, its participant
+  takes the requested identity; with several, each ringing device has its own. With `wait_until_answered`
+  the request returns the device that answered, or the SIP status of the failure: 486
+  (busy or declined), 480 (no answer, unreachable, or extension not registered). Extensions with only SIP
+  devices are called this way too.
+
+**How an endpoint is reached:**
+
+1. **Behind NAT, with H.460.18** (Poly): we send a ServiceControlIndication from UDP 1719 to the address its RAS
+   messages come from, through its NAT binding, retransmitted every 3 s up to three times. The endpoint answers
+   (SCR) and opens a TCP connection to our port 1720, naming the call in a Facility. Our Setup goes on that
+   connection.
+2. **Without H.460.18**: we connect to the call signalling address it registered. An endpoint behind NAT without
+   H.460.18 cannot be reached: its call fails as unavailable (480).
+
+Then:
+
+- **Setup:** to the endpoint's number, from the caller's extension, with the caller's name as display. No Fast
+  Start and no tunnelling; it carries the address of an H.245 listener of ours, which the endpoint connects to
+  (so it works from behind NAT). An endpoint giving its own H.245 address is connected to when that address is
+  reachable; otherwise a Facility `startH245` gives it ours again.
+- **Admission:** the endpoint's ARQ to answer (`answerCall`) gets ACF for calls we placed to it, ARJ otherwise.
+- **Ringing:** Alerting sets the leg's `sip.callStatus` to `ringing`; the caller hears ringing (SIP: 180; H.323:
+  Alerting).
+- **Media:** we open our audio channel once its capabilities are known (G.722, then G.711 µ-law, then A-law,
+  among those it receives) and accept its own; if it opens another codec than ours, ours is reopened with it.
+  Symmetric RTP, as for calls from endpoints.
+- **Keepalive:** an empty TPKT every 19 s on our signalling and H.245 connections.
+- **Failures:** ReleaseComplete causes map to the caller's outcome: 17 (busy) → 486, 18/19 (no answer) → 480,
+  21 (rejected) → 603, 1/3 → 404, anything else → 480. Ringing stops after `ringing_timeout`.
+- **Hang-up** works from either side as in 12.1. We send ReleaseComplete (cause 16) and EndSession; the
+  endpoint's DRQ gets DCF.
+
+The firewall needs nothing new: UDP 1719, TCP 1720, inbound TCP to ephemeral ports (H.245) from endpoints, and
+the RTP range.
+
+**Trying it without endpoints:** `-answer` keeps the test client registered (offering H.460.18) and answers calls
+with a tone; a second client calls it:
+
+```bash
+go run ./test/h323client -gk <server>:1719 -e164 2002 -h323id answerer -answer -duration 30s
+```
+
+```bash
+go run ./test/h323client -gk <server>:1719 -e164 1001 -h323id caller -call 2002 -duration 20s
+```
+
+`-no-h46018` makes the answering client be called directly on the call signalling port it listens on.
+
+**Limits:**
+
+- **One node:** the node that places the call sends the SCI from its own RAS socket. With several SIP nodes, an
+  endpoint behind NAT registered with another node is not reached.
+- **Video** as in 12.10.
+- **Call forwarding** (Facility `callForwarded` / `routeCallToGatekeeper`) from the endpoint is not followed.
+
+### 12.10 H.323 video
+
+H.323 calls get the same video as SIP calls, with the same settings (`video.enabled`, `video.layout`,
+`video.max_bitrate_kbps`, `video.composite.*`, and the `sip.video` feature flag for calls dispatched into rooms):
+
+- **The endpoint's camera** is published into the room as an H.264 track, without transcoding.
+- **Room video to the endpoint** follows `video.layout`: `speaker` forwards the active speaker's H.264 camera
+  without transcoding; `grid` sends the room's composed picture, sized for the endpoint.
+
+Both call directions are covered: an endpoint calling a room, and calls to an endpoint (SIP phone, H.323
+endpoint or room calling its extension).
+
+How it is negotiated (H.245, next to audio, never delaying or failing it):
+
+- **Codec:** H.264 only (H.241). Our capability set says we receive H.264 Baseline or High up to level 4.0, at
+  most `video.max_bitrate_kbps`. Endpoints without H.264 (H.261/H.263 only) stay audio-only.
+- **Our channel** opens once the endpoint's capabilities are known: Constrained Baseline, level 3.1 at most (720p),
+  capped by its level, frame size and bit rate; packetization mode 1, or mode 0 when that is all it receives
+  or it refuses mode 1. Mode-0 endpoints get the composed picture, as for SIP.
+- **Its channel** is accepted when it is H.264. A second video channel (content, H.239) is refused; the call
+  continues with main video.
+- **Keyframes:** a keyframe needed from the endpoint (a new subscriber, packet loss) is asked with an H.245
+  `videoFastUpdatePicture` command (and RTCP PLI). Its fast update commands reach the room's publishers or the
+  grid encoder as keyframe requests.
+- **Bit rate:** a `flowControlCommand` from the endpoint lowers the bit rate the composed picture is encoded at,
+  when it comes before video starts.
+- **Ports:** each call uses two more ports from the RTP range (RTP, and RTCP on the next port), with symmetric
+  RTP for endpoints behind NAT. Nothing else to open.
+
+Log lines to look for: `H.323 video` (what was agreed), `opening our video channel`, `remote video channel
+accepted` or `refused`, then the SIP video lines (`video started`, `forwarding room video to SIP` or `sending
+composed room video to SIP`). `H.323 call without video` means the endpoint offered no H.264, or video is off.
+
+Limits: video agreed more than 10 s after the audio is ignored; content (H.239) is declined; a codec or
+resolution change in the middle of the call (closing and reopening the channel) is not followed.
 
 ---
 

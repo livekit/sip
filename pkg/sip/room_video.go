@@ -155,6 +155,7 @@ type callVideo struct {
 	connected atomic.Bool
 	mu        sync.Mutex
 	release   func()
+	closed    bool // the call ended: video is never connected again
 }
 
 // connect is called when the call's media is connected to the room.
@@ -177,6 +178,14 @@ func (cv *callVideo) try(log logger.Logger, media MediaPort, room RoomInterface,
 	if cv.connected.CompareAndSwap(false, true) {
 		release := connectVideo(log, media, room, infoKeyframe)
 		cv.mu.Lock()
+		if cv.closed {
+			// The call ended while video was being connected.
+			cv.mu.Unlock()
+			if release != nil {
+				release()
+			}
+			return
+		}
 		cv.release = release
 		cv.mu.Unlock()
 	}
@@ -187,6 +196,7 @@ func (cv *callVideo) close() {
 	cv.mu.Lock()
 	release := cv.release
 	cv.release = nil
+	cv.closed = true
 	cv.mu.Unlock()
 	if release != nil {
 		release()

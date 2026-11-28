@@ -257,7 +257,7 @@ func (v *videoPort) start(conf *VideoConfig) error {
 	v.rtcp.Start()
 
 	v.wg.Add(1)
-	go v.readLoop(rtpIn, decrypt, conf.PayloadType, newH264Passthrough(conf.Params.SPropParameterSets))
+	go v.readLoop(rtpIn, decrypt, conf.receivePT(), newH264Passthrough(conf.Params.SPropParameterSets))
 
 	v.log.Infow("video started",
 		"payloadType", conf.PayloadType,

@@ -596,14 +596,12 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		if callee, ok := cm.registrar.ExtensionOf(req.Recipient); ok {
 			if all, err := cm.registrar.LookupAll(ctx, callee); err != nil {
 				log.Warnw("cannot look up extension", err, "extension", callee)
-			} else if bindings := registrar.SIPOnly(all); len(bindings) > 0 {
-				pbx = cm.newPBXCall(log, caller, callee, bindings, req.Source(), string(cc.ID()))
 			} else if len(all) > 0 {
-				// Only H.323 devices are registered: they cannot be called yet.
-				log.Infow("extension has only H.323 devices, which cannot be called yet", "extension", callee, "devices", len(all))
-				cc.RespondAndDrop(sip.StatusTemporarilyUnavailable, "Temporarily Unavailable")
-				rejectInvite(stats.ClientError("h323-only extension"))
-				return psrpc.NewErrorf(psrpc.Unavailable, "extension %s has only H.323 devices", callee)
+				// Its SIP and H.323 devices ring together.
+				src := req.Source()
+				pbx = cm.newPBXCall(log, caller, callee, all, func(b *registrar.Binding) bool {
+					return b.IsSIP() && b.Received == src
+				}, string(cc.ID()))
 			}
 		}
 	}

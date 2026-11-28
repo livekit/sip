@@ -22,6 +22,14 @@
 // 1 kHz tone as G.711 µ-law RTP, reports the RTP it receives, and hangs up after -duration.
 //
 //	go run ./test/h323client -gk gk.example.com:1719 -e164 1001 -call my-test-room -duration 20s
+//
+// With -answer, it stays registered and answers calls to it: announced with H.460.18 (it offers
+// the feature; the gatekeeper asks it to connect to it with a ServiceControlIndication), or
+// placed directly to the call signalling port it listens on. It sends a tone and reports the RTP
+// it receives, and hangs up after -duration.
+//
+//	go run ./test/h323client -gk gk.example.com:1719 -e164 2002 -answer
+//	go run ./test/h323client -gk gk.example.com:1719 -e164 1001 -call 2002
 package main
 
 import (
@@ -33,6 +41,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/livekit/sip/pkg/h323/h225"
@@ -49,11 +58,16 @@ type client struct {
 	sender   string // our identity in H.235 tokens
 	gkID     string
 	verbose  bool
+
+	mu      sync.Mutex
+	waiters map[uint16]chan h225.Message // answers, by sequence number, once a reader runs
 }
 
 var (
 	callAlias    string
 	callDuration time.Duration
+	answerMode   bool
+	noH46018     bool
 )
 
 func main() {
@@ -72,6 +86,8 @@ func main() {
 	)
 	flag.StringVar(&callAlias, "call", "", "once registered, call this alias (a room)")
 	flag.DurationVar(&callDuration, "duration", 20*time.Second, "how long the call lasts")
+	flag.BoolVar(&answerMode, "answer", false, "stay registered and answer calls (H.460.18 or direct)")
+	flag.BoolVar(&noH46018, "no-h46018", false, "with -answer: do not offer H.460.18 (calls come directly)")
 	flag.Parse()
 	if *e164 == "" && *h323id == "" {
 		fmt.Fprintln(os.Stderr, "need -e164 and/or -h323id")
@@ -103,8 +119,21 @@ func run(gk, e164, h323id, password, auth string, ttl uint32, keepalives int, ev
 	}
 	c.sender = h235.AliasString(aliases[len(aliases)-1]) // the name, when there is one
 	ras := []h225.TransportAddress{h225.NewTransportAddress(c.local)}
-	// We have no call signalling listener; declare the usual port on our address.
+	// Without a call signalling listener, declare the usual port on our address.
 	csa := []h225.TransportAddress{h225.NewTransportAddress(netip.AddrPortFrom(c.local.Addr(), 1720))}
+	var features *h225.FeatureSet
+	var callLn net.Listener
+	if answerMode {
+		if callLn, err = net.Listen("tcp", net.JoinHostPort(c.local.Addr().String(), "0")); err != nil {
+			return err
+		}
+		defer callLn.Close()
+		csa = []h225.TransportAddress{h225.NewTransportAddress(callLn.Addr().(*net.TCPAddr).AddrPort())}
+		if !noH46018 {
+			features = &h225.FeatureSet{Supported: []h225.GenericData{{ID: h225.GenericIdentifier{Standard: h225.FeatureH46018}}}}
+		}
+		stay = true
+	}
 	vendor := h225.VendorIdentifier{Vendor: h225.H221NonStandard{CountryCode: 181}, ProductID: []byte("livekit h323client"), VersionID: []byte("1")}
 	fmt.Printf("local RAS address %s\n", c.local)
 
@@ -137,6 +166,7 @@ func run(gk, e164, h323id, password, auth string, ttl uint32, keepalives int, ev
 		GatekeeperID:      c.gkID,
 		EndpointVendor:    vendor,
 		TimeToLive:        ttl,
+		FeatureSet:        features,
 	})
 	if err != nil {
 		return err
@@ -146,6 +176,12 @@ func run(gk, e164, h323id, password, auth string, ttl uint32, keepalives int, ev
 		return fmt.Errorf("registration refused: %s", describe(resp))
 	}
 	id, granted := rcf.EndpointID, rcf.TimeToLive
+	if answerMode {
+		fmt.Printf("   H.460.18 %v; waiting for calls (direct calls on %s)\n", rcf.FeatureSet.Has(h225.FeatureH46018), csa[0])
+		a := &answerer{c: c, endpointID: id, aliases: aliases, vendor: vendor, name: h323id}
+		c.startReader(a.onSCI)
+		go a.serve(callLn)
+	}
 	if callAlias != "" {
 		if err := c.placeCall(id, aliases, vendor); err != nil {
 			fmt.Println("call failed:", err)
@@ -171,6 +207,7 @@ func run(gk, e164, h323id, password, auth string, ttl uint32, keepalives int, ev
 			TimeToLive:     ttl,
 			KeepAlive:      true,
 			EndpointID:     id,
+			FeatureSet:     features,
 		})
 		if err != nil {
 			return err
@@ -198,7 +235,15 @@ func run(gk, e164, h323id, password, auth string, ttl uint32, keepalives int, ev
 // request sends a request with a fresh sequence number and its password token, retransmitting
 // like an endpoint (3 tries, 3 s apart), and returns the answer.
 func (c *client) request(m h225.Message) (h225.Message, error) {
+	c.mu.Lock()
 	c.seq++
+	seq := c.seq
+	var answer chan h225.Message
+	if c.waiters != nil {
+		answer = make(chan h225.Message, 1)
+		c.waiters[seq] = answer
+	}
+	c.mu.Unlock()
 	now := uint32(time.Now().Unix())
 	var tok *h225.CryptoH323Token
 	switch c.auth {
@@ -217,24 +262,24 @@ func (c *client) request(m h225.Message) (h225.Message, error) {
 	}
 	switch r := m.(type) {
 	case *h225.GatekeeperRequest:
-		r.RequestSeqNum = c.seq
+		r.RequestSeqNum = seq
 	case *h225.RegistrationRequest:
-		r.RequestSeqNum = c.seq
+		r.RequestSeqNum = seq
 		if tok != nil {
 			r.CryptoTokens = []h225.CryptoH323Token{*tok}
 		}
 	case *h225.UnregistrationRequest:
-		r.RequestSeqNum = c.seq
+		r.RequestSeqNum = seq
 		if tok != nil {
 			r.CryptoTokens = []h225.CryptoH323Token{*tok}
 		}
 	case *h225.AdmissionRequest:
-		r.RequestSeqNum = c.seq
+		r.RequestSeqNum = seq
 		if tok != nil {
 			r.CryptoTokens = []h225.CryptoH323Token{*tok}
 		}
 	case *h225.DisengageRequest:
-		r.RequestSeqNum = c.seq
+		r.RequestSeqNum = seq
 	}
 	raw, err := h225.Encode(m)
 	if err != nil {
@@ -245,7 +290,7 @@ func (c *client) request(m h225.Message) (h225.Message, error) {
 			return nil, err
 		}
 	}
-	fmt.Printf("-> %s seq=%d %s\n", m.Tag(), c.seq, summary(m))
+	fmt.Printf("-> %s seq=%d %s\n", m.Tag(), seq, summary(m))
 	if c.verbose {
 		fmt.Printf("   %x\n", raw)
 	}
@@ -253,6 +298,16 @@ func (c *client) request(m h225.Message) (h225.Message, error) {
 	for try := 0; try < 3; try++ {
 		if _, err := c.conn.Write(raw); err != nil {
 			return nil, err
+		}
+		if answer != nil {
+			select {
+			case resp := <-answer:
+				fmt.Printf("<- %s\n", describe(resp))
+				return resp, nil
+			case <-time.After(3 * time.Second):
+				fmt.Println("   no answer, retrying")
+				continue
+			}
 		}
 		deadline := time.Now().Add(3 * time.Second)
 		for {
@@ -270,7 +325,7 @@ func (c *client) request(m h225.Message) (h225.Message, error) {
 				fmt.Printf("<- undecodable answer (%v): %x\n", err, buf[:n])
 				continue
 			}
-			if resp.SeqNum() != c.seq {
+			if resp.SeqNum() != seq {
 				continue // a late answer to an earlier try
 			}
 			fmt.Printf("<- %s\n", describe(resp))
@@ -343,7 +398,7 @@ func describe(m h225.Message) string {
 	case *h225.GatekeeperReject:
 		return fmt.Sprintf("GRJ reason=%d", r.Reason)
 	case *h225.RegistrationConfirm:
-		return fmt.Sprintf("RCF endpointID=%s ttl=%d aliases=%v", r.EndpointID, r.TimeToLive, r.TerminalAlias)
+		return fmt.Sprintf("RCF endpointID=%s ttl=%d aliases=%v h46018=%v", r.EndpointID, r.TimeToLive, r.TerminalAlias, r.FeatureSet.Has(h225.FeatureH46018))
 	case *h225.RegistrationReject:
 		name := rrjReasons[r.Reason]
 		if name == "" {

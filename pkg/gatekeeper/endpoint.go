@@ -33,8 +33,14 @@ type Endpoint struct {
 	Aliases    []string `json:"aliases"`
 	CallSignal string   `json:"call_signal"` // first call signalling address it declared
 	RAS        string   `json:"ras"`         // RAS address it declared
-	Source     string   `json:"source"`      // where its RRQ came from
-	Username   string   `json:"username,omitempty"`
+	Source     string   `json:"source"`      // where its last RRQ came from: its RAS address as we see it
+	// H46018 reports that the endpoint uses H.460.18: calls to it are announced with a
+	// ServiceControlIndication to Source, and it opens the call signalling connection to us.
+	H46018 bool `json:"h46018,omitempty"`
+	// NATed reports that the endpoint is behind NAT (its RRQ comes from another address than
+	// the RAS address it declares).
+	NATed    bool   `json:"nated,omitempty"`
+	Username string `json:"username,omitempty"`
 	// Mechanism and Version of the H.235 token it authenticated with ("" when none).
 	Mechanism    string    `json:"mechanism,omitempty"`
 	Version      uint32    `json:"version,omitempty"`

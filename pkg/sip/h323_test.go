@@ -36,6 +36,26 @@ import (
 	"github.com/livekit/sip/pkg/h323/q931"
 )
 
+// fakeDirectory is a gatekeeper where ep1 (extension 1001) is registered, when registered.
+type fakeDirectory struct {
+	registered bool
+	reach      func(ctx context.Context, endpointID string, callID h225.GUID) (net.Conn, error)
+	signal     netip.AddrPort
+}
+
+func (d *fakeDirectory) CallerOf(_ context.Context, _ netip.Addr, _ h225.GUID, endpointID string) (H323Caller, bool) {
+	return H323Caller{EndpointID: endpointID, Extension: "1001"}, d.registered && endpointID == "ep1"
+}
+
+func (d *fakeDirectory) Reach(ctx context.Context, endpointID string, callID h225.GUID) (net.Conn, error) {
+	if d.reach == nil {
+		return nil, net.ErrClosed
+	}
+	return d.reach(ctx, endpointID, callID)
+}
+
+func (d *fakeDirectory) CallSignalAddress() netip.AddrPort { return d.signal }
+
 func TestH323Codecs(t *testing.T) {
 	require.Equal(t, []h245.AudioCodec{h245.G722_64k, h245.G711Ulaw64k, h245.G711Alaw64k}, h323AllowedCodecs(defaultCodecs))
 	local, remote := netip.MustParseAddrPort("10.0.0.1:20000"), netip.MustParseAddrPort("10.0.0.2:3230")
@@ -68,6 +88,7 @@ func (r *recordingRoom) GetInboundAudioWriter() (msdk.PCM16Writer, error) {
 type h323Test struct {
 	h        *testSIPHarness
 	l        *call.Listener
+	dir      *fakeDirectory
 	samples  atomic.Int64
 	mu       sync.Mutex
 	dispatch []*rpc.SIPCall
@@ -75,8 +96,8 @@ type h323Test struct {
 	rooms    chan RoomInterface
 }
 
-func newH323Test(t *testing.T, registered bool) *h323Test {
-	tt := &h323Test{ended: make(chan string, 4), rooms: make(chan RoomInterface, 4)}
+func newH323Test(t *testing.T, registered bool, setup ...func(tt *h323Test)) *h323Test {
+	tt := &h323Test{ended: make(chan string, 4), rooms: make(chan RoomInterface, 8), dir: &fakeDirectory{registered: registered}}
 	tt.h = NewTestSIP(t, TestSIPConfig{
 		GetRoom: func(log logger.Logger, st *RoomStats) RoomInterface {
 			r := &recordingRoom{RoomInterface: newTestRoomWithConfig(log, st, nil), samples: &tt.samples}
@@ -104,11 +125,13 @@ func newH323Test(t *testing.T, registered bool) *h323Test {
 	l, err := call.Listen("127.0.0.1:0", call.Config{DisplayName: "LiveKit", H245Bind: "127.0.0.1", H245Advertise: netip.MustParseAddr("127.0.0.1")}, logger.GetLogger())
 	require.NoError(t, err)
 	tt.l = l
+	for _, fn := range setup {
+		fn(tt)
+	}
 	go func() {
-		_ = tt.h.manager.ServeH323(l, func(ctx context.Context, src netip.Addr, callID h225.GUID, endpointID string) (string, bool) {
-			return "1001", registered && endpointID == "ep1"
-		})
+		_ = tt.h.manager.ServeH323(l, tt.dir)
 	}()
+	require.Eventually(t, func() bool { return tt.h.manager.h323Env() != nil }, time.Second, time.Millisecond)
 	t.Cleanup(func() { _ = l.Close() })
 	return tt
 }

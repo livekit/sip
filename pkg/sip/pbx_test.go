@@ -43,6 +43,10 @@ func TestPBXIdentity(t *testing.T) {
 		"two calls of one extension get distinct identities")
 }
 
+func sipSelf(src string) func(b *registrar.Binding) bool {
+	return func(b *registrar.Binding) bool { return b.IsSIP() && b.Received == src }
+}
+
 func newPBXTestManager(t *testing.T) *callManager {
 	t.Helper()
 	conf := &config.Config{
@@ -59,7 +63,7 @@ func TestPBXDispatch(t *testing.T) {
 	cm := newPBXTestManager(t)
 	caller := registrar.Caller{Extension: "1001", DisplayName: "Room A"}
 	bindings := []*registrar.Binding{{Contact: "sip:1002@192.168.1.20", Received: "203.0.113.20:5060"}}
-	p := cm.newPBXCall(logger.GetLogger(), caller, "1002", bindings, "203.0.113.9:5060", "SCL_callerid1234")
+	p := cm.newPBXCall(logger.GetLogger(), caller, "1002", bindings, sipSelf("203.0.113.9:5060"), "SCL_callerid1234")
 	assert.Equal(t, "ext-1001", p.room, "the caller's room")
 
 	d, err := p.dispatch()
@@ -80,13 +84,21 @@ func TestPBXCallingOwnExtension(t *testing.T) {
 	caller := registrar.Caller{Extension: "1001"}
 	desk := &registrar.Binding{Contact: "sip:1001@192.168.1.9", Received: "203.0.113.9:5060"}
 	phone := &registrar.Binding{Contact: "sip:1001@10.0.0.5", Received: "198.51.100.5:5060"}
-	p := cm.newPBXCall(logger.GetLogger(), caller, "1001", []*registrar.Binding{desk, phone}, "203.0.113.9:5060", "SCL_x")
+	p := cm.newPBXCall(logger.GetLogger(), caller, "1001", []*registrar.Binding{desk, phone}, sipSelf("203.0.113.9:5060"), "SCL_x")
 	assert.Equal(t, []*registrar.Binding{phone}, p.bindings, "the calling device does not ring itself")
+
+	// An H.323 endpoint calling its own extension: its other devices, SIP and H.323, ring.
+	poly := &registrar.Binding{Protocol: registrar.ProtocolH323, DeviceID: "ep1", Received: "203.0.113.9:1719"}
+	other := &registrar.Binding{Protocol: registrar.ProtocolH323, DeviceID: "ep2", Received: "203.0.113.9:1719"}
+	p = cm.newPBXCall(logger.GetLogger(), caller, "1001", []*registrar.Binding{desk, poly, other}, func(b *registrar.Binding) bool {
+		return b.Protocol == registrar.ProtocolH323 && b.DeviceID == "ep1"
+	}, "SCL_y")
+	assert.Equal(t, []*registrar.Binding{desk, other}, p.bindings)
 }
 
 func TestPBXAllLegsFail(t *testing.T) {
 	cm := newPBXTestManager(t)
-	p := cm.newPBXCall(logger.GetLogger(), registrar.Caller{Extension: "1001"}, "1002", nil, "", "SCL_x")
+	p := cm.newPBXCall(logger.GetLogger(), registrar.Caller{Extension: "1001"}, "1002", nil, nil, "SCL_x")
 	a, b := &pbxLeg{cancel: func() {}}, &pbxLeg{cancel: func() {}}
 	p.legs = []*pbxLeg{a, b}
 	p.legFailed(a, 408)
@@ -99,7 +111,7 @@ func TestPBXAllLegsFail(t *testing.T) {
 	assert.Equal(t, sip.StatusBusyHere, <-p.failed)
 
 	// No device left to ring (e.g. calling yourself from your only device): busy.
-	p = cm.newPBXCall(logger.GetLogger(), registrar.Caller{Extension: "1001"}, "1002", nil, "", "SCL_y")
+	p = cm.newPBXCall(logger.GetLogger(), registrar.Caller{Extension: "1001"}, "1002", nil, nil, "SCL_y")
 	p.ring(t.Context(), func() {})
 	assert.Equal(t, sip.StatusBusyHere, <-p.failed)
 }

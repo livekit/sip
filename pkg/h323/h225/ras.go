@@ -53,8 +53,16 @@ const (
 	rasRootAlternatives
 )
 
-// TagRIP is the first extension alternative (requestInProgress).
-const TagRIP = rasRootAlternatives
+// Extension alternatives.
+const (
+	TagRIP  = rasRootAlternatives + iota // requestInProgress
+	TagRAI                               // resourcesAvailableIndicate
+	TagRAC                               // resourcesAvailableConfirm
+	TagIACK                              // infoRequestAck
+	TagINAK                              // infoRequestNak
+	TagSCI                               // serviceControlIndication
+	TagSCR                               // serviceControlResponse
+)
 
 var tagNames = [...]string{
 	"GRQ", "GCF", "GRJ", "RRQ", "RCF", "RRJ", "URQ", "UCF", "URJ", "ARQ", "ACF", "ARJ",
@@ -376,8 +384,8 @@ type RegistrationRequest struct {
 	CryptoTokens []CryptoH323Token
 	KeepAlive    bool
 	EndpointID   string
-	// FeatureSet reports that the endpoint announced H.460 features (not decoded).
-	FeatureSet bool
+	// FeatureSet are the H.460 features the endpoint announced, if any.
+	FeatureSet *FeatureSet
 }
 
 func (*RegistrationRequest) Tag() Tag         { return TagRRQ }
@@ -415,7 +423,7 @@ func decodeRRQ(r *per.Reader) *RegistrationRequest {
 			case 6:
 				m.EndpointID = s.BMPString(1, 128)
 			case 19:
-				m.FeatureSet = true
+				m.FeatureSet = decodeFeatureSet(s)
 			}
 		})
 	}
@@ -423,7 +431,7 @@ func decodeRRQ(r *per.Reader) *RegistrationRequest {
 }
 
 func (m *RegistrationRequest) encode(w *per.Writer) {
-	adds := make([][]byte, 9)
+	adds := make([][]byte, 20)
 	adds[1] = ttlEnc(m.TimeToLive)
 	adds[2] = encodeClearTokens(m.Tokens)
 	adds[3] = encodeCryptoTokens(m.CryptoTokens)
@@ -431,6 +439,7 @@ func (m *RegistrationRequest) encode(w *per.Writer) {
 	adds[6] = bmpEnc(m.EndpointID)
 	adds[7] = boolEnc(false) // willSupplyUUIEs, mandatory
 	adds[8] = boolEnc(false) // maintainConnection, mandatory
+	adds[19] = featureSetEnc(m.FeatureSet)
 	sequence(w, adds, func() {
 		w.Bit(false)
 		w.Bit(len(m.TerminalAlias) > 0)
@@ -461,6 +470,8 @@ type RegistrationConfirm struct {
 	EndpointID        string
 	TimeToLive        uint32
 	CryptoTokens      []CryptoH323Token
+	// FeatureSet are the H.460 features the gatekeeper enables (H.460.18 for NAT traversal).
+	FeatureSet *FeatureSet
 }
 
 func (*RegistrationConfirm) Tag() Tag         { return TagRCF }
@@ -488,6 +499,8 @@ func decodeRCF(r *per.Reader) *RegistrationConfirm {
 				m.TimeToLive = uint32(s.Constrained(1, ub32))
 			case 3:
 				m.CryptoTokens = decodeCryptoTokens(s)
+			case 15:
+				m.FeatureSet = decodeFeatureSet(s)
 			}
 		})
 	}
@@ -495,11 +508,12 @@ func decodeRCF(r *per.Reader) *RegistrationConfirm {
 }
 
 func (m *RegistrationConfirm) encode(w *per.Writer) {
-	adds := make([][]byte, 8)
+	adds := make([][]byte, 16)
 	adds[1] = ttlEnc(m.TimeToLive)
 	adds[3] = encodeCryptoTokens(m.CryptoTokens)
 	adds[5] = boolEnc(false) // willRespondToIRR, mandatory
 	adds[7] = boolEnc(false) // maintainConnection, mandatory
+	adds[15] = featureSetEnc(m.FeatureSet)
 	sequence(w, adds, func() {
 		w.Bit(false)
 		w.Bit(len(m.TerminalAlias) > 0)
@@ -907,6 +921,10 @@ func Encode(m Message) ([]byte, error) {
 		return nil, fmt.Errorf("h225: cannot encode %s", m.Tag())
 	}
 	return per.Encode(func(w *per.Writer) {
+		if m.Tag() >= rasRootAlternatives {
+			w.ChoiceExt(int(m.Tag()-rasRootAlternatives), per.Encode(e.encode))
+			return
+		}
 		w.Choice(int(m.Tag()), int(rasRootAlternatives), true)
 		e.encode(w)
 	}), nil
@@ -925,7 +943,19 @@ func Decode(b []byte) (m Message, err error) {
 	idx, ext := r.Choice(int(rasRootAlternatives), true)
 	tag := Tag(idx)
 	if ext {
-		return &Other{MsgTag: tag}, r.Err()
+		enc := r.OpenType()
+		switch tag {
+		case TagSCI:
+			r.Sub(enc, func(s *per.Reader) { m = decodeSCI(s) })
+		case TagSCR:
+			r.Sub(enc, func(s *per.Reader) { m = decodeSCR(s) })
+		default:
+			m = &Other{MsgTag: tag}
+		}
+		if err := r.Err(); err != nil {
+			return nil, fmt.Errorf("h225: decoding %s: %w", tag, err)
+		}
+		return m, nil
 	}
 	switch tag {
 	case TagGRQ:

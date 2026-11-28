@@ -39,6 +39,7 @@ import (
 
 	"github.com/livekit/sip/pkg/config"
 	siperrors "github.com/livekit/sip/pkg/errors"
+	"github.com/livekit/sip/pkg/registrar"
 	"github.com/livekit/sip/pkg/stats"
 )
 
@@ -378,6 +379,13 @@ func (cm *callManager) createSIPParticipantWith(ctx context.Context, req *rpc.In
 	if err != nil {
 		return nil, err
 	}
+	if opts == nil && cm.registrar != nil {
+		// A room calling an extension of our domain (through a trunk addressed to us): ring its
+		// devices, SIP and H.323, rather than sending the INVITE back to ourselves.
+		if ext, ok := cm.registrar.ExtensionOf(*uri); ok {
+			return cm.callExtensionFromRoom(ctx, log, req, ext, from)
+		}
+	}
 	tid := traceid.FromGUID(req.SipCallId)
 	log = log.WithValues(
 		"callID", req.SipCallId,
@@ -482,6 +490,52 @@ func (cm *callManager) createSIPParticipantWith(ctx context.Context, req *rpc.In
 		call.WaitClose(detachedCtx)
 	}()
 	return info, nil
+}
+
+// callExtensionFromRoom rings a registered extension's devices into the request's room. With
+// WaitUntilAnswered it returns the participant of the device that answered, or the SIP status
+// of the failure (busy, unavailable); otherwise it returns at once.
+func (cm *callManager) callExtensionFromRoom(ctx context.Context, log logger.Logger, req *rpc.InternalCreateSIPParticipantRequest, ext string, from *sip.FromHeader) (*rpc.InternalCreateSIPParticipantResponse, error) {
+	log = log.WithValues("callID", req.SipCallId, "room", req.RoomName, "extension", ext, "direction", "outbound")
+	bindings, err := cm.registrar.LookupAll(ctx, ext)
+	if err != nil {
+		return nil, psrpc.NewError(psrpc.Unavailable, fmt.Errorf("looking up extension: %w", err))
+	}
+	if len(bindings) == 0 {
+		log.Infow("room called an extension that is not registered")
+		return nil, &livekit.SIPStatus{Code: livekit.SIPStatusCode_SIP_STATUS_TEMPORARILY_UNAVAILABLE, Status: "extension not registered"}
+	}
+	caller := registrar.Caller{Extension: from.Address.User, DisplayName: from.DisplayName}
+	if caller.Extension == "" {
+		caller.Extension = "livekit"
+	}
+	p := cm.newPBXRoomCall(log, req, caller, ext, bindings)
+	log.Infow("room calling extension", "devices", len(bindings))
+	p.ring(ctx, nil)
+	resp := &rpc.InternalCreateSIPParticipantResponse{
+		ParticipantIdentity: req.ParticipantIdentity,
+		SipCallId:           req.SipCallId,
+	}
+	if !req.WaitUntilAnswered {
+		return resp, nil
+	}
+	select {
+	case <-p.answered:
+		p.mu.Lock()
+		w := p.winner
+		p.mu.Unlock()
+		if w != nil {
+			pi := w.Participant()
+			resp.ParticipantId, resp.ParticipantIdentity = pi.ID, pi.Identity
+		}
+		return resp, nil
+	case status := <-p.failed:
+		log.Infow("extension did not answer", "status", int(status))
+		return nil, &livekit.SIPStatus{Code: livekit.SIPStatusCode(status), Status: "extension did not answer"}
+	case <-ctx.Done():
+		p.cancel()
+		return nil, psrpc.NewError(psrpc.Canceled, ctx.Err())
+	}
 }
 
 // TODO(alexfish): Move this into manager.go

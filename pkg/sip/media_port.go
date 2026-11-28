@@ -874,6 +874,32 @@ func (p *mediaPort) ConfigureDirect(c *sdp.MediaConfig) error {
 	return p.configure(c, nil)
 }
 
+// DirectVideoPort is a media port whose video is negotiated without SDP (H.323).
+type DirectVideoPort interface {
+	// DirectVideo returns the local video RTP port (RTCP on the next one) and the call's video
+	// options, or false when the call has no video port.
+	DirectVideo() (port int, opts *VideoOptions, ok bool)
+	// ConfigureDirectVideo starts video with an already negotiated configuration.
+	ConfigureDirectVideo(conf *VideoConfig) error
+}
+
+func (p *mediaPort) DirectVideo() (int, *VideoOptions, bool) {
+	if p.video == nil {
+		return 0, nil, false
+	}
+	return p.video.Port(), p.video.Options(), true
+}
+
+func (p *mediaPort) ConfigureDirectVideo(conf *VideoConfig) error {
+	if p.video == nil {
+		return errors.New("no video port")
+	}
+	if conf == nil {
+		return errors.New("no video configuration")
+	}
+	return p.video.start(conf)
+}
+
 func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 	if len(answerData) == 0 {
 		return errors.New("no answer provided")
