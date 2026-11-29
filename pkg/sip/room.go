@@ -229,8 +229,8 @@ func DefaultGetRoomFunc(log logger.Logger, st *RoomStats) RoomInterface {
 	return NewRoom(log, st)
 }
 
-// Optional. Lets the host see and shape the inbound media of one call's room:
-// what the SIP side sends into the room.
+// MediaInterceptor lets the host see and shape the inbound media of one call's
+// room, which is what the SIP side sends into the room. It is optional.
 type MediaInterceptor interface {
 	// Wraps every writer that carries inbound audio to the room.
 	InboundAudio(w msdk.PCM16Writer) msdk.PCM16Writer
@@ -242,8 +242,8 @@ type MediaInterceptor interface {
 	OnClose()
 }
 
-// Called by Room.Connect before it joins. An error fails Connect, and a nil
-// MediaInterceptor leaves the call's media as it is.
+// MediaInterceptorFunc is called by Room.Connect before it joins. An error fails
+// Connect, and a nil MediaInterceptor leaves the call's media as it is.
 type MediaInterceptorFunc func(call CallIdentifier) (MediaInterceptor, error)
 
 // Holds a call's MediaInterceptor and closes it once, whether the room closes before

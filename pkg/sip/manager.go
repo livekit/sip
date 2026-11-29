@@ -113,8 +113,9 @@ func WithGetRoom(fn GetRoomFunc) CallManagerOption {
 	}
 }
 
-// Gives each call's room a MediaInterceptor. A room from a custom GetRoomFunc gets
-// fn in RoomConfig.MediaInterceptor and decides itself whether to call it.
+// WithMediaInterceptor gives each call's room a MediaInterceptor. A room from a
+// custom GetRoomFunc gets fn in RoomConfig.MediaInterceptor and decides itself
+// whether to call it.
 func WithMediaInterceptor(fn MediaInterceptorFunc) CallManagerOption {
 	return func(cm *callManager) {
 		cm.interceptor = fn
