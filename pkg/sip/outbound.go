@@ -285,11 +285,15 @@ func (c *outboundCall) waitClose(ctx context.Context) error {
 
 	statsTicker := time.NewTicker(statsInterval)
 	defer statsTicker.Stop()
+	rtpStatsC, stopRTPStats := rtpStatsTicker(c.cm.conf)
+	defer stopRTPStats()
 	for {
 		select {
 		case <-statsTicker.C:
 			c.stats.Update()
 			c.printStats()
+		case <-rtpStatsC:
+			c.setAttributes(rtpStatsAttributes(c.cm.conf, &c.stats.Port))
 		case <-ticker.C:
 			c.log().Debugw("sending keep-alive")
 			c.state.ForceFlush()
@@ -400,7 +404,8 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 			c.sigTs.Log(log)
 		}()
 
-		c.setStatus(end.Status)
+		// The final statistics go with the last status, before the participant leaves the room.
+		c.setStatusWith(end.Status, rtpStatsAttributes(c.cm.conf, &c.stats.Port))
 		if err := end.Report; err != nil {
 			log.Warnw("Closing outbound call with error", err)
 		} else {
@@ -755,23 +760,28 @@ func (c *outboundCall) setStatus(v CallStatus) {
 	c.setStatusWith(v, nil)
 }
 
-// setStatusWith sets the status and extra attributes in one update.
+// setStatusWith sets the status and extra attributes in one update; a status without an attribute sends only the
+// extra ones.
 func (c *outboundCall) setStatusWith(v CallStatus, extra map[string]string) {
-	attr := v.Attribute()
-	if attr == "" {
-		return
+	attrs := maps.Clone(extra)
+	if attr := v.Attribute(); attr != "" {
+		if attrs == nil {
+			attrs = make(map[string]string, 1)
+		}
+		attrs[livekit.AttrSIPCallStatus] = attr
 	}
-	if c.lkRoom == nil {
+	c.setAttributes(attrs)
+}
+
+// setAttributes updates the given attributes of the SIP participant; others keep their values.
+func (c *outboundCall) setAttributes(attrs map[string]string) {
+	if len(attrs) == 0 || c.lkRoom == nil {
 		return
 	}
 	r := c.lkRoom.Room()
 	if r == nil {
 		return
 	}
-	attrs := map[string]string{
-		livekit.AttrSIPCallStatus: attr,
-	}
-	maps.Copy(attrs, extra)
 	r.LocalParticipant.SetAttributes(attrs)
 }
 

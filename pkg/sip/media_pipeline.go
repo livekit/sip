@@ -224,7 +224,7 @@ func (p *mediaPortPipeline) setupInput(mc *sdp.MediaConfig, audioToRoom msdk.PCM
 	}
 	// Stream stats go before the jitter buffer, so they see the network arrival
 	// order and timing, not the buffer's reordered and paced output.
-	hnd = newRTPStreamStats(hnd, &p.conf.stats.MuxStats)
+	hnd = newRTPStreamStats(hnd, &p.conf.stats.MuxStats).withJitter(mc.Audio.Type, codecInfo.RTPClockRate)
 	hnd = newLatencyRTPEntry(hnd, &inboundLatencyEntry)
 
 	p.muxToRoom.Store(&hnd)
