@@ -16,12 +16,16 @@ package sip
 
 import (
 	"errors"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	msdk "github.com/livekit/media-sdk"
+	"github.com/livekit/media-sdk/rtp"
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/psrpc"
 	lksdk "github.com/livekit/server-sdk-go/v2"
@@ -356,4 +360,110 @@ func TestCallControllerConcurrent(t *testing.T) {
 	}()
 	wg.Wait()
 	c.close()
+}
+
+// dataPublishOptionProbe returns an option that counts how often it is applied.
+// lksdk.DataPublishOption takes an unexported type, so it is built by reflection.
+func dataPublishOptionProbe(applied *atomic.Int32) lksdk.DataPublishOption {
+	return reflect.MakeFunc(reflect.TypeFor[lksdk.DataPublishOption](), func([]reflect.Value) []reflect.Value {
+		applied.Add(1)
+		return nil
+	}).Interface().(lksdk.DataPublishOption)
+}
+
+// applyDataPublishOptions applies opts to fresh options, as PublishDataPacket does.
+func applyDataPublishOptions(opts []lksdk.DataPublishOption) {
+	arg := reflect.New(reflect.TypeFor[lksdk.DataPublishOption]().In(0).Elem())
+	for _, o := range opts {
+		reflect.ValueOf(o).Call([]reflect.Value{arg})
+	}
+}
+
+// requireCallControllerMedia checks, on a live call, that UpdateCall reaches
+// the media the call wired up: the gain on the caller's audio to the room and
+// the options on its inbound digits.
+func requireCallControllerMedia(t *testing.T, st *serviceTest, callID string, room RoomInterface, media MediaPort) {
+	t.Helper()
+	tr, ok := room.(*testRoom)
+	require.True(t, ok, "room should be a *testRoom")
+	port := getMediaPort(t, media)
+	update := func(fn func(CallController) error) {
+		t.Helper()
+		require.NoError(t, st.Manager.UpdateCall(callID, fn))
+	}
+
+	update(func(c CallController) error {
+		enabled, ok := c.TelephoneEvents()
+		require.True(t, ok, "a live call has negotiated SDP")
+		require.True(t, enabled, "the test offer includes telephone-event")
+		return nil
+	})
+
+	// The caller's audio, as the media pipeline writes it.
+	var track *audioCapture
+	require.Eventually(t, func() bool {
+		track = tr.getInboundAudio()
+		return track != nil
+	}, 5*time.Second, 10*time.Millisecond, "call should publish its track")
+	tone := make(msdk.PCM16Sample, port.audioIn.SampleRate()/rtp.DefFramesPerSec)
+	for i := range tone {
+		tone[i] = 1000
+	}
+	write := func() {
+		t.Helper()
+		require.NoError(t, port.audioIn.WriteSample(tone))
+	}
+
+	write()
+	require.Positive(t, track.toneSamples(), "audio reaches the room at the default gain")
+
+	update(func(c CallController) error { return c.SetInboundAudioGain(0) })
+	tones, total := track.toneSamples(), track.totalSamples()
+	write()
+	require.Greater(t, track.totalSamples(), total, "silence still reaches the room")
+	require.Equal(t, tones, track.toneSamples(), "the caller is silenced")
+
+	update(func(c CallController) error { return c.SetInboundAudioGain(1) })
+	write()
+	require.Greater(t, track.toneSamples(), tones, "audio reaches the room again")
+
+	// The options each inbound digit is published with.
+	opts := tr.getInboundDTMFOpts()
+	require.NotNil(t, opts, "call should give its DTMF writer the call's options")
+	require.Empty(t, opts())
+
+	var applied atomic.Int32
+	update(func(c CallController) error {
+		c.SetInboundDTMFOptions([]lksdk.DataPublishOption{dataPublishOptionProbe(&applied)})
+		return nil
+	})
+	applyDataPublishOptions(opts())
+	require.EqualValues(t, 1, applied.Load(), "a digit gets the call's options")
+
+	update(func(c CallController) error {
+		c.SetInboundDTMFOptions(nil)
+		return nil
+	})
+	require.Empty(t, opts())
+}
+
+// requireCallControllerEnded checks that ending a live call runs its OnEnded
+// callbacks and stops UpdateCall.
+func requireCallControllerEnded(t *testing.T, st *serviceTest, callID string, end func()) {
+	t.Helper()
+	ended := make(chan struct{})
+	require.NoError(t, st.Manager.UpdateCall(callID, func(c CallController) error {
+		c.OnEnded(func() { close(ended) })
+		return nil
+	}))
+
+	end()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "OnEnded should run when the call ends")
+	}
+
+	err := st.Manager.UpdateCall(callID, func(CallController) error { return nil })
+	require.True(t, isNotFound(err), "got %v", err)
 }

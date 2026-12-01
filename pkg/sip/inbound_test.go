@@ -1115,3 +1115,14 @@ func TestInboundByeOverInviteConnection(t *testing.T) {
 		require.False(t, inviteConnOpen(ic))
 	})
 }
+
+func TestInboundCallController(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	call, ic := st.CreateInboundCall(t)
+	room, media := lookupCall(t, st, call)
+
+	requireCallControllerMedia(t, st, string(call.remoteTag), room, media)
+	requireCallControllerEnded(t, st, string(call.remoteTag), func() {
+		require.NoError(t, ic.Close())
+	})
+}

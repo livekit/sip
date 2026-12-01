@@ -870,3 +870,17 @@ func TestURITransport(t *testing.T) {
 		})
 	}
 }
+
+func TestOutboundCallController(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	call, _, _ := st.CreateOutboundCall(t)
+	room, media := lookupCall(t, st, call)
+
+	requireCallControllerMedia(t, st, string(call.remoteTag), room, media)
+	// Hang up from the far end: a BYE from our side would wait for an answer
+	// that the test UA never sends.
+	requireCallControllerEnded(t, st, string(call.remoteTag), func() {
+		resp := st.TestUA.TransactionRequest(t, call.NewRequest(sip.BYE), false)
+		require.Equal(t, sip.StatusOK, resp.StatusCode)
+	})
+}

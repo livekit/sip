@@ -2130,11 +2130,12 @@ func TestCancel(t *testing.T) {
 	})
 }
 
-// audioCapture is a msdk.PCM16Writer that counts the non-silent samples
-// written to it.
+// audioCapture is a msdk.PCM16Writer that counts the samples written to it,
+// and how many of them are non-silent.
 type audioCapture struct {
 	rate       int
 	numSamples atomic.Int64
+	total      atomic.Int64
 }
 
 func (w *audioCapture) String() string { return "audioCapture" }
@@ -2149,6 +2150,7 @@ func (w *audioCapture) WriteSample(sample msdk.PCM16Sample) error {
 		}
 	}
 	w.numSamples.Add(n)
+	w.total.Add(int64(len(sample)))
 	return nil
 }
 
@@ -2156,3 +2158,6 @@ func (w *audioCapture) Close() error { return nil }
 
 // toneSamples reports how many non-silent samples have been written so far.
 func (w *audioCapture) toneSamples() int64 { return w.numSamples.Load() }
+
+// totalSamples reports how many samples have been written so far, silent or not.
+func (w *audioCapture) totalSamples() int64 { return w.total.Load() }
