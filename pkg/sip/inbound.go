@@ -1222,6 +1222,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	// no ACK and no media ends, and its handler sees the end.
 	c.state.EmitDialog(c.cc.Dialog())
 
+	c.ctl.setAnswered()
 	c.started.Break()
 
 	if !expectingLateAnswer && !conf.Experimental.InboundWaitACK {

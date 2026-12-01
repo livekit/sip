@@ -921,14 +921,20 @@ func (w *inboundDTMFWriter) WriteSample(sample string) error {
 	if len(tones) == 0 {
 		return fmt.Errorf("invalid DTMF sample %v", sample)
 	}
+	return w.r.SendData(&livekit.SipDTMF{
+		Code:  uint32(code),
+		Digit: sample,
+	}, w.publishOptions()...)
+}
+
+// publishOptions returns the options for a digit that arrives now: reliable,
+// then the call's own.
+func (w *inboundDTMFWriter) publishOptions() []lksdk.DataPublishOption {
 	opts := []lksdk.DataPublishOption{lksdk.WithDataPublishReliable(true)}
 	if fn := w.opts.Load(); fn != nil {
 		opts = append(opts, (*fn)()...)
 	}
-	return w.r.SendData(&livekit.SipDTMF{
-		Code:  uint32(code),
-		Digit: sample,
-	}, opts...)
+	return opts
 }
 
 // roomOverrideLogger converts errors to warnings and ignore debug

@@ -1117,12 +1117,13 @@ func TestInboundByeOverInviteConnection(t *testing.T) {
 }
 
 func TestInboundCallController(t *testing.T) {
-	st := NewServiceTest(t, nil)
+	st, processed := newServiceTestWithProcessor(t)
 	call, ic := st.CreateInboundCall(t)
 	room, media := lookupCall(t, st, call)
 
-	requireCallControllerMedia(t, st, string(call.remoteTag), room, media)
+	requireCallControllerMedia(t, st, string(call.remoteTag), room, media, processed)
 	requireCallControllerEnded(t, st, string(call.remoteTag), func() {
-		require.NoError(t, ic.Close())
+		// Wait for the BYE, so the test UA is idle when cleanup closes it.
+		closeAndExpectBye(t, call, ic)
 	})
 }

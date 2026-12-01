@@ -15,8 +15,6 @@
 package sip
 
 import (
-	"fmt"
-	"math"
 	"sync"
 	"sync/atomic"
 
@@ -30,15 +28,14 @@ type CallController interface {
 	ProjectID() string
 
 	// TelephoneEvents reports whether the call negotiated RFC 4733 telephone
-	// events. ok is false until the call has a negotiated SDP. A renegotiation
-	// can change the answer.
+	// events. ok is false until the call is answered. A renegotiation can
+	// change the answer.
 	TelephoneEvents() (enabled, ok bool)
 
-	// SetInboundAudioGain sets the gain of the caller's audio before any other
-	// processing on its way to the room. 0 writes silence of the same length,
-	// so the track keeps sending frames. The default is 1. A negative or NaN
-	// gain returns an error and leaves the gain as it was.
-	SetInboundAudioGain(gain float32) error
+	// SetInboundAudioMuted mutes or unmutes the caller's audio before any other
+	// processing on its way to the room. Muted audio is silence of the same
+	// length, so the track keeps sending frames.
+	SetInboundAudioMuted(muted bool)
 
 	// SetInboundDTMFOptions sets extra options for each keypad digit the call
 	// publishes to the room.
@@ -93,18 +90,19 @@ type callController struct {
 	// never waits for an UpdateCall.
 	dtmfOpts atomic.Pointer[[]lksdk.DataPublishOption]
 
-	mu      sync.Mutex
-	closed  bool                  // guarded by mu
-	values  map[any]any           // guarded by mu
-	onEnded []func()              // guarded by mu
-	gain    *float32              // guarded by mu; nil means the default of 1
-	gainW   *msdk.PCM16GainWriter // guarded by mu; nil until the room track is wired up
+	mu       sync.Mutex
+	closed   bool                  // guarded by mu
+	answered bool                  // guarded by mu
+	values   map[any]any           // guarded by mu
+	onEnded  []func()              // guarded by mu
+	muted    bool                  // guarded by mu
+	gainW    *msdk.PCM16GainWriter // guarded by mu; nil until the room track is wired up
 }
 
 var _ CallController = (*callControlLocked)(nil)
 
 // callControlLocked is the CallController that UpdateCall hands out, while
-// callControl.mu is held.
+// callController.mu is held.
 type callControlLocked struct {
 	c *callController
 }
@@ -137,18 +135,31 @@ func (c *callController) close() {
 }
 
 // wrapInboundAudio puts a gain writer in front of w, the caller's audio on its
-// way to the room, with the gain last set by SetInboundAudioGain. The gain
-// writer replaces any earlier one.
+// way to the room, muted if SetInboundAudioMuted said so. The gain writer
+// replaces any earlier one.
 func (c *callController) wrapInboundAudio(w msdk.PCM16Writer) msdk.PCM16Writer {
 	g := msdk.NewPCM16GainWriter(w)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.gainW = g
-	if c.gain != nil {
-		// SetInboundAudioGain only stores a gain that SetGain accepts.
-		_ = g.SetGain(*c.gain)
-	}
+	setMuted(g, c.muted)
 	return g
+}
+
+func setMuted(g *msdk.PCM16GainWriter, muted bool) {
+	gain := float32(1)
+	if muted {
+		gain = 0
+	}
+	// SetGain only fails for a negative or NaN gain.
+	_ = g.SetGain(gain)
+}
+
+// setAnswered records that the call is answered.
+func (c *callController) setAnswered() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.answered = true
 }
 
 // inboundDTMFOptions returns the options for a digit that arrives now.
@@ -171,7 +182,7 @@ func (l *callControlLocked) ProjectID() string {
 }
 
 func (l *callControlLocked) TelephoneEvents() (enabled, ok bool) {
-	if l.c.media == nil {
+	if !l.c.answered {
 		return false, false
 	}
 	mp := l.c.media()
@@ -186,19 +197,11 @@ func (l *callControlLocked) TelephoneEvents() (enabled, ok bool) {
 	return d != nil && d.Type != 0, true
 }
 
-func (l *callControlLocked) SetInboundAudioGain(gain float32) error {
-	// Check before storing: a gain stored while there is no gain writer yet is
-	// applied later by wrapInboundAudio, which has no caller to report to.
-	if gain < 0 || math.IsNaN(float64(gain)) {
-		return fmt.Errorf("invalid gain %v: must be >= 0 and not NaN", gain)
-	}
+func (l *callControlLocked) SetInboundAudioMuted(muted bool) {
+	l.c.muted = muted
 	if g := l.c.gainW; g != nil {
-		if err := g.SetGain(gain); err != nil {
-			return err
-		}
+		setMuted(g, muted)
 	}
-	l.c.gain = &gain
-	return nil
 }
 
 func (l *callControlLocked) SetInboundDTMFOptions(opts []lksdk.DataPublishOption) {

@@ -872,11 +872,11 @@ func TestURITransport(t *testing.T) {
 }
 
 func TestOutboundCallController(t *testing.T) {
-	st := NewServiceTest(t, nil)
+	st, processed := newServiceTestWithProcessor(t)
 	call, _, _ := st.CreateOutboundCall(t)
 	room, media := lookupCall(t, st, call)
 
-	requireCallControllerMedia(t, st, string(call.remoteTag), room, media)
+	requireCallControllerMedia(t, st, string(call.remoteTag), room, media, processed)
 	// Hang up from the far end: a BYE from our side would wait for an answer
 	// that the test UA never sends.
 	requireCallControllerEnded(t, st, string(call.remoteTag), func() {

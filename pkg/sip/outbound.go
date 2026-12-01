@@ -506,6 +506,7 @@ func (c *outboundCall) connectSIP(ctx context.Context) error {
 		return res.returnErr
 	}
 	c.connectMedia()
+	c.ctl.setAnswered()
 	c.started.Break()
 	c.lkRoom.Subscribe()
 	c.log().Infow("Outbound SIP call established")

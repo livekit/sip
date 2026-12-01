@@ -16,7 +16,6 @@ package sip
 
 import (
 	"errors"
-	"math"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -149,13 +148,17 @@ func TestValues(t *testing.T) {
 }
 
 func TestTelephoneEvents(t *testing.T) {
+	negotiated := func() MediaPort {
+		return &negotiatedMediaPort{audio: &sdp.AudioConfig{DTMF: &sdp.CodecInfo{Type: 101}}}
+	}
 	cases := []struct {
 		name        string
+		unanswered  bool
 		media       func() MediaPort
 		wantEnabled bool
 		wantOK      bool
 	}{
-		{name: "no media func"},
+		{name: "not answered", unanswered: true, media: negotiated},
 		{name: "media not created", media: func() MediaPort { return nil }},
 		{
 			name:  "not negotiated",
@@ -169,10 +172,8 @@ func TestTelephoneEvents(t *testing.T) {
 			wantOK: true,
 		},
 		{
-			name: "negotiated with telephone-event",
-			media: func() MediaPort {
-				return &negotiatedMediaPort{audio: &sdp.AudioConfig{DTMF: &sdp.CodecInfo{Type: 101}}}
-			},
+			name:        "negotiated with telephone-event",
+			media:       negotiated,
 			wantEnabled: true,
 			wantOK:      true,
 		},
@@ -180,6 +181,9 @@ func TestTelephoneEvents(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := callController{media: tc.media}
+			if !tc.unanswered {
+				c.setAnswered()
+			}
 			update(t, &c, func(cc CallController) {
 				enabled, ok := cc.TelephoneEvents()
 				require.Equal(t, tc.wantEnabled, enabled)
@@ -189,83 +193,50 @@ func TestTelephoneEvents(t *testing.T) {
 	}
 }
 
-func TestInboundAudioGainBeforeWriter(t *testing.T) {
-	var c callController
-	update(t, &c, func(cc CallController) {
-		require.NoError(t, cc.SetInboundAudioGain(0))
+func muted(t *testing.T, c *callController, muted bool) {
+	t.Helper()
+	update(t, c, func(cc CallController) {
+		cc.SetInboundAudioMuted(muted)
 	})
+}
+
+func TestInboundAudioMutedBeforeWriter(t *testing.T) {
+	var c callController
+	muted(t, &c, true)
 
 	dst := &captureWriter{}
 	w := c.wrapInboundAudio(dst)
 	require.NoError(t, w.WriteSample(msdk.PCM16Sample{100, -100, 200}))
-	require.Equal(t, msdk.PCM16Sample{0, 0, 0}, dst.last(), "a gain set before the writer exists applies once it does")
+	require.Equal(t, msdk.PCM16Sample{0, 0, 0}, dst.last(), "muting before the writer exists applies once it does")
 }
 
-func TestInboundAudioGainAfterWriter(t *testing.T) {
+func TestInboundAudioMutedAfterWriter(t *testing.T) {
 	var c callController
 	dst := &captureWriter{}
 	w := c.wrapInboundAudio(dst)
 
 	in := msdk.PCM16Sample{100, -100, 200}
 	require.NoError(t, w.WriteSample(in))
-	require.Equal(t, in, dst.last(), "the default gain is 1")
+	require.Equal(t, in, dst.last(), "audio is not muted by default")
 
-	update(t, &c, func(cc CallController) {
-		require.NoError(t, cc.SetInboundAudioGain(0))
-	})
+	muted(t, &c, true)
 	require.NoError(t, w.WriteSample(in))
 	require.Equal(t, msdk.PCM16Sample{0, 0, 0}, dst.last(), "silence keeps the sample length")
 
-	update(t, &c, func(cc CallController) {
-		require.NoError(t, cc.SetInboundAudioGain(1))
-	})
+	muted(t, &c, false)
 	require.NoError(t, w.WriteSample(in))
 	require.Equal(t, in, dst.last())
 }
 
-func TestInboundAudioGainReplacedWriter(t *testing.T) {
+func TestInboundAudioMutedReplacedWriter(t *testing.T) {
 	var c callController
 	c.wrapInboundAudio(&captureWriter{})
-	update(t, &c, func(cc CallController) {
-		require.NoError(t, cc.SetInboundAudioGain(0))
-	})
+	muted(t, &c, true)
 
 	dst := &captureWriter{}
 	w := c.wrapInboundAudio(dst)
 	require.NoError(t, w.WriteSample(msdk.PCM16Sample{100}))
-	require.Equal(t, msdk.PCM16Sample{0}, dst.last(), "a new writer takes the current gain")
-}
-
-func TestInboundAudioGainInvalid(t *testing.T) {
-	var c callController
-	dst := &captureWriter{}
-	w := c.wrapInboundAudio(dst)
-	update(t, &c, func(cc CallController) {
-		require.NoError(t, cc.SetInboundAudioGain(0))
-		require.Error(t, cc.SetInboundAudioGain(-1))
-	})
-	require.NoError(t, w.WriteSample(msdk.PCM16Sample{100}))
-	require.Equal(t, msdk.PCM16Sample{0}, dst.last(), "an invalid gain leaves the previous one")
-
-	// The stored gain is unchanged too, so a later writer stays silent.
-	dst2 := &captureWriter{}
-	w2 := c.wrapInboundAudio(dst2)
-	require.NoError(t, w2.WriteSample(msdk.PCM16Sample{100}))
-	require.Equal(t, msdk.PCM16Sample{0}, dst2.last())
-}
-
-func TestInboundAudioGainInvalidBeforeWriter(t *testing.T) {
-	var c callController
-	update(t, &c, func(cc CallController) {
-		require.NoError(t, cc.SetInboundAudioGain(0))
-		require.Error(t, cc.SetInboundAudioGain(-1))
-		require.Error(t, cc.SetInboundAudioGain(float32(math.NaN())))
-	})
-
-	dst := &captureWriter{}
-	w := c.wrapInboundAudio(dst)
-	require.NoError(t, w.WriteSample(msdk.PCM16Sample{100}))
-	require.Equal(t, msdk.PCM16Sample{0}, dst.last(), "an invalid gain before the writer exists leaves the previous one")
+	require.Equal(t, msdk.PCM16Sample{0}, dst.last(), "a new writer stays muted")
 }
 
 func TestInboundDTMFOptions(t *testing.T) {
@@ -291,6 +262,38 @@ func TestInboundDTMFOptions(t *testing.T) {
 		cc.SetInboundDTMFOptions([]lksdk.DataPublishOption{})
 	})
 	require.Nil(t, c.inboundDTMFOptions(), "an empty slice clears the options")
+}
+
+func TestInboundDTMFWriterPublishOptions(t *testing.T) {
+	var c callController
+	var w inboundDTMFWriter
+	opts := c.inboundDTMFOptions
+	w.opts.Store(&opts)
+
+	reliable := func(opts []lksdk.DataPublishOption) bool {
+		arg := reflect.New(reflect.TypeFor[lksdk.DataPublishOption]().In(0).Elem())
+		for _, o := range opts {
+			reflect.ValueOf(o).Call([]reflect.Value{arg})
+		}
+		r := arg.Elem().FieldByName("Reliable") // *bool
+		return !r.IsNil() && r.Elem().Bool()
+	}
+	require.Len(t, w.publishOptions(), 1)
+	require.True(t, reliable(w.publishOptions()), "digits are reliable")
+
+	var applied atomic.Int32
+	update(t, &c, func(cc CallController) {
+		cc.SetInboundDTMFOptions([]lksdk.DataPublishOption{dataPublishOptionProbe(&applied)})
+	})
+	got := w.publishOptions()
+	require.Len(t, got, 2, "a digit gets the call's options after reliable")
+	require.True(t, reliable(got))
+	require.EqualValues(t, 1, applied.Load())
+
+	update(t, &c, func(cc CallController) {
+		cc.SetInboundDTMFOptions(nil)
+	})
+	require.Len(t, w.publishOptions(), 1, "each digit reads the call's current options")
 }
 
 func TestOnEnded(t *testing.T) {
@@ -351,12 +354,12 @@ func TestCallControllerConcurrent(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 200; i++ {
-			gain := float32(i % 2)
 			opts := []lksdk.DataPublishOption{lksdk.WithDataPublishReliable(true)}
 			_ = c.update(func(cc CallController) error {
 				cc.SetInboundDTMFOptions(opts)
 				cc.SetValue(struct{}{}, i)
-				return cc.SetInboundAudioGain(gain)
+				cc.SetInboundAudioMuted(i%2 == 0)
+				return nil
 			})
 		}
 	}()
@@ -394,10 +397,30 @@ func applyDataPublishOptions(opts []lksdk.DataPublishOption) {
 	}
 }
 
+type processorTap struct {
+	msdk.WriteCloser[msdk.PCM16Sample]
+	heard *audioCapture
+}
+
+func (p *processorTap) WriteSample(s msdk.PCM16Sample) error {
+	_ = p.heard.WriteSample(s)
+	return p.WriteCloser.WriteSample(s)
+}
+
+func newServiceTestWithProcessor(t *testing.T) (*serviceTest, *audioCapture) {
+	heard := &audioCapture{rate: RoomSampleRate}
+	st := NewServiceTest(t, &serviceTestConfig{
+		MediaProcessor: func(w msdk.WriteCloser[msdk.PCM16Sample]) msdk.WriteCloser[msdk.PCM16Sample] {
+			return &processorTap{WriteCloser: w, heard: heard}
+		},
+	})
+	return st, heard
+}
+
 // requireCallControllerMedia checks, on a live call, that UpdateCall reaches
-// the media the call wired up: the gain on the caller's audio to the room and
-// the options on its inbound digits.
-func requireCallControllerMedia(t *testing.T, st *serviceTest, callID string, room RoomInterface, media MediaPort) {
+// the media the call wired up: muting the caller's audio, before the media
+// processor and the room, and the options on its inbound digits.
+func requireCallControllerMedia(t *testing.T, st *serviceTest, callID string, room RoomInterface, media MediaPort, processed *audioCapture) {
 	t.Helper()
 	tr, ok := room.(*testRoom)
 	require.True(t, ok, "room should be a *testRoom")
@@ -407,19 +430,22 @@ func requireCallControllerMedia(t *testing.T, st *serviceTest, callID string, ro
 		require.NoError(t, st.Manager.UpdateCall(callID, fn))
 	}
 
-	update(func(c CallController) error {
-		enabled, ok := c.TelephoneEvents()
-		require.True(t, ok, "a live call has negotiated SDP")
-		require.True(t, enabled, "the test offer includes telephone-event")
-		return nil
-	})
+	// The call wires up its DTMF writer last, after its audio to the room, and
+	// is answered after both.
+	var enabled bool
+	require.Eventually(t, func() bool {
+		var ok bool
+		update(func(c CallController) error {
+			enabled, ok = c.TelephoneEvents()
+			return nil
+		})
+		return ok && tr.getInboundDTMFOpts() != nil
+	}, 5*time.Second, 10*time.Millisecond, "call should be answered with its media wired up")
+	require.True(t, enabled, "the test offer includes telephone-event")
 
 	// The caller's audio, as the media pipeline writes it.
-	var track *audioCapture
-	require.Eventually(t, func() bool {
-		track = tr.getInboundAudio()
-		return track != nil
-	}, 5*time.Second, 10*time.Millisecond, "call should publish its track")
+	track := tr.getInboundAudio()
+	require.NotNil(t, track, "call should publish its track")
 	tone := make(msdk.PCM16Sample, port.audioIn.SampleRate()/rtp.DefFramesPerSec)
 	for i := range tone {
 		tone[i] = 1000
@@ -430,15 +456,25 @@ func requireCallControllerMedia(t *testing.T, st *serviceTest, callID string, ro
 	}
 
 	write()
-	require.Positive(t, track.toneSamples(), "audio reaches the room at the default gain")
+	require.Positive(t, track.toneSamples(), "audio reaches the room unmuted")
+	require.Positive(t, processed.toneSamples(), "audio reaches the media processor unmuted")
 
-	update(func(c CallController) error { return c.SetInboundAudioGain(0) })
+	update(func(c CallController) error {
+		c.SetInboundAudioMuted(true)
+		return nil
+	})
 	tones, total := track.toneSamples(), track.totalSamples()
+	heardTones, heardTotal := processed.toneSamples(), processed.totalSamples()
 	write()
 	require.Greater(t, track.totalSamples(), total, "silence still reaches the room")
 	require.Equal(t, tones, track.toneSamples(), "the caller is silenced")
+	require.Greater(t, processed.totalSamples(), heardTotal, "silence still reaches the media processor")
+	require.Equal(t, heardTones, processed.toneSamples(), "the media processor never hears a muted caller")
 
-	update(func(c CallController) error { return c.SetInboundAudioGain(1) })
+	update(func(c CallController) error {
+		c.SetInboundAudioMuted(false)
+		return nil
+	})
 	write()
 	require.Greater(t, track.toneSamples(), tones, "audio reaches the room again")
 

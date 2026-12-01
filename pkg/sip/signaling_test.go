@@ -431,6 +431,8 @@ type serviceTestConfig struct {
 	// GetStateHandler overrides where CallState flushes go. Defaults to the
 	// no-op RPC handler.
 	GetStateHandler GetStateHandler
+	// MediaProcessor is the handler's processor for the caller's audio.
+	MediaProcessor msdk.PCM16Processor
 }
 
 // NewServiceTest builds a test harness that fakes a remote SIP peer and liveKit
@@ -506,7 +508,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		WithGetRoom(options.GetRoom),
 	)
 
-	handler := &TestHandler{}
+	handler := &TestHandler{MediaProcessor: options.MediaProcessor}
 
 	err = srv.Start(nil, sconf, nil, manager)
 	require.NoError(t, err)
