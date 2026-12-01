@@ -27,6 +27,7 @@ import (
 
 	"github.com/frostbyte73/core"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
 
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/dtmf"
@@ -254,6 +255,7 @@ type Room struct {
 	stopped        core.Fuse
 	closed         core.Fuse
 	stats          *RoomStats
+	timestampSkip  *TimestampSkip
 }
 
 type ParticipantConfig struct {
@@ -276,6 +278,8 @@ type RoomConfig struct {
 	// frame that goes to the SIP side.
 	OnRoomAudio     RoomAudioFunc
 	PreferredRegion *livekit.RegionInfo
+	// TimestampSkip, if set, is skipped on the participant track. Must be the one given to the media port.
+	TimestampSkip *TimestampSkip
 }
 
 func NewRoom(log logger.Logger, st *RoomStats) *Room {
@@ -396,6 +400,7 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 		Identity: partConf.Identity,
 		Name:     partConf.Name,
 	})
+	r.timestampSkip = rconf.TimestampSkip
 	roomCallback := r.newRoomCallback(conf, rconf)
 
 	if rconf.Token == "" {
@@ -836,11 +841,28 @@ func (r *Room) NewParticipantTrack(sampleRate int) (msdk.WriteCloser[msdk.PCM16S
 	}); err != nil {
 		return nil, err
 	}
-	pw, err := newOpusTrackWriter(msdk.FromSampleWriter[opus.Sample](track, sampleRate, rtp.DefFrameDur, msdk.WithSampleCopy(false)), r.log)
+	sw := &skipSampleWriter{w: track, skip: r.timestampSkip}
+	pw, err := newOpusTrackWriter(msdk.FromSampleWriter[opus.Sample](sw, sampleRate, rtp.DefFrameDur, msdk.WithSampleCopy(false)), r.log)
 	if err != nil {
 		return nil, err
 	}
 	return newMediaWriterCount(pw, &r.stats.PublishedFrames, &r.stats.PublishedSamples), nil
+}
+
+// skipSampleWriter advances the track timestamp by the pending skip before the next frame.
+type skipSampleWriter struct {
+	w    msdk.MediaSampleWriter
+	skip *TimestampSkip
+}
+
+func (w *skipSampleWriter) WriteSample(s media.Sample) error {
+	if d := w.skip.take(); d > 0 {
+		// An empty sample moves the RTP timestamp, but sends no packet and uses no sequence number.
+		if err := w.w.WriteSample(media.Sample{Duration: d}); err != nil {
+			return err
+		}
+	}
+	return w.w.WriteSample(s)
 }
 
 // Opus encodes each write as one packet, so a SIP ptime other than 20 ms is cut into the track's 20 ms frames first.
