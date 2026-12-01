@@ -15,6 +15,8 @@
 package sip
 
 import (
+	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -34,7 +36,8 @@ type CallController interface {
 
 	// SetInboundAudioGain sets the gain of the caller's audio before any other
 	// processing on its way to the room. 0 writes silence of the same length,
-	// so the track keeps sending frames. The default is 1.
+	// so the track keeps sending frames. The default is 1. A negative or NaN
+	// gain returns an error and leaves the gain as it was.
 	SetInboundAudioGain(gain float32) error
 
 	// SetInboundDTMFOptions sets extra options for each keypad digit the call
@@ -142,6 +145,7 @@ func (c *callController) wrapInboundAudio(w msdk.PCM16Writer) msdk.PCM16Writer {
 	defer c.mu.Unlock()
 	c.gainW = g
 	if c.gain != nil {
+		// SetInboundAudioGain only stores a gain that SetGain accepts.
 		_ = g.SetGain(*c.gain)
 	}
 	return g
@@ -183,6 +187,11 @@ func (l *callControlLocked) TelephoneEvents() (enabled, ok bool) {
 }
 
 func (l *callControlLocked) SetInboundAudioGain(gain float32) error {
+	// Check before storing: a gain stored while there is no gain writer yet is
+	// applied later by wrapInboundAudio, which has no caller to report to.
+	if gain < 0 || math.IsNaN(float64(gain)) {
+		return fmt.Errorf("invalid gain %v: must be >= 0 and not NaN", gain)
+	}
 	if g := l.c.gainW; g != nil {
 		if err := g.SetGain(gain); err != nil {
 			return err

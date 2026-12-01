@@ -16,6 +16,7 @@ package sip
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -251,6 +252,20 @@ func TestInboundAudioGainInvalid(t *testing.T) {
 	w2 := c.wrapInboundAudio(dst2)
 	require.NoError(t, w2.WriteSample(msdk.PCM16Sample{100}))
 	require.Equal(t, msdk.PCM16Sample{0}, dst2.last())
+}
+
+func TestInboundAudioGainInvalidBeforeWriter(t *testing.T) {
+	var c callController
+	update(t, &c, func(cc CallController) {
+		require.NoError(t, cc.SetInboundAudioGain(0))
+		require.Error(t, cc.SetInboundAudioGain(-1))
+		require.Error(t, cc.SetInboundAudioGain(float32(math.NaN())))
+	})
+
+	dst := &captureWriter{}
+	w := c.wrapInboundAudio(dst)
+	require.NoError(t, w.WriteSample(msdk.PCM16Sample{100}))
+	require.Equal(t, msdk.PCM16Sample{0}, dst.last(), "an invalid gain before the writer exists leaves the previous one")
 }
 
 func TestInboundDTMFOptions(t *testing.T) {
