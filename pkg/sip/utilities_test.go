@@ -357,8 +357,8 @@ func (r *testRoom) GetInboundAudioWriter() (msdk.PCM16Writer, error) {
 	return r.NewParticipantTrack(RoomSampleRate)
 }
 
-func (r *testRoom) GetInboundDTMFWriter(rate int) msdk.WriteCloser[string] {
-	return r.room.GetInboundDTMFWriter(rate)
+func (r *testRoom) GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOption) msdk.WriteCloser[string] {
+	return r.room.GetInboundDTMFWriter(rate, opts)
 }
 
 // simulateRoomClosed simulates the LiveKit room going away on the server side,
