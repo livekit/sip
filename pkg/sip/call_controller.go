@@ -48,6 +48,10 @@ type CallController interface {
 	// SetValue stores value for key for the life of the call. A nil value
 	// deletes the key.
 	SetValue(key, value any)
+
+	// OnEnded registers fn to be invoked when the call ends. No-op if called
+	// after the call has already ended. fn must not block.
+	OnEnded(fn func())
 }
 
 // UpdateCall runs fn on the live call with the given ID, inbound or outbound,
@@ -86,11 +90,12 @@ type callController struct {
 	// never waits for an UpdateCall.
 	dtmfOpts atomic.Pointer[[]lksdk.DataPublishOption]
 
-	mu     sync.Mutex
-	closed bool                  // guarded by mu
-	values map[any]any           // guarded by mu
-	gain   *float32              // guarded by mu; nil means the default of 1
-	gainW  *msdk.PCM16GainWriter // guarded by mu; nil until the room track is wired up
+	mu      sync.Mutex
+	closed  bool                  // guarded by mu
+	values  map[any]any           // guarded by mu
+	onEnded []func()              // guarded by mu
+	gain    *float32              // guarded by mu; nil means the default of 1
+	gainW   *msdk.PCM16GainWriter // guarded by mu; nil until the room track is wired up
 }
 
 var _ CallController = (*callControlLocked)(nil)
@@ -110,8 +115,8 @@ func (c *callController) update(fn func(CallController) error) error {
 	return fn(&callControlLocked{c: c})
 }
 
-// close stops UpdateCall for the call and tells stored values that the call
-// ended. Only the first close does anything.
+// close stops UpdateCall for the call and calls any previously-registered
+// OnEnded callbacks.
 func (c *callController) close() {
 	c.mu.Lock()
 	if c.closed {
@@ -120,7 +125,12 @@ func (c *callController) close() {
 	}
 	c.closed = true
 	c.values = nil
+	onEnded := c.onEnded
+	c.onEnded = nil
 	c.mu.Unlock()
+	for _, fn := range onEnded {
+		fn()
+	}
 }
 
 // wrapInboundAudio puts a gain writer in front of w, the caller's audio on its
@@ -204,4 +214,11 @@ func (l *callControlLocked) SetValue(key, value any) {
 		l.c.values = make(map[any]any)
 	}
 	l.c.values[key] = value
+}
+
+func (l *callControlLocked) OnEnded(fn func()) {
+	if fn == nil || l.c.closed {
+		return
+	}
+	l.c.onEnded = append(l.c.onEnded, fn)
 }
