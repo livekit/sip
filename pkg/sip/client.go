@@ -135,6 +135,16 @@ func (c *Client) ContactURI(tr Transport) URI {
 	return getContactURI(c.conf, c.sconf.SignalingIP, tr)
 }
 
+// checkOutboundTransport rejects outbound UDP when the UDP listener is disabled.
+// sipgo sends outbound UDP from the listener socket, and the peer sends later
+// requests (like BYE) to the port in our Contact, so neither works without it.
+func (c *Client) checkOutboundTransport(transport string) error {
+	if c.conf.DisableUDPListener && strings.EqualFold(transport, "udp") {
+		return psrpc.NewErrorf(psrpc.FailedPrecondition, "outbound calls over UDP are not possible because disable_udp_listener is set; use TCP or TLS")
+	}
+	return nil
+}
+
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) CreateSIPParticipant(ctx context.Context, req *rpc.InternalCreateSIPParticipantRequest) (*rpc.InternalCreateSIPParticipantResponse, error) {
 	ctx, span := Tracer.Start(ctx, "sip.callManager.CreateSIPParticipant")
@@ -364,6 +374,9 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 	}
 	uri, from, to, err := buildOutboundHeaders(req, defaultHost)
 	if err != nil {
+		return nil, err
+	}
+	if err := cm.cli.checkOutboundTransport(uriTransport(uri)); err != nil {
 		return nil, err
 	}
 	tid := traceid.FromGUID(req.SipCallId)

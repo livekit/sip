@@ -326,11 +326,15 @@ func (s *Server) Start(agent *sipgo.UserAgent, sc *ServiceConfig, tlsConf *tls.C
 		return err
 	}
 	addr := netip.AddrPortFrom(ip, uint16(s.conf.SIPPortListen))
-	if err := s.startUDP(addr); err != nil {
-		return err
+	if !s.conf.DisableUDPListener {
+		if err := s.startUDP(addr); err != nil {
+			return err
+		}
 	}
-	if err := s.startTCP(addr); err != nil {
-		return err
+	if !s.conf.DisableTCPListener {
+		if err := s.startTCP(addr); err != nil {
+			return err
+		}
 	}
 	if tlsConf != nil && s.conf.TLS != nil {
 		tconf := s.conf.TLS

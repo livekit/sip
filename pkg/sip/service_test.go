@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"net"
 	"slices"
 	"strconv"
 	"sync"
@@ -1877,6 +1878,59 @@ func TestService_InboundTelURI(t *testing.T) {
 			require.Equal(t, toURI.Raw(), res.To().Address.Raw())
 			require.Equal(t, fromURI.Scheme, res.From().Address.Scheme)
 			require.Equal(t, fromURI.Raw(), res.From().Address.Raw())
+		})
+	}
+}
+
+func TestService_DisableListeners(t *testing.T) {
+	cases := []struct {
+		name         string
+		disableUDP   bool
+		disableTCP   bool
+		expectUDPUse bool
+		expectTCPUse bool
+	}{
+		{name: "both", disableUDP: true, disableTCP: true},
+		{name: "udp only", disableUDP: true, expectTCPUse: true},
+		{name: "tcp only", disableTCP: true, expectUDPUse: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+			mon, err := stats.NewMonitor(&config.Config{MaxCpuUtilization: 0.9})
+			require.NoError(t, err)
+			log := logger.NewTestLogger(t)
+			conf := &config.Config{
+				SIPPort:            sipPort,
+				SIPPortListen:      sipPort,
+				RTPPort:            rtcconfig.PortRange{Start: testPortRTPMin, End: testPortRTPMax},
+				DisableUDPListener: c.disableUDP,
+				DisableTCPListener: c.disableTCP,
+			}
+			manager, err := NewCallManager("", conf, log, mon, newTestNonces(t), func(projectID string, _ *rpc.SIPCallObservability, _ *livekit.SIPCallInfo) StateHandler {
+				return NewRPCStateHandler(nil)
+			})
+			require.NoError(t, err)
+			s, err := NewService(conf, mon, log, manager)
+			require.NoError(t, err)
+			t.Cleanup(s.Stop)
+			s.SetHandler(&TestHandler{})
+			require.NoError(t, s.Start())
+
+			udp, err := net.ListenUDP("udp", &net.UDPAddr{Port: sipPort})
+			if c.expectUDPUse {
+				require.Error(t, err, "UDP port should be taken by the SIP listener")
+			} else {
+				require.NoError(t, err, "UDP port should be free")
+				_ = udp.Close()
+			}
+			tcp, err := net.ListenTCP("tcp", &net.TCPAddr{Port: sipPort})
+			if c.expectTCPUse {
+				require.Error(t, err, "TCP port should be taken by the SIP listener")
+			} else {
+				require.NoError(t, err, "TCP port should be free")
+				_ = tcp.Close()
+			}
 		})
 	}
 }
