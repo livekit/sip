@@ -155,7 +155,8 @@ type Server struct {
 	sconf        *ServiceConfig
 	interceptors []HandlerInterceptor
 
-	uaOpts []sipgo.UserAgentOption
+	uaOpts        []sipgo.UserAgentOption
+	extraTCPAddrs []netip.AddrPort
 }
 
 type rejectedInviteResponse struct {
@@ -177,6 +178,12 @@ func WithInterceptors(interceptors ...HandlerInterceptor) ServerOption {
 // WithUserAgentOptions adds options to the sipgo user agent built for this server.
 func WithUserAgentOptions(opts ...sipgo.UserAgentOption) ServerOption {
 	return func(s *Server) { s.uaOpts = append(s.uaOpts, opts...) }
+}
+
+// WithExtraTCPAddrs serves SIP on additional TCP listeners, bound to the given
+// addresses.
+func WithExtraTCPAddrs(addrs ...netip.AddrPort) ServerOption {
+	return func(s *Server) { s.extraTCPAddrs = append(s.extraTCPAddrs, addrs...) }
 }
 
 func NewServer(conf *config.Config, log logger.Logger, options ...ServerOption) *Server {
@@ -228,20 +235,24 @@ func (s *Server) startUDP(addr netip.AddrPort) error {
 	return nil
 }
 
-func (s *Server) startTCP(addr netip.AddrPort) error {
+func (s *Server) startTCP(addr netip.AddrPort, extra bool) error {
 	lis, err := net.ListenTCP("tcp", &net.TCPAddr{
 		IP:   addr.Addr().AsSlice(),
 		Port: int(addr.Port()),
 	})
 	if err != nil {
-		return fmt.Errorf("cannot listen on the TCP signaling port %d: %w", s.conf.SIPPortListen, err)
+		return fmt.Errorf("cannot listen on the TCP signaling address %v: %w", addr, err)
 	}
 	s.sipListeners = append(s.sipListeners, lis)
-	s.log.Infow("sip signaling listening on",
-		"local", s.sconf.SignalingIPLocal, "external", s.sconf.SignalingIP,
-		"port", addr.Port(), "announce-port", s.conf.SIPPort,
-		"proto", "tcp",
-	)
+	if extra {
+		s.log.Infow("sip signaling listening on", "addr", addr, "proto", "tcp", "extra", true)
+	} else {
+		s.log.Infow("sip signaling listening on",
+			"local", s.sconf.SignalingIPLocal, "external", s.sconf.SignalingIP,
+			"port", addr.Port(), "announce-port", s.conf.SIPPort,
+			"proto", "tcp",
+		)
+	}
 
 	go func() {
 		if err := s.sipSrv.ServeTCP(lis); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -329,8 +340,13 @@ func (s *Server) Start(agent *sipgo.UserAgent, sc *ServiceConfig, tlsConf *tls.C
 	if err := s.startUDP(addr); err != nil {
 		return err
 	}
-	if err := s.startTCP(addr); err != nil {
+	if err := s.startTCP(addr, false); err != nil {
 		return err
+	}
+	for _, addr := range s.extraTCPAddrs {
+		if err := s.startTCP(addr, true); err != nil {
+			return err
+		}
 	}
 	if tlsConf != nil && s.conf.TLS != nil {
 		tconf := s.conf.TLS

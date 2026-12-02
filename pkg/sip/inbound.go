@@ -856,6 +856,7 @@ type inboundCall struct {
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
 	projectID         string
+	ctl               callController
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -890,6 +891,11 @@ func (cm *callManager) newInboundCall(
 	// we need it created earlier so that the audio mixer is available for pin prompts
 	c.lkRoom = cm.getRoom(c.log(), &c.stats.Room)
 	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctl.media = func() MediaPort {
+		c.mmu.Lock()
+		defer c.mmu.Unlock()
+		return c.media
+	}
 	cm.cmu.Lock()
 	cm.byLocalTag[cc.ID()] = c
 	cm.cmu.Unlock()
@@ -1002,6 +1008,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	if disp.ProjectID != "" {
 		c.appendLogValues("projectID", disp.ProjectID)
 		c.projectID = disp.ProjectID
+		c.ctl.setProjectID(disp.ProjectID)
 	}
 	if disp.TrunkID != "" {
 		c.appendLogValues("sipTrunk", disp.TrunkID)
@@ -1222,6 +1229,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	// no ACK and no media ends, and its handler sees the end.
 	c.state.EmitDialog(c.cc.Dialog())
 
+	c.ctl.setAnswered()
 	c.started.Break()
 
 	if !expectingLateAnswer && !conf.Experimental.InboundWaitACK {
@@ -1634,6 +1642,7 @@ func (c *inboundCall) pinPrompt(ctx context.Context, trunkID string) (disp CallD
 				if disp.ProjectID != "" {
 					c.appendLogValues("projectID", disp.ProjectID)
 					c.projectID = disp.ProjectID
+					c.ctl.setProjectID(disp.ProjectID)
 				}
 				if disp.TrunkID != "" {
 					c.appendLogValues("sipTrunk", disp.TrunkID)
@@ -1711,6 +1720,8 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	if !c.done.CompareAndSwap(false, true) {
 		return
 	}
+	// First, so no UpdateCall changes a call that is ending.
+	c.ctl.close()
 	defer c.mon.StageDurTimer("close")()
 	c.stats.Closed.Store(true)
 	result := Result{
@@ -1992,6 +2003,8 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 	if audioInProcessor := c.cm.handler.GetMediaProcessor(features, featureFlags, string(c.cc.ID()), MediaProcessorOpts{InputSampleRate: RoomSampleRate}); audioInProcessor != nil {
 		inboundAudio = audioInProcessor(inboundAudio)
 	}
+	// Outermost, so the gain applies before any processing.
+	inboundAudio = c.ctl.wrapInboundAudio(inboundAudio)
 	if old := c.media.WriteInboundAudioTo(inboundAudio); old != nil {
 		c.log().Warnw("media port has unexpected inbound audio writer", nil)
 		old.Close()
@@ -2002,7 +2015,7 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 			rate = d.Info.RTPClockRate
 		}
 	}
-	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate)); old != nil {
+	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate, c.ctl.inboundDTMFOptions)); old != nil {
 		old.Close() // Can be pinDTMFWriter
 	}
 	return nil
