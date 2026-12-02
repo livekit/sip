@@ -224,6 +224,12 @@ const (
 type testRoom struct {
 	room *Room
 	cfg  *testRoomConfig
+
+	mu sync.Mutex
+	// inboundAudio receives what the call publishes as its own track.
+	inboundAudio *audioCapture
+	// inboundDTMFOpts is the opts the call passed to GetInboundDTMFWriter.
+	inboundDTMFOpts func() []lksdk.DataPublishOption
 }
 
 var _ RoomInterface = (*testRoom)(nil)
@@ -257,7 +263,7 @@ func newTestRoomWithConfig(log logger.Logger, st *RoomStats, cfg *testRoomConfig
 		outboundDTMF:  msdk.NewWriteCloserSwitch[string](0),
 		subscribe:     atomic.Bool{},
 	}
-	room.inboundDTMF = inboundDTMFWriter{r: room}
+	room.inboundDTMF = inboundDTMFWriter{send: room.SendData}
 
 	// Create mixer
 	var err error
@@ -357,8 +363,11 @@ func (r *testRoom) GetInboundAudioWriter() (msdk.PCM16Writer, error) {
 	return r.NewParticipantTrack(RoomSampleRate)
 }
 
-func (r *testRoom) GetInboundDTMFWriter(rate int) msdk.WriteCloser[string] {
-	return r.room.GetInboundDTMFWriter(rate)
+func (r *testRoom) GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOption) msdk.WriteCloser[string] {
+	r.mu.Lock()
+	r.inboundDTMFOpts = opts
+	r.mu.Unlock()
+	return r.room.GetInboundDTMFWriter(rate, opts)
 }
 
 // simulateRoomClosed simulates the LiveKit room going away on the server side,
@@ -393,8 +402,26 @@ func (r *testRoom) Participant() ParticipantInfo {
 
 func (r *testRoom) NewParticipantTrack(sampleRate int) (msdk.WriteCloser[msdk.PCM16Sample], error) {
 	// For testing, we need to mock NewParticipantTrack since it requires a real LocalParticipant
-	// which we don't have in our mock lksdk.Room. Return a no-op writer.
-	return msdk.NewFuncWriteCloser(RoomSampleRate, func(msdk.PCM16Sample) error { return nil }), nil
+	// which we don't have in our mock lksdk.Room. Return a writer that only counts samples.
+	w := &audioCapture{rate: sampleRate}
+	r.mu.Lock()
+	r.inboundAudio = w
+	r.mu.Unlock()
+	return w, nil
+}
+
+// getInboundAudio returns the call's own track, once it has published one.
+func (r *testRoom) getInboundAudio() *audioCapture {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inboundAudio
+}
+
+// getInboundDTMFOpts returns the opts the call gave its inbound DTMF writer.
+func (r *testRoom) getInboundDTMFOpts() func() []lksdk.DataPublishOption {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inboundDTMFOpts
 }
 
 func (r *testRoom) NewTrack() *mixer.Input {

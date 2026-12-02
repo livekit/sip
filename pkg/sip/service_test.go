@@ -109,6 +109,10 @@ type TestHandler struct {
 	OnSessionEndFunc       func(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
 	// FeatureFlags are returned by the default DispatchCall.
 	FeatureFlags map[string]string
+	// MediaProcessor is returned by GetMediaProcessor.
+	MediaProcessor msdk.PCM16Processor
+	// ProjectID is returned by the default DispatchCall.
+	ProjectID string
 }
 
 func (h TestHandler) GetAuthCredentials(ctx context.Context, call *rpc.SIPCall) (AuthInfo, error) {
@@ -124,7 +128,8 @@ func (h TestHandler) DispatchCall(ctx context.Context, info *CallInfo) CallDispa
 	}
 	identity := fmt.Sprintf("test-participant-%s", info.Call.SipCallId)
 	return CallDispatch{
-		Result: DispatchAccept,
+		Result:    DispatchAccept,
+		ProjectID: h.ProjectID,
 		Room: RoomConfig{
 			RoomName: "test-room",
 			Participant: ParticipantConfig{
@@ -138,7 +143,7 @@ func (h TestHandler) DispatchCall(ctx context.Context, info *CallInfo) CallDispa
 }
 
 func (h TestHandler) GetMediaProcessor(_ []livekit.SIPFeature, _ map[string]string, _ string, _ MediaProcessorOpts) msdk.PCM16Processor {
-	return nil
+	return h.MediaProcessor
 }
 
 func (h TestHandler) RegisterTransferSIPParticipantTopic(sipCallId string) error {

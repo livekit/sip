@@ -92,6 +92,7 @@ type outboundCall struct {
 	lkRoom     RoomInterface
 	lkRoomIn   msdk.PCM16Writer // output to room; OPUS at 48k
 	sipConf    sipOutboundConfig
+	ctl        callController
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -122,6 +123,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		projectID: projectID,
 	}
 	call.stats.Update()
+	call.ctl.setProjectID(projectID)
+	// The media port is set before the call is in the map and never replaced.
+	call.ctl.media = func() MediaPort { return call.media }
 	call.cc = cm.newOutbound(log, id, sipConf.uri, sipConf.to, sipConf.from, contact, call.setAttrsToHeaders)
 	log = log.WithValues("jitterBuf", call.jitterBuf, "sipCallID", call.cc.callID)
 	call.setLog(log)
@@ -392,6 +396,8 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 	done := false
 	c.stopped.Once(func() {
 		done = true
+		// First, so no UpdateCall changes a call that is ending.
+		c.ctl.close()
 		c.stats.Closed.Store(true)
 		log := c.log().WithValues("status", end.Status, "result", string(end.Term.Result), "reason", end.Term.Reason)
 		defer func() {
@@ -500,6 +506,7 @@ func (c *outboundCall) connectSIP(ctx context.Context) error {
 		return res.returnErr
 	}
 	c.connectMedia()
+	c.ctl.setAnswered()
 	c.started.Break()
 	c.lkRoom.Subscribe()
 	c.log().Infow("Outbound SIP call established")
@@ -628,6 +635,8 @@ func (c *outboundCall) connectMedia() {
 	if processor := c.cm.handler.GetMediaProcessor(c.sipConf.enabledFeatures, c.sipConf.featureFlags, string(c.cc.ID()), MediaProcessorOpts{InputSampleRate: RoomSampleRate}); processor != nil {
 		c.lkRoomIn = processor(c.lkRoomIn)
 	}
+	// Outermost, so the gain applies before any processing.
+	c.lkRoomIn = c.ctl.wrapInboundAudio(c.lkRoomIn)
 
 	if old := c.media.WriteInboundAudioTo(c.lkRoomIn); old != nil {
 		old.Close()
@@ -644,7 +653,7 @@ func (c *outboundCall) connectMedia() {
 			rate = d.Info.RTPClockRate
 		}
 	}
-	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate)); old != nil {
+	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate, c.ctl.inboundDTMFOptions)); old != nil {
 		old.Close()
 		c.log().Warnw("media port has unexpected inbound DTMF writer", nil)
 	}
