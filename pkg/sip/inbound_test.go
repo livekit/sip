@@ -1156,3 +1156,38 @@ func TestInboundCallControllerPINProjectID(t *testing.T) {
 	require.Eventually(t, ic.started.IsBroken, 10*time.Second, 10*time.Millisecond)
 	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
 }
+
+// A ringing call has negotiated its SDP, but is not answered: TelephoneEvents
+// must not report it until the 200 OK.
+func TestInboundCallControllerRinging(t *testing.T) {
+	states := &recordingStateHandler{}
+	st := NewServiceTest(t, &serviceTestConfig{
+		GetRoom:         newTestRoomConfig(&testRoomConfig{ringForever: true}),
+		GetStateHandler: states.GetStateHandler(),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tx := sendInvite(t, st)
+	require.Equal(t, sip.StatusCode(100), getResponseOrFailTimeout(t, ctx, tx).StatusCode)
+	res180 := getResponseOrFailTimeout(t, ctx, tx)
+	require.Equal(t, sip.StatusCode(180), res180.StatusCode)
+	callID, ok := res180.To().Params.Get("tag")
+	require.True(t, ok)
+	// The room is joined after the SDP is negotiated, and the call keeps ringing.
+	require.Eventually(t, func() bool {
+		last := states.Last()
+		return last != nil && last.RoomId != ""
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, st.Manager.UpdateCall(callID, func(c CallController) error {
+		require.NotNil(t, c.(*callControlLocked).c.media().NegotiatedAudio(), "the SDP should be negotiated")
+		enabled, ok := c.TelephoneEvents()
+		require.False(t, ok, "a ringing call is not answered")
+		require.False(t, enabled)
+		return nil
+	}))
+
+	require.NoError(t, tx.Cancel())
+	require.Equal(t, sip.StatusCode(487), getFinalResponseOrFail(t, ctx, tx).StatusCode)
+}
