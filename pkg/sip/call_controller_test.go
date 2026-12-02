@@ -16,9 +16,7 @@ package sip
 
 import (
 	"errors"
-	"reflect"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +25,8 @@ import (
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/rtp"
 	"github.com/livekit/media-sdk/sdp"
+	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 	"github.com/livekit/psrpc"
 	lksdk "github.com/livekit/server-sdk-go/v2"
 )
@@ -264,36 +264,45 @@ func TestInboundDTMFOptions(t *testing.T) {
 	require.Nil(t, c.inboundDTMFOptions(), "an empty slice clears the options")
 }
 
-func TestInboundDTMFWriterPublishOptions(t *testing.T) {
-	var c callController
-	var w inboundDTMFWriter
-	opts := c.inboundDTMFOptions
-	w.opts.Store(&opts)
-
-	reliable := func(opts []lksdk.DataPublishOption) bool {
-		arg := reflect.New(reflect.TypeFor[lksdk.DataPublishOption]().In(0).Elem())
-		for _, o := range opts {
-			reflect.ValueOf(o).Call([]reflect.Value{arg})
-		}
-		r := arg.Elem().FieldByName("Reliable") // *bool
-		return !r.IsNil() && r.Elem().Bool()
+// Digits go through the room's DTMF writer to the room, each with the call's
+// options at the time it arrives.
+func TestInboundDTMFDigitsCarryCallOptions(t *testing.T) {
+	r := NewRoom(logger.NewTestLogger(t), &RoomStats{})
+	t.Cleanup(func() { _ = r.Close() })
+	type sent struct {
+		digit string
+		opts  []lksdk.DataPublishOption
 	}
-	require.Len(t, w.publishOptions(), 1)
-	require.True(t, reliable(w.publishOptions()), "digits are reliable")
+	var got []sent
+	r.inboundDTMF.send = func(data lksdk.DataPacket, opts ...lksdk.DataPublishOption) error {
+		d, ok := data.(*livekit.SipDTMF)
+		require.True(t, ok, "a digit is published as SipDTMF, got %T", data)
+		got = append(got, sent{digit: d.Digit, opts: opts})
+		return nil
+	}
 
-	var applied atomic.Int32
+	var c callController
+	w := r.GetInboundDTMFWriter(rtp.DefClockRate, c.inboundDTMFOptions)
+	require.NoError(t, w.WriteSample("1"))
+
 	update(t, &c, func(cc CallController) {
-		cc.SetInboundDTMFOptions([]lksdk.DataPublishOption{dataPublishOptionProbe(&applied)})
+		cc.SetInboundDTMFOptions([]lksdk.DataPublishOption{lksdk.WithDataPublishTopic("call")})
 	})
-	got := w.publishOptions()
-	require.Len(t, got, 2, "a digit gets the call's options after reliable")
-	require.True(t, reliable(got))
-	require.EqualValues(t, 1, applied.Load())
+	require.NoError(t, w.WriteSample("2"))
 
 	update(t, &c, func(cc CallController) {
 		cc.SetInboundDTMFOptions(nil)
 	})
-	require.Len(t, w.publishOptions(), 1, "each digit reads the call's current options")
+	require.NoError(t, w.WriteSample("3"))
+
+	// Each digit has the writer's own option, plus the call's at that time.
+	require.Len(t, got, 3)
+	require.Equal(t, "1", got[0].digit)
+	require.Len(t, got[0].opts, 1, "a digit before the call sets options has none of the call's")
+	require.Equal(t, "2", got[1].digit)
+	require.Len(t, got[1].opts, 2, "a digit gets the call's options")
+	require.Equal(t, "3", got[2].digit)
+	require.Len(t, got[2].opts, 1, "a digit after the call clears its options has none of the call's")
 }
 
 func TestOnEnded(t *testing.T) {
@@ -378,23 +387,6 @@ func TestCallControllerConcurrent(t *testing.T) {
 	}()
 	wg.Wait()
 	c.close()
-}
-
-// dataPublishOptionProbe returns an option that counts how often it is applied.
-// lksdk.DataPublishOption takes an unexported type, so it is built by reflection.
-func dataPublishOptionProbe(applied *atomic.Int32) lksdk.DataPublishOption {
-	return reflect.MakeFunc(reflect.TypeFor[lksdk.DataPublishOption](), func([]reflect.Value) []reflect.Value {
-		applied.Add(1)
-		return nil
-	}).Interface().(lksdk.DataPublishOption)
-}
-
-// applyDataPublishOptions applies opts to fresh options, as PublishDataPacket does.
-func applyDataPublishOptions(opts []lksdk.DataPublishOption) {
-	arg := reflect.New(reflect.TypeFor[lksdk.DataPublishOption]().In(0).Elem())
-	for _, o := range opts {
-		reflect.ValueOf(o).Call([]reflect.Value{arg})
-	}
 }
 
 type processorTap struct {
@@ -483,13 +475,11 @@ func requireCallControllerMedia(t *testing.T, st *serviceTest, callID string, ro
 	require.NotNil(t, opts, "call should give its DTMF writer the call's options")
 	require.Empty(t, opts())
 
-	var applied atomic.Int32
 	update(func(c CallController) error {
-		c.SetInboundDTMFOptions([]lksdk.DataPublishOption{dataPublishOptionProbe(&applied)})
+		c.SetInboundDTMFOptions([]lksdk.DataPublishOption{lksdk.WithDataPublishTopic("call")})
 		return nil
 	})
-	applyDataPublishOptions(opts())
-	require.EqualValues(t, 1, applied.Load(), "a digit gets the call's options")
+	require.Len(t, opts(), 1, "a digit gets the call's options")
 
 	update(func(c CallController) error {
 		c.SetInboundDTMFOptions(nil)

@@ -290,7 +290,7 @@ func NewRoom(log logger.Logger, st *RoomStats) *Room {
 		outboundAudio: msdk.NewWriteCloserSwitch[msdk.PCM16Sample](RoomSampleRate),
 		outboundDTMF:  msdk.NewWriteCloserSwitch[string](0),
 	}
-	r.inboundDTMF = inboundDTMFWriter{r: r}
+	r.inboundDTMF = inboundDTMFWriter{send: r.SendData}
 
 	var err error
 	r.mix, err = mixer.NewMixer(r.outboundAudio, rtp.DefFrameDur, 1, mixer.WithStats(&st.Mixer), mixer.WithOutputChannel())
@@ -896,7 +896,8 @@ func (r *Room) GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOpt
 }
 
 type inboundDTMFWriter struct {
-	r    *Room
+	// send publishes a digit to the room: Room.SendData, or a test's fake.
+	send func(data lksdk.DataPacket, opts ...lksdk.DataPublishOption) error
 	rate atomic.Uint32
 	opts atomic.Pointer[func() []lksdk.DataPublishOption]
 }
@@ -921,7 +922,7 @@ func (w *inboundDTMFWriter) WriteSample(sample string) error {
 	if len(tones) == 0 {
 		return fmt.Errorf("invalid DTMF sample %v", sample)
 	}
-	return w.r.SendData(&livekit.SipDTMF{
+	return w.send(&livekit.SipDTMF{
 		Code:  uint32(code),
 		Digit: sample,
 	}, w.publishOptions()...)

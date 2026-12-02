@@ -263,7 +263,7 @@ func newTestRoomWithConfig(log logger.Logger, st *RoomStats, cfg *testRoomConfig
 		outboundDTMF:  msdk.NewWriteCloserSwitch[string](0),
 		subscribe:     atomic.Bool{},
 	}
-	room.inboundDTMF = inboundDTMFWriter{r: room}
+	room.inboundDTMF = inboundDTMFWriter{send: room.SendData}
 
 	// Create mixer
 	var err error
