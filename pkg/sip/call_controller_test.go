@@ -405,8 +405,22 @@ func newServiceTestWithProcessor(t *testing.T) (*serviceTest, *audioCapture) {
 		MediaProcessor: func(w msdk.WriteCloser[msdk.PCM16Sample]) msdk.WriteCloser[msdk.PCM16Sample] {
 			return &processorTap{WriteCloser: w, heard: heard}
 		},
+		ProjectID: testCallProjectID,
 	})
 	return st, heard
+}
+
+const testCallProjectID = "p_call_controller"
+
+// requireCallControllerProjectID checks the project UpdateCall reports for a live call.
+func requireCallControllerProjectID(t *testing.T, st *serviceTest, callID, want string) {
+	t.Helper()
+	var got string
+	require.NoError(t, st.Manager.UpdateCall(callID, func(c CallController) error {
+		got = c.ProjectID()
+		return nil
+	}))
+	require.Equal(t, want, got, "the call's project")
 }
 
 // requireCallControllerMedia checks, on a live call, that UpdateCall reaches

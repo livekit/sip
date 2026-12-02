@@ -876,6 +876,7 @@ func TestOutboundCallController(t *testing.T) {
 	call, _, _ := st.CreateOutboundCall(t)
 	room, media := lookupCall(t, st, call)
 
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
 	requireCallControllerMedia(t, st, string(call.remoteTag), room, media, processed)
 	// Hang up from the far end: a BYE from our side would wait for an answer
 	// that the test UA never sends.

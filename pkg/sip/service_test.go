@@ -111,6 +111,8 @@ type TestHandler struct {
 	FeatureFlags map[string]string
 	// MediaProcessor is returned by GetMediaProcessor.
 	MediaProcessor msdk.PCM16Processor
+	// ProjectID is returned by the default DispatchCall.
+	ProjectID string
 }
 
 func (h TestHandler) GetAuthCredentials(ctx context.Context, call *rpc.SIPCall) (AuthInfo, error) {
@@ -126,7 +128,8 @@ func (h TestHandler) DispatchCall(ctx context.Context, info *CallInfo) CallDispa
 	}
 	identity := fmt.Sprintf("test-participant-%s", info.Call.SipCallId)
 	return CallDispatch{
-		Result: DispatchAccept,
+		Result:    DispatchAccept,
+		ProjectID: h.ProjectID,
 		Room: RoomConfig{
 			RoomName: "test-room",
 			Participant: ParticipantConfig{

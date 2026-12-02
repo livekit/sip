@@ -421,6 +421,8 @@ type serviceTest struct {
 	Client  *Client      // Processing outbound calls
 	Handler Handler
 	Service *Service
+	// ProjectID is the project of the outbound calls CreateOutboundCall creates.
+	ProjectID string
 
 	mu      sync.RWMutex
 	Pending map[string]chan<- *sipUARequest
@@ -433,6 +435,9 @@ type serviceTestConfig struct {
 	GetStateHandler GetStateHandler
 	// MediaProcessor is the handler's processor for the caller's audio.
 	MediaProcessor msdk.PCM16Processor
+	// ProjectID is the project of inbound calls the handler dispatches by
+	// default, and of outbound calls CreateOutboundCall creates.
+	ProjectID string
 }
 
 // NewServiceTest builds a test harness that fakes a remote SIP peer and liveKit
@@ -508,7 +513,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		WithGetRoom(options.GetRoom),
 	)
 
-	handler := &TestHandler{MediaProcessor: options.MediaProcessor}
+	handler := &TestHandler{MediaProcessor: options.MediaProcessor, ProjectID: options.ProjectID}
 
 	err = srv.Start(nil, sconf, nil, manager)
 	require.NoError(t, err)
@@ -539,6 +544,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		Service: service,
 		Pending: make(map[string]chan<- *sipUARequest),
 	}
+	s.ProjectID = options.ProjectID
 	sink := s.TestUA.RegisterSink("", "INVITE")
 	t.Cleanup(func() {
 		s.TestUA.UnregisterSink("", "INVITE")
@@ -647,6 +653,7 @@ func (st *serviceTest) CreateOutboundCall(t *testing.T, opts ...createCallTestOp
 
 	call := newTestCall(st.TestUA, true)
 	req := call.CreateSipParticipantRequest()
+	req.ProjectId = st.ProjectID
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 

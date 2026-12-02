@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/media-sdk/dtmf"
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -1121,9 +1122,37 @@ func TestInboundCallController(t *testing.T) {
 	call, ic := st.CreateInboundCall(t)
 	room, media := lookupCall(t, st, call)
 
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
 	requireCallControllerMedia(t, st, string(call.remoteTag), room, media, processed)
 	requireCallControllerEnded(t, st, string(call.remoteTag), func() {
 		// Wait for the BYE, so the test UA is idle when cleanup closes it.
 		closeAndExpectBye(t, call, ic)
 	})
+}
+
+// A PIN call takes its project from the dispatch that accepts the PIN.
+func TestInboundCallControllerPINProjectID(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	st.Handler.(*TestHandler).DispatchCallFunc = func(_ context.Context, info *CallInfo) CallDispatch {
+		if info.Pin == "" {
+			return CallDispatch{Result: DispatchRequestPin}
+		}
+		identity := "test-participant-" + info.Call.SipCallId
+		return CallDispatch{
+			Result:    DispatchAccept,
+			ProjectID: testCallProjectID,
+			Room: RoomConfig{
+				RoomName:    "test-room",
+				Participant: ParticipantConfig{Identity: identity, Name: identity},
+			},
+		}
+	}
+	call, ic := st.CreateInboundCall(t) // the 200 OK comes before the PIN prompt
+	requireCallControllerProjectID(t, st, string(call.remoteTag), "")
+
+	for _, d := range []byte{'1', '2', '#'} {
+		ic.dtmf <- dtmf.Event{Digit: d}
+	}
+	require.Eventually(t, ic.started.IsBroken, 10*time.Second, 10*time.Millisecond)
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
 }
