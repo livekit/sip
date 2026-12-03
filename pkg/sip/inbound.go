@@ -849,6 +849,7 @@ type inboundCall struct {
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
 	projectID         string
+	requireSecure     atomic.Bool
 	ctl               callController
 }
 
@@ -1057,6 +1058,11 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		pinPrompt = false
 	case DispatchRequestPin:
 		pinPrompt = true
+	}
+
+	if c.cm.handler.RequireSecure(disp.FeatureFlags) {
+		c.appendLogValues("requireSecure", true)
+		c.requireSecure.Store(true)
 	}
 
 	sdpOffer := req.Body()
