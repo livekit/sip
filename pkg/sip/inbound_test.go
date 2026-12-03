@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/media-sdk/dtmf"
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
@@ -1114,4 +1115,79 @@ func TestInboundByeOverInviteConnection(t *testing.T) {
 		_, ic := st.CreateInboundCall(t)
 		require.False(t, inviteConnOpen(ic))
 	})
+}
+
+func TestInboundCallController(t *testing.T) {
+	st, processed := newServiceTestWithProcessor(t)
+	call, ic := st.CreateInboundCall(t)
+	room, media := lookupCall(t, st, call)
+
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
+	requireCallControllerMedia(t, st, string(call.remoteTag), room, media, processed)
+	requireCallControllerEnded(t, st, string(call.remoteTag), func() {
+		// Wait for the BYE, so the test UA is idle when cleanup closes it.
+		closeAndExpectBye(t, call, ic)
+	})
+}
+
+// A PIN call takes its project from the dispatch that accepts the PIN.
+func TestInboundCallControllerPINProjectID(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	st.Handler.(*TestHandler).DispatchCallFunc = func(_ context.Context, info *CallInfo) CallDispatch {
+		if info.Pin == "" {
+			return CallDispatch{Result: DispatchRequestPin}
+		}
+		identity := "test-participant-" + info.Call.SipCallId
+		return CallDispatch{
+			Result:    DispatchAccept,
+			ProjectID: testCallProjectID,
+			Room: RoomConfig{
+				RoomName:    "test-room",
+				Participant: ParticipantConfig{Identity: identity, Name: identity},
+			},
+		}
+	}
+	call, ic := st.CreateInboundCall(t) // the 200 OK comes before the PIN prompt
+	requireCallControllerProjectID(t, st, string(call.remoteTag), "")
+
+	for _, d := range []byte{'1', '2', '#'} {
+		ic.dtmf <- dtmf.Event{Digit: d}
+	}
+	require.Eventually(t, ic.started.IsBroken, 10*time.Second, 10*time.Millisecond)
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
+}
+
+// A ringing call has negotiated its SDP, but is not answered: TelephoneEvents
+// must not report it until the 200 OK.
+func TestInboundCallControllerRinging(t *testing.T) {
+	states := &recordingStateHandler{}
+	st := NewServiceTest(t, &serviceTestConfig{
+		GetRoom:         newTestRoomConfig(&testRoomConfig{ringForever: true}),
+		GetStateHandler: states.GetStateHandler(),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tx := sendInvite(t, st)
+	require.Equal(t, sip.StatusCode(100), getResponseOrFailTimeout(t, ctx, tx).StatusCode)
+	res180 := getResponseOrFailTimeout(t, ctx, tx)
+	require.Equal(t, sip.StatusCode(180), res180.StatusCode)
+	callID, ok := res180.To().Params.Get("tag")
+	require.True(t, ok)
+	// The room is joined after the SDP is negotiated, and the call keeps ringing.
+	require.Eventually(t, func() bool {
+		last := states.Last()
+		return last != nil && last.RoomId != ""
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, st.Manager.UpdateCall(callID, func(c CallController) error {
+		require.NotNil(t, c.(*callControlLocked).c.media().NegotiatedAudio(), "the SDP should be negotiated")
+		enabled, ok := c.TelephoneEvents()
+		require.False(t, ok, "a ringing call is not answered")
+		require.False(t, enabled)
+		return nil
+	}))
+
+	require.NoError(t, tx.Cancel())
+	require.Equal(t, sip.StatusCode(487), getFinalResponseOrFail(t, ctx, tx).StatusCode)
 }

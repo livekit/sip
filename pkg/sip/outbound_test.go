@@ -923,3 +923,18 @@ func TestOutboundDisableUDPListener(t *testing.T) {
 		require.Equal(t, "TCP", tr.req.Transport())
 	})
 }
+
+func TestOutboundCallController(t *testing.T) {
+	st, processed := newServiceTestWithProcessor(t)
+	call, _, _ := st.CreateOutboundCall(t)
+	room, media := lookupCall(t, st, call)
+
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
+	requireCallControllerMedia(t, st, string(call.remoteTag), room, media, processed)
+	// Hang up from the far end: a BYE from our side would wait for an answer
+	// that the test UA never sends.
+	requireCallControllerEnded(t, st, string(call.remoteTag), func() {
+		resp := st.TestUA.TransactionRequest(t, call.NewRequest(sip.BYE), false)
+		require.Equal(t, sip.StatusOK, resp.StatusCode)
+	})
+}
