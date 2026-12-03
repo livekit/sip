@@ -199,10 +199,11 @@ func DispatchCall(ctx context.Context, psrpcClient rpc.IOInfoSIPClient, log logg
 		}
 	case rpc.SIPDispatchResult_REQUEST_PIN:
 		return sip.CallDispatch{
-			ProjectID:   resp.ProjectId,
-			Result:      sip.DispatchRequestPin,
-			TrunkID:     resp.SipTrunkId,
-			MediaConfig: resp.Media,
+			ProjectID:    resp.ProjectId,
+			Result:       sip.DispatchRequestPin,
+			TrunkID:      resp.SipTrunkId,
+			FeatureFlags: resp.FeatureFlags,
+			MediaConfig:  resp.Media,
 		}
 	case rpc.SIPDispatchResult_REJECT:
 		return sip.CallDispatch{
