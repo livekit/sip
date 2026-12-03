@@ -150,6 +150,58 @@ func (cm *callManager) getActiveCall(tag LocalTag) *outboundCall {
 	return cm.activeCalls[tag]
 }
 
+// verifySecureURIs ensures that the request URI and any Route header URIs all
+// use TLS. Returns nil if all URIs use TLS and a non-nil error otherwise.
+func verifySecureURIs(uri *sip.Uri, headers map[string]string) error {
+	for k, v := range headers {
+		if !strings.EqualFold(k, "Route") {
+			continue
+		}
+		routes, err := parseRouteURIs(v)
+		if err != nil {
+			return err
+		}
+		for _, route := range routes {
+			if err := verifySecureURI(route); err != nil {
+				return fmt.Errorf("route: %w", err)
+			}
+		}
+	}
+	if err := verifySecureURI(uri); err != nil {
+		return fmt.Errorf("request URI: %w", err)
+	}
+	return nil
+}
+
+func verifySecureURI(hop *sip.Uri) error {
+	if tr := uriTransport(hop); tr != "tls" {
+		return fmt.Errorf("secure calls must use TLS, got %q in %q", tr, hop.String())
+	}
+	if _, err := netip.ParseAddr(strings.Trim(hop.Host, "[]")); err == nil {
+		return fmt.Errorf("secure calls must use a hostname, not an IP address: %q", hop.Host)
+	}
+	return nil
+}
+
+func parseRouteURIs(routeHeaderValue string) ([]*sip.Uri, error) {
+	hdrs, err := esip.HeadersParser(esip.DefaultHeadersParser()).ParseHeader(nil, []byte("Route: "+routeHeaderValue))
+	if err != nil {
+		return nil, fmt.Errorf("invalid Route header %q: %w", routeHeaderValue, err)
+	}
+	out := make([]*sip.Uri, 0, len(hdrs))
+	for _, h := range hdrs {
+		r, ok := h.(*esip.RouteHeader)
+		if !ok {
+			return nil, fmt.Errorf("invalid Route header %q", routeHeaderValue)
+		}
+		out = append(out, &r.Address)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("empty Route header")
+	}
+	return out, nil
+}
+
 func setUriTransport(p *sip.Uri, tr livekit.SIPTransport) {
 	if tr != livekit.SIPTransport_SIP_TRANSPORT_AUTO {
 		p.UriParams.Add("transport", tr.Name())
@@ -359,23 +411,29 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 	if req.SipTrunkId != "" {
 		log = log.WithValues("sipTrunk", req.SipTrunkId)
 	}
-	requireSecure := cm.handler.RequireSecure(req.FeatureFlags)
-	if requireSecure {
-		log = log.WithValues("requireSecure", true)
-	}
 	mconf, err := newMediaConfig(req.Media, cm.conf.MediaTimeout)
 	if err != nil {
 		return nil, err
-	}
-	if requireSecure && mconf.Encryption != sdp.EncryptionRequire {
-		log.Warnw("Rejecting outbound call, secure calls must require media encryption", nil,
-			"mediaEncryption", req.Media.GetEncryption().String())
-		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must require media encryption")
 	}
 	uri, from, to, err := buildOutboundHeaders(req, defaultHost)
 	if err != nil {
 		return nil, err
 	}
+	requireSecure := cm.handler.RequireSecure(req.FeatureFlags)
+	if requireSecure {
+		log = log.WithValues("requireSecure", true)
+		if mconf.Encryption != sdp.EncryptionRequire {
+			log.Warnw("Rejecting outbound call, secure calls must require media encryption", nil,
+				"mediaEncryption", req.Media.GetEncryption().String())
+			return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must require media encryption")
+		}
+
+		if err := verifySecureURIs(uri, req.Headers); err != nil {
+			log.Warnw("Rejecting outbound call, secure calls must use TLS hostnames for every hop", err)
+			return nil, psrpc.NewError(psrpc.FailedPrecondition, err)
+		}
+	}
+
 	tid := traceid.FromGUID(req.SipCallId)
 	log = log.WithValues(
 		"callID", req.SipCallId,

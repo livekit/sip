@@ -142,7 +142,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		info.ParticipantAttributes[AttrSIPCallIDFull] = sipCallID
 	})
 	state.EmitSignalingEvent(SignalingEvent{Type: EventCallRequested, Time: now})
-	if sipConf.featureFlags[outboundRouteHeadersFeatureFlag] == "true" {
+	if sipConf.requireSecure || sipConf.featureFlags[outboundRouteHeadersFeatureFlag] == "true" {
 		call.cc.routeHeaders = conf.OutboundRouteHeaders
 	}
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
@@ -864,6 +864,17 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.sigTs.AcceptTime = time.Now()
+	if c.sipConf.requireSecure {
+		if resp := c.cc.inviteResponse(); !c.cm.handler.IsSecure(resp) {
+			err := errors.New("secure calls must get their answer over a secure connection")
+			c.log().Warnw("Ending outbound call, insecure signaling", err, "transport", resp.Transport())
+			// ACK so the BYE that closing the call sends ends the dialog.
+			if ackErr := c.cc.AckInviteOK(ctx); ackErr != nil {
+				c.log().Infow("SIP accept failed", "error", ackErr)
+			}
+			return insecureSignalingError{err}
+		}
+	}
 	c.mon.SDPSize(len(sdpResp), false, true)
 	c.log().Debugw("SDP answer", "sdp", string(sdpResp))
 
@@ -1101,6 +1112,13 @@ func (c *sipOutbound) OwnSDP() []byte {
 	out := make([]byte, len(body))
 	copy(out, body)
 	return out
+}
+
+// inviteResponse returns the 200 OK to the INVITE, or nil.
+func (c *sipOutbound) inviteResponse() *sip.Response {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.inviteOk
 }
 
 func (c *sipOutbound) RemoteHeaders() Headers {

@@ -500,6 +500,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	// TODO(alexfish): Reply with an error if the new sequence number is
 	// strictly less than the existing one.
 	if oc != nil && oc.cc.InviteCSeq() < newCSeq {
+		if oc.sipConf.requireSecure {
+			if !cm.handler.IsSecure(req) {
+				oc.log().Warnw("rejecting reinvite, secure calls must use TLS", nil, "transport", req.Transport(), "cseq", newCSeq)
+				cc.RejectAsKeepAlive(sip.StatusForbidden, "Secure Transport Required")
+				return nil
+			}
+		}
 		localSDP, err := oc.media.GetLocalSDP()
 		if err != nil || len(localSDP) == 0 {
 			oc.log().Warnw("outbound call does not have an SDP", err)
