@@ -137,6 +137,14 @@ type Config struct {
 	// Setting it to true makes SIP server silently drop INVITE requests if it gets a negative Auth or Dispatch response.
 	// Doing so hides our SIP endpoint from (a low effort) port scanners.
 	HideInboundPort bool `yaml:"hide_inbound_port"`
+	// DisableUDPListener stops SIP from listening for UDP on sip_port_listen.
+	// Outbound UDP requests are sent from that socket, so outbound calls over UDP
+	// (or AUTO, which uses UDP) are rejected while it is set.
+	DisableUDPListener bool `yaml:"disable_udp_listener"`
+	// DisableTCPListener stops SIP from listening for TCP on sip_port_listen.
+	// Outbound TCP calls open their own connections and keep working, but a peer
+	// that sends a mid-call request on a new connection to our Contact can't reach us.
+	DisableTCPListener bool `yaml:"disable_tcp_listener"`
 	// DisableRejectedInviteCache turns off the per-server cache that replays
 	// a final INVITE rejection (keyed by Call-ID + From-tag) for retries
 	// reusing the same identifiers.

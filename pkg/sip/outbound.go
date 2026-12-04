@@ -1383,6 +1383,10 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 	for _, route := range c.routeHeaders {
 		req.PrependHeader(sip.NewHeader("Route", route))
 	}
+	// A Route header can change the transport, so check the final request too.
+	if err := c.cli.checkOutboundTransport(req.Transport()); err != nil {
+		return nil, nil, err
+	}
 
 	cseq := requestCSeq(req)
 	tx, err := c.cli.sipCli.TransactionRequest(req)
