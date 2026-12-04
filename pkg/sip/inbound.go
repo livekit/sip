@@ -473,6 +473,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			cc.RejectAsKeepAlive(statusRequestPending, "Request Pending")
 			return nil
 		}
+		if existing.requireSecure.Load() {
+			if !cm.handler.IsSecure(req) {
+				existing.log().Warnw("rejecting reinvite, secure calls must use TLS", nil, "transport", req.Transport(), "cseq", cc.InviteCSeq())
+				cc.RejectAsKeepAlive(sip.StatusForbidden, "Secure Transport Required")
+				return nil
+			}
+		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
 		if err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
 			cc.RejectReinvite(log, "failed to update inbound call SDP", err)
@@ -1063,6 +1070,12 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	if c.cm.handler.RequireSecure(disp.FeatureFlags) {
 		c.appendLogValues("requireSecure", true)
 		c.requireSecure.Store(true)
+		if !c.cm.handler.IsSecure(req) {
+			c.log().Warnw("Rejecting inbound call, secure calls must use TLS", nil, "transport", req.Transport())
+			c.cc.RespondAndDrop(sip.StatusForbidden, "Secure Transport Required")
+			c.closeWithTerm(ctx, stats.ClientError("insecure-transport"))
+			return psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must use TLS")
+		}
 		// Re-INVITEs need no check of their own: once the media port requires
 		// encryption, it rejects any offer without SRTP.
 		if mconf.Encryption != sdp.EncryptionRequire {
@@ -1311,6 +1324,13 @@ func (c *inboundCall) acceptCallAndWaitForMedia(ctx context.Context, disp CallDi
 		if ack == nil {
 			c.log().Errorw("ack not found", nil)
 			return false, nil, fmt.Errorf("ack not found")
+		}
+		if c.requireSecure.Load() {
+			if !c.cm.handler.IsSecure(ack) {
+				c.log().Warnw("Ending inbound call, secure calls must use TLS", nil, "transport", ack.Transport())
+				c.closeWithTerm(ctx, stats.ClientError("insecure-transport"))
+				return false, nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must use TLS")
+			}
 		}
 
 		// The offer should now be here.

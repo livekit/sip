@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -108,6 +109,7 @@ type TestHandler struct {
 	OnInboundInfoFunc      func(log logger.Logger, call *rpc.SIPCall, headers Headers)
 	OnSessionEndFunc       func(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
 	RequireSecureFunc      func(featureFlags map[string]string) bool
+	IsSecureFunc           func(msg sip.Message) bool
 	// FeatureFlags are returned by the default DispatchCall.
 	FeatureFlags map[string]string
 	// MediaProcessor is returned by GetMediaProcessor.
@@ -160,6 +162,13 @@ func (h TestHandler) OnInboundInfo(log logger.Logger, call *rpc.SIPCall, headers
 	if h.OnInboundInfoFunc != nil {
 		h.OnInboundInfoFunc(log, call, headers)
 	}
+}
+
+func (h TestHandler) IsSecure(msg sip.Message) bool {
+	if h.IsSecureFunc != nil {
+		return h.IsSecureFunc(msg)
+	}
+	return strings.EqualFold(msg.Transport(), string(TransportTLS))
 }
 
 func (h TestHandler) RequireSecure(featureFlags map[string]string) bool {

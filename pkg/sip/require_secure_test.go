@@ -16,11 +16,14 @@ package sip
 
 import (
 	"context"
+	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/livekit/media-sdk/dtmf"
+	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
@@ -37,6 +40,8 @@ func requireSecureHandler(st *serviceTest, enc livekit.SIPMediaEncryption) {
 	h.RequireSecureFunc = func(flags map[string]string) bool {
 		return flags[testRequireSecureFlag] == "true"
 	}
+	// The test client sends over UDP; report TLS, as a proxy in front would.
+	h.IsSecureFunc = func(sip.Message) bool { return true }
 	h.DispatchCallFunc = func(ctx context.Context, info *CallInfo) CallDispatch {
 		disp := TestHandler{}.DispatchCall(ctx, info)
 		disp.FeatureFlags = map[string]string{testRequireSecureFlag: "true"}
@@ -167,6 +172,7 @@ func pinDispatch(st *serviceTest, enc livekit.SIPMediaEncryption, first bool) {
 	h.RequireSecureFunc = func(flags map[string]string) bool {
 		return flags[testRequireSecureFlag] == "true"
 	}
+	h.IsSecureFunc = func(sip.Message) bool { return true }
 	secure := map[string]string{testRequireSecureFlag: "true"}
 	h.DispatchCallFunc = func(ctx context.Context, info *CallInfo) CallDispatch {
 		if info.Pin == "" {
@@ -209,4 +215,116 @@ func TestInboundRequireSecureOnlyAfterPin(t *testing.T) {
 	expectBye(t, byes, 200, "OK")
 	requireNoInboundCalls(t, st)
 	require.False(t, ic.started.IsBroken(), "the call must not join the room")
+}
+
+func setupIsSecure(st *serviceTest) *atomic.Bool {
+	var secure atomic.Bool
+	st.Handler.(*TestHandler).IsSecureFunc = func(sip.Message) bool { return secure.Load() }
+	return &secure
+}
+
+// srtpOffer returns an SDP offer that requires SRTP.
+func srtpOffer(t *testing.T, st *serviceTest) []byte {
+	t.Helper()
+	offer, err := sdp.NewOfferWith(defaultCodecs, st.TestUA.localAddr.Addr(), 0xB0B, sdp.EncryptionRequire)
+	require.NoError(t, err)
+	data, err := offer.SDP.Marshal()
+	require.NoError(t, err)
+	return data
+}
+
+// A secure inbound call is rejected if its INVITE isn't secure.
+func TestInboundRequireSecureRejectsInsecureTransport(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	requireSecureHandler(st, livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_REQUIRE)
+	setupIsSecure(st)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	res := getFinalResponseOrFail(t, ctx, sendInvite(t, st))
+	require.Equal(t, sip.StatusForbidden, res.StatusCode)
+	require.Equal(t, "Secure Transport Required", res.Reason)
+	require.Empty(t, res.Body(), "the rejection must not carry an answer")
+	requireNoInboundCalls(t, st)
+}
+
+// A re-INVITE that isn't seucre  is rejected, and the secure call stays up.
+func TestInboundRequireSecureRejectsInsecureReinvite(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	requireSecureHandler(st, livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_REQUIRE)
+	secure := setupIsSecure(st)
+	secure.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	offer := srtpOffer(t, st)
+	call := newTestCall(st.TestUA, false)
+	req, _, err := call.Invite(offer)
+	require.NoError(t, err)
+	call.SetLocalSDP(offer)
+	res := st.TestUA.TransactionRequest(t, req, true)
+	require.Equal(t, sip.StatusOK, res.StatusCode, "a secure call over TLS with SRTP should be answered")
+	remoteTag, ok := res.To().Params.Get("tag")
+	require.True(t, ok)
+	call.SetRemoteTag(LocalTag(remoteTag))
+	call.SetRemoteSDP(res.Body())
+	call.SetRouteSet(res, true)
+	st.Manager.cmu.RLock()
+	ic := st.Manager.byLocalTag[call.remoteTag]
+	st.Manager.cmu.RUnlock()
+	require.NotNil(t, ic)
+	require.True(t, ic.requireSecure.Load())
+	t.Cleanup(func() { closeAndExpectBye(t, call, ic) })
+
+	secure.Store(false)
+	reinvite, _, err := call.Invite(offer)
+	require.NoError(t, err)
+	tx, err := st.TestUA.Client.TransactionRequest(reinvite)
+	require.NoError(t, err)
+	t.Cleanup(tx.Terminate)
+	res = getFinalResponseOrFail(t, ctx, tx)
+	require.Equal(t, sip.StatusForbidden, res.StatusCode)
+	require.Equal(t, "Secure Transport Required", res.Reason)
+	require.False(t, ic.done.Load(), "the call should stay up")
+}
+
+// With late offer, the answer comes in the ACK. A secure call ends if that ACK
+// isn't secure.
+func TestInboundRequireSecureLateOfferAck(t *testing.T) {
+	for _, tlsAck := range []bool{true, false} {
+		t.Run(map[bool]string{true: "TLS", false: "plain"}[tlsAck], func(t *testing.T) {
+			st := NewServiceTest(t, nil)
+			requireSecureHandler(st, livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_REQUIRE)
+			h := st.Handler.(*TestHandler)
+			dispatch := h.DispatchCallFunc
+			h.DispatchCallFunc = func(ctx context.Context, info *CallInfo) CallDispatch {
+				disp := dispatch(ctx, info)
+				disp.FeatureFlags[lateOfferFeatureFlag] = "true"
+				return disp
+			}
+			secure := setupIsSecure(st)
+			secure.Store(true)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			c := inviteWithoutOffer(t, st)
+			c.expectOffer(t, ctx)
+			require.True(t, c.ic.requireSecure.Load())
+			callerRTP := netip.MustParseAddrPort("127.0.0.1:2827")
+			ans, _, err := c.offer.Answer(callerRTP.Addr(), int(callerRTP.Port()), sdp.EncryptionRequire)
+			require.NoError(t, err)
+			body, err := ans.SDP.Marshal()
+			require.NoError(t, err)
+
+			secure.Store(tlsAck)
+			c.ack(t, body)
+			if tlsAck {
+				c.expectActive(t, callerRTP)
+				c.hangup(t)
+				return
+			}
+			c.expectBye(t, ctx)
+			c.expectClosedWithoutMedia(t)
+		})
+	}
 }
