@@ -110,6 +110,7 @@ type TestHandler struct {
 	OnSessionEndFunc       func(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
 	RequireSecureFunc      func(featureFlags map[string]string) bool
 	IsSecureFunc           func(msg sip.Message) bool
+	SecureRequestFunc      func(req *sip.Request)
 	// FeatureFlags are returned by the default DispatchCall.
 	FeatureFlags map[string]string
 	// MediaProcessor is returned by GetMediaProcessor.
@@ -169,6 +170,12 @@ func (h TestHandler) IsSecure(msg sip.Message) bool {
 		return h.IsSecureFunc(msg)
 	}
 	return strings.EqualFold(msg.Transport(), string(TransportTLS))
+}
+
+func (h TestHandler) SecureRequest(req *sip.Request) {
+	if h.SecureRequestFunc != nil {
+		h.SecureRequestFunc(req)
+	}
 }
 
 func (h TestHandler) RequireSecure(featureFlags map[string]string) bool {

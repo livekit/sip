@@ -267,6 +267,8 @@ func (s *Service) RequireSecure(_ map[string]string) bool {
 	return false
 }
 
+func (s *Service) SecureRequest(_ *lksipgo.Request) {}
+
 func (s *Service) OnSessionEnd(ctx context.Context, callIdentifier *sip.CallIdentifier, state *sip.CallState, reason string) {
 	s.log.Infow("SIP call ended", "callID", callIdentifier.CallID, "reason", reason)
 }

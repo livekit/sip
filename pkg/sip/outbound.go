@@ -145,6 +145,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 	if sipConf.requireSecure || sipConf.featureFlags[outboundRouteHeadersFeatureFlag] == "true" {
 		call.cc.routeHeaders = conf.OutboundRouteHeaders
 	}
+	if sipConf.requireSecure {
+		call.cc.secureRequest = cm.handler.SecureRequest
+	}
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
 
 	call.mon = cm.mon.NewCall(stats.Outbound, sipConf.from.Address.Host, sipConf.to.Address.Host)
@@ -1001,16 +1004,17 @@ func (cm *callManager) newOutbound(log logger.Logger, id LocalTag, uri *sip.Uri,
 }
 
 type sipOutbound struct {
-	log          logger.Logger
-	cli          *Client
-	closing      *core.Fuse
-	id           LocalTag
-	uri          *sip.Uri
-	from         *sip.FromHeader
-	to           *sip.ToHeader
-	contact      *sip.ContactHeader
-	routeHeaders []string
-	preferSRV    bool
+	log           logger.Logger
+	cli           *Client
+	closing       *core.Fuse
+	id            LocalTag
+	uri           *sip.Uri
+	from          *sip.FromHeader
+	to            *sip.ToHeader
+	contact       *sip.ContactHeader
+	routeHeaders  []string
+	preferSRV     bool
+	secureRequest func(req *sip.Request)
 
 	mu         sync.RWMutex
 	tag        RemoteTag
@@ -1400,6 +1404,9 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 
 	for _, route := range c.routeHeaders {
 		req.PrependHeader(sip.NewHeader("Route", route))
+	}
+	if c.secureRequest != nil {
+		c.secureRequest(req)
 	}
 
 	cseq := requestCSeq(req)

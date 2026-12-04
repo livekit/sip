@@ -149,6 +149,9 @@ type Handler interface {
 	// IsSecure reports whether msg was received over a secure channel.
 	IsSecure(msg sip.Message) bool
 
+	// SecureRequest indicates that the given request must be sent over a secure channel.
+	SecureRequest(req *sip.Request)
+
 	OnSessionEnd(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
 }
 

@@ -543,3 +543,53 @@ func TestInboundRequireSecureLateOfferAck(t *testing.T) {
 		})
 	}
 }
+
+const testSecureMarker = "X-Test-Secure"
+
+func newMarkingSecureTestSIP(t *testing.T) *testSIPHarness {
+	return NewTestSIP(t, TestSIPConfig{Handler: &TestHandler{
+		RequireSecureFunc: func(flags map[string]string) bool {
+			return flags[testRequireSecureFlag] == "true"
+		},
+		IsSecureFunc: func(sip.Message) bool { return true },
+		SecureRequestFunc: func(req *sip.Request) {
+			req.AppendHeader(sip.NewHeader(testSecureMarker, "1"))
+		},
+	}})
+}
+
+func isMarkedSecure(req *sip.Request) bool {
+	return req.GetHeader(testSecureMarker) != nil
+}
+
+// The INVITE of a secure outbound call is marked, including its retry after
+// an auth challenge. Other calls' INVITEs are not.
+func TestOutboundRequireSecureMarksInvite(t *testing.T) {
+	t.Run("secure", func(t *testing.T) {
+		h := newMarkingSecureTestSIP(t)
+		req := secureOutboundRequest()
+		req.Username, req.Password = "user", "pass"
+		go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
+
+		tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+		require.Equal(t, sip.INVITE, tr.req.Method)
+		require.True(t, isMarkedSecure(tr.req), "the INVITE should be marked")
+		respond(t, tr, sip.StatusProxyAuthRequired, sip.NewHeader("Proxy-Authenticate", `Digest realm="example", nonce="abc"`))
+
+		retry := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+		require.Equal(t, sip.INVITE, retry.req.Method)
+		require.NotNil(t, retry.req.GetHeader("Proxy-Authorization"), "the retry should answer the challenge")
+		require.True(t, isMarkedSecure(retry.req), "the INVITE retried after the challenge should be marked")
+		respond(t, retry, sip.StatusServiceUnavailable)
+	})
+	t.Run("not secure", func(t *testing.T) {
+		h := newMarkingSecureTestSIP(t)
+		req := MinimalCreateSIPParticipantRequest()
+		go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
+
+		tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+		require.Equal(t, sip.INVITE, tr.req.Method)
+		require.False(t, isMarkedSecure(tr.req), "only secure calls should be marked")
+		respond(t, tr, sip.StatusServiceUnavailable)
+	})
+}
