@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/stretchr/testify/require"
 
 	msdk "github.com/livekit/media-sdk"
@@ -373,6 +374,31 @@ func TestOpusTrackWriterSends20msFrames(t *testing.T) {
 		require.Equal(t, RoomSampleRate/rtp.DefFramesPerSec, len(out)-before)
 	}
 }
+
+// A pending skip goes out once, as an empty sample ahead of the next frame.
+func TestSkipSampleWriter(t *testing.T) {
+	var (
+		skip TimestampSkip
+		got  []media.Sample
+	)
+	w := &skipSampleWriter{w: sampleWriterFunc(func(s media.Sample) error {
+		got = append(got, s)
+		return nil
+	}), skip: &skip}
+	frame := media.Sample{Data: []byte{1}, Duration: rtp.DefFrameDur}
+
+	require.NoError(t, w.WriteSample(frame))
+	skip.Add(3 * time.Second)
+	skip.Add(2 * time.Second)
+	require.NoError(t, w.WriteSample(frame))
+	require.NoError(t, w.WriteSample(frame))
+
+	require.Equal(t, []media.Sample{frame, {Duration: 5 * time.Second}, frame, frame}, got)
+}
+
+type sampleWriterFunc func(media.Sample) error
+
+func (f sampleWriterFunc) WriteSample(s media.Sample) error { return f(s) }
 
 type opusPackets struct{ got []opus.Sample }
 

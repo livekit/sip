@@ -183,7 +183,7 @@ func (p *mediaPortPipeline) setupInput(mc *sdp.MediaConfig, audioToRoom msdk.PCM
 
 	// SilenceFiller injects silence after decoding, but it needs access to RTP headers
 	// And these are only available before decoding, hence it wraps both audioHandler & sink
-	audioHandler = newSilenceFiller(audioHandler, sink, codecInfo.RTPClockRate, codecInfo.SampleRate, p.conf.log)
+	audioHandler = newSilenceFiller(audioHandler, sink, codecInfo.RTPClockRate, codecInfo.SampleRate, p.conf.log, WithTimestampSkip(p.conf.opts.TimestampSkip))
 
 	audioHandler = NewSerializedRTPHandler(audioHandler) // SilenceFiller/Codecs are not thread-safe
 
