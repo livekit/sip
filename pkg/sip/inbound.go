@@ -1198,7 +1198,13 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 			c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
 				info.DisconnectReason = disconnectReasonFromRoomClose(roomReason)
 			})
-			c.closeWithTerm(ctx, terminationFromRoomDisconnect(roomReason))
+			term := terminationFromRoomDisconnect(roomReason)
+			c.closeWithTerm(ctx, term)
+			if term.Result != stats.ResultSuccess {
+				// Only a removal of the room is a normal end. Any other reason is a
+				// failed setup, so the call must be recorded as an error.
+				return fmt.Errorf("publishing track to room failed, room closed (%s): %w", term.Reason, err)
+			}
 			return nil
 		case <-time.After(roomClosedGrace):
 		}
