@@ -1216,6 +1216,26 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	// Publish our own track.
 	if err := c.publishTrack(disp.EnabledFeatures, disp.FeatureFlags); err != nil {
+		// The room can close while the call joins, for example when the customer
+		// deletes it. Then the publish fails, and the close reason decides the
+		// result, the same as later in the call.
+		select {
+		case <-c.lkRoom.Closed():
+			roomReason := c.lkRoom.ClosedReason()
+			c.log().Infow("Cannot publish track, room closed", "error", err, "roomReason", roomReason)
+			c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
+				info.DisconnectReason = disconnectReasonFromRoomClose(roomReason)
+			})
+			term := terminationFromRoomDisconnect(roomReason)
+			c.closeWithTerm(ctx, term)
+			if term.Result != stats.ResultSuccess {
+				// Only a removal of the room is a normal end. Any other reason is a
+				// failed setup, so the call must be recorded as an error.
+				return fmt.Errorf("publishing track to room failed, room closed (%s): %w", term.Reason, err)
+			}
+			return nil
+		case <-time.After(roomClosedGrace):
+		}
 		c.log().Errorw("Cannot publish track", err)
 		c.closeWithTerm(ctx, stats.ServerError("publish-failed"))
 		return fmt.Errorf("publishing track to room failed: %w", err)
@@ -2029,7 +2049,7 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 	defer c.mon.StageDurTimer("track-publish")()
 	inboundAudio, err := c.lkRoom.GetInboundAudioWriter()
 	if err != nil {
-		_ = c.lkRoom.Close()
+		// Do not close the room here: that drops its close reason. The caller ends the call.
 		return err
 	}
 
