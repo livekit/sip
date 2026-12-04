@@ -29,6 +29,7 @@ import (
 
 	esip "github.com/emiago/sipgo/sip"
 
+	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
@@ -365,6 +366,11 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 	mconf, err := newMediaConfig(req.Media, cm.conf.MediaTimeout)
 	if err != nil {
 		return nil, err
+	}
+	if requireSecure && mconf.Encryption != sdp.EncryptionRequire {
+		log.Warnw("Rejecting outbound call, secure calls must require media encryption", nil,
+			"mediaEncryption", req.Media.GetEncryption().String())
+		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must require media encryption")
 	}
 	uri, from, to, err := buildOutboundHeaders(req, defaultHost)
 	if err != nil {

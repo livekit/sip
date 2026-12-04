@@ -1063,6 +1063,15 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	if c.cm.handler.RequireSecure(disp.FeatureFlags) {
 		c.appendLogValues("requireSecure", true)
 		c.requireSecure.Store(true)
+		// Re-INVITEs need no check of their own: once the media port requires
+		// encryption, it rejects any offer without SRTP.
+		if mconf.Encryption != sdp.EncryptionRequire {
+			c.log().Warnw("Rejecting inbound call, secure calls must require media encryption", nil,
+				"mediaEncryption", disp.MediaConfig.GetEncryption().String())
+			c.cc.RespondAndDrop(sip.StatusForbidden, "Secure Media Required")
+			c.closeWithTerm(ctx, stats.ClientError("insecure-media-config"))
+			return psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must require media encryption")
+		}
 	}
 
 	sdpOffer := req.Body()
@@ -1659,6 +1668,14 @@ func (c *inboundCall) pinPrompt(ctx context.Context, trunkID string) (disp CallD
 					c.playAudio(ctx, c.cm.res.wrongPin)
 					c.closeWithTerm(ctx, stats.ClientError("wrong-pin"))
 					return disp, false, psrpc.NewErrorf(psrpc.PermissionDenied, "wrong pin")
+				}
+				// The call was answered under the first dispatch's flags. If only the
+				// PIN dispatch requires a secure call, the PIN went over media that was
+				// never checked: end the call rather than join the room.
+				if !c.requireSecure.Load() && c.cm.handler.RequireSecure(disp.FeatureFlags) {
+					c.log().Warnw("Ending inbound call, call after PIN must be secure", nil)
+					c.closeWithTerm(ctx, stats.ServerError("secure-after-pin"))
+					return disp, false, psrpc.NewErrorf(psrpc.FailedPrecondition, "call after PIN must be secure")
 				}
 				c.playAudio(ctx, c.cm.res.roomJoin)
 				return disp, true, nil
