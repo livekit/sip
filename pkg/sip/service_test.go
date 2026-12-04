@@ -107,6 +107,7 @@ type TestHandler struct {
 	DispatchCallFunc       func(ctx context.Context, info *CallInfo) CallDispatch
 	OnInboundInfoFunc      func(log logger.Logger, call *rpc.SIPCall, headers Headers)
 	OnSessionEndFunc       func(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
+	RequireSecureFunc      func(featureFlags map[string]string) bool
 	// FeatureFlags are returned by the default DispatchCall.
 	FeatureFlags map[string]string
 	// MediaProcessor is returned by GetMediaProcessor.
@@ -159,6 +160,13 @@ func (h TestHandler) OnInboundInfo(log logger.Logger, call *rpc.SIPCall, headers
 	if h.OnInboundInfoFunc != nil {
 		h.OnInboundInfoFunc(log, call, headers)
 	}
+}
+
+func (h TestHandler) RequireSecure(featureFlags map[string]string) bool {
+	if h.RequireSecureFunc != nil {
+		return h.RequireSecureFunc(featureFlags)
+	}
+	return false
 }
 
 func (h TestHandler) OnSessionEnd(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string) {

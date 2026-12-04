@@ -140,6 +140,10 @@ type Handler interface {
 	DeregisterTransferSIPParticipantTopic(sipCallId string)
 
 	OnInboundInfo(log logger.Logger, callInfo *rpc.SIPCall, headers Headers)
+	// RequireSecure reports whether a call with these feature flags must use TLS
+	// signaling and SRTP media. If this returns true and TLS or SRTP is not
+	// used, then the call will fail.
+	RequireSecure(featureFlags map[string]string) bool
 	OnSessionEnd(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
 }
 

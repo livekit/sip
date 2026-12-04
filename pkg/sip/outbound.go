@@ -65,6 +65,7 @@ type sipOutboundConfig struct {
 	enabledFeatures []livekit.SIPFeature
 	featureFlags    map[string]string
 	mediaConfig     *sipMediaConfig
+	requireSecure   bool
 }
 
 type outboundCall struct {

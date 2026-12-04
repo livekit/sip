@@ -358,6 +358,10 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 	if req.SipTrunkId != "" {
 		log = log.WithValues("sipTrunk", req.SipTrunkId)
 	}
+	requireSecure := cm.handler.RequireSecure(req.FeatureFlags)
+	if requireSecure {
+		log = log.WithValues("requireSecure", true)
+	}
 	mconf, err := newMediaConfig(req.Media, cm.conf.MediaTimeout)
 	if err != nil {
 		return nil, err
@@ -428,6 +432,7 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 		enabledFeatures: req.EnabledFeatures,
 		featureFlags:    req.FeatureFlags,
 		mediaConfig:     mconf,
+		requireSecure:   requireSecure,
 	}
 	log.Infow("Creating SIP participant")
 	call, err := cm.newCall(ctx, tid, cm.conf, log, LocalTag(req.SipCallId), roomConf, sipConf, state, req.ProjectId)
