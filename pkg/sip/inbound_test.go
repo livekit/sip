@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -842,6 +843,47 @@ func TestInboundCallStatusCode(t *testing.T) {
 		require.Contains(t, ended.Error, errTestPublishFailed.Error(), "the publish failure must be reported")
 		require.NotNil(t, ended.CallStatusCode, "CallStatusCode must be set")
 		require.EqualValues(t, res.StatusCode, ended.CallStatusCode.Code, "the recorded status must be the one sent to the caller")
+	})
+
+	t.Run("PublishTrackErrorRoomDeleted", func(t *testing.T) {
+		// The customer deletes the room while the call joins it. The publish then
+		// fails, but the call must end as removed, not as a server error.
+		var errTestPublishFailed = errors.New("test: connection closed")
+
+		initTest(t, newTestRoomConfig(&testRoomConfig{
+			inboundAudioErr:      errTestPublishFailed,
+			closeReasonOnPublish: livekit.DisconnectReason_ROOM_DELETED,
+		}))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		call := newTestCall(st.TestUA, false)
+		req, localSDP, err := call.Invite(nil)
+		require.NoError(t, err)
+		call.SetLocalSDP(localSDP)
+
+		tx, err := st.TestUA.Client.TransactionRequest(req)
+		require.NoError(t, err)
+		defer tx.Terminate()
+
+		res := getFinalResponseOrFail(t, ctx, tx)
+		require.GreaterOrEqual(t, int(res.StatusCode), 400, "the call was never answered")
+
+		require.Eventually(t, func() bool {
+			last := states.Last()
+			return last != nil && last.EndedAtNs != 0
+		}, 5*time.Second, 10*time.Millisecond, "the ended call should be reported")
+
+		ended := states.Last()
+		require.Equal(t, livekit.DisconnectReason_ROOM_DELETED, ended.DisconnectReason)
+		require.NotContains(t, ended.Error, errTestPublishFailed.Error(), "a deleted room is not a publish failure")
+
+		i := slices.IndexFunc(states.Events(), func(ev SignalingEvent) bool { return ev.Type == EventCallEnded })
+		require.NotEqual(t, -1, i, "the call end must be reported")
+		ev := states.Events()[i]
+		require.Equal(t, "success", ev.Result)
+		require.Equal(t, "removed", ev.Reason)
 	})
 
 	t.Run("HangupDuringAccept", func(t *testing.T) {

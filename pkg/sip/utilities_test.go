@@ -239,6 +239,9 @@ type testRoomConfig struct {
 	// inboundAudioErr, when set, is returned by GetInboundAudioWriter, standing
 	// in for a failure to publish our own track into the room.
 	inboundAudioErr error
+	// closeReasonOnPublish, when set, closes the room with this reason as the
+	// call publishes its track, as when the customer deletes the room during join.
+	closeReasonOnPublish livekit.DisconnectReason
 }
 
 func newTestRoomConfig(cfg *testRoomConfig) GetRoomFunc {
@@ -333,6 +336,13 @@ func (r *testRoom) Closed() <-chan struct{} {
 }
 
 func (r *testRoom) ClosedReason() livekit.DisconnectReason {
+	if reason := r.cfg.closeReasonOnPublish; reason != livekit.DisconnectReason_UNKNOWN_REASON {
+		select {
+		case <-r.room.Closed():
+			return reason
+		default:
+		}
+	}
 	return r.room.ClosedReason()
 }
 
@@ -357,6 +367,9 @@ func (r *testRoom) WriteOutboundDTMFTo(w msdk.WriteCloser[string]) msdk.WriteClo
 }
 
 func (r *testRoom) GetInboundAudioWriter() (msdk.PCM16Writer, error) {
+	if r.cfg.closeReasonOnPublish != livekit.DisconnectReason_UNKNOWN_REASON {
+		r.room.stopped.Break()
+	}
 	if err := r.cfg.inboundAudioErr; err != nil {
 		return nil, err
 	}
