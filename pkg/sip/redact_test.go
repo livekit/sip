@@ -62,7 +62,7 @@ func (s captureSink) record(msg string, kv []any) {
 	*s.lines = append(*s.lines, fmt.Sprintln(msg, s.kv, kv))
 }
 
-func TestInviteLogsNoCredentialsOrNumbers(t *testing.T) {
+func TestInviteLogsNoCredentials(t *testing.T) {
 	const (
 		fromNumber = "+15551234567"
 		toNumber   = "+15559876543"
@@ -144,10 +144,8 @@ func TestInviteLogsNoCredentialsOrNumbers(t *testing.T) {
 	all := strings.Join(lines, "")
 	mu.Unlock()
 	require.Contains(t, all, "SIP invite authentication successful")
-	require.Contains(t, all, "fromUser ***4567")
-	require.Contains(t, all, "toUser ***6543")
 	hash := sha256.Sum256([]byte(password))
-	for _, secret := range []string{fromNumber, toNumber, username, password, hex.EncodeToString(hash[:8]), cred.Response} {
+	for _, secret := range []string{username, password, hex.EncodeToString(hash[:8]), cred.Response} {
 		require.NotContains(t, all, secret)
 	}
 }

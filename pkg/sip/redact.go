@@ -16,17 +16,6 @@ package sip
 
 import "strings"
 
-func redactUser(user string) string {
-	r := []rune(user)
-	switch {
-	case len(r) == 0:
-		return ""
-	case len(r) <= 4:
-		return "***"
-	}
-	return "***" + string(r[len(r)-4:])
-}
-
 func redactSDP(body []byte) string {
 	lines := strings.Split(string(body), "\n")
 	for i, line := range lines {

@@ -382,12 +382,13 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 		"traceID", tid.String(),
 		"room", req.RoomName,
 		"participant", req.ParticipantIdentity,
+		"participantName", req.ParticipantName,
 		"fromHost", from.Address.Host,
-		"fromUser", redactUser(from.Address.User),
+		"fromUser", from.Address.User,
 		"toHost", to.Address.Host,
-		"toUser", redactUser(to.Address.User),
+		"toUser", to.Address.User,
 		"reqHost", uri.Host,
-		"reqUser", redactUser(uri.User),
+		"reqUser", uri.User,
 		"direction", "outbound",
 	)
 

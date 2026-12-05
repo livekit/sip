@@ -182,6 +182,7 @@ func (cm *callManager) handleInviteAuth(log logger.Logger, req *sip.Request, aut
 	}
 	log = log.WithValues(
 		"method", req.Method.String(),
+		"uri", req.Recipient.String(),
 	)
 
 	log.Infow("Starting SIP invite authentication")
@@ -756,12 +757,12 @@ func (cm *callManager) HandleNoRoute(log *slog.Logger, req *sip.Request, tx sip.
 	}
 	from := ""
 	if h := req.From(); h != nil {
-		from = redactUser(h.Address.User) + "@" + h.Address.Host
+		from = h.Address.String()
 	}
 	to := ""
 	toTag := ""
 	if h := req.To(); h != nil {
-		to = redactUser(h.Address.User) + "@" + h.Address.Host
+		to = h.Address.String()
 		toTag = h.Params.GetOr("tag", "")
 	}
 	cm.log.Infow("Inbound SIP request not handled",
@@ -2039,6 +2040,7 @@ func (c *inboundCall) joinRoom(ctx context.Context, rconf RoomConfig, status Cal
 	c.appendLogValues(
 		"room", rconf.RoomName,
 		"participant", rconf.Participant.Identity,
+		"participantName", rconf.Participant.Name,
 	)
 	c.log().Infow("Joining room")
 	if err := c.createLiveKitParticipant(ctx, rconf, status); err != nil {
@@ -2118,11 +2120,11 @@ func (c *inboundCall) transferCall(ctx context.Context, transferTo string, heade
 
 	err = c.cc.TransferCall(ctx, transferTo, headers, c.ctx.Done())
 	if err != nil {
-		c.log().Infow("inbound call failed to transfer", "error", err)
+		c.log().Infow("inbound call failed to transfer", "error", err, "transferTo", transferTo)
 		return transferID, err
 	}
 
-	c.log().Infow("inbound call transferred")
+	c.log().Infow("inbound call transferred", "transferTo", transferTo)
 
 	// Give time for the peer to hang up first, but hang up ourselves if this doesn't happen within 1 second
 	time.AfterFunc(referByeTimeout, func() { c.Close() })
@@ -2185,9 +2187,9 @@ func (cm *callManager) newInbound(invite *sip.Request, inviteTx sip.ServerTransa
 		"fromIP", src.Addr().String(),
 		"toIP", invite.Destination(),
 		"fromHost", fromHdr.Address.Host,
-		"fromUser", redactUser(fromHdr.Address.User),
+		"fromUser", fromHdr.Address.User,
 		"toHost", toHdr.Address.Host,
-		"toUser", redactUser(toHdr.Address.User),
+		"toUser", toHdr.Address.User,
 		"sipTag", fromTag,
 		"direction", "inbound",
 		"transport", tr,
