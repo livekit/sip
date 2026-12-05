@@ -16,8 +16,6 @@ package sip
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -77,15 +75,6 @@ var errNoACK = errors.New("no ACK received for 200 OK")
 const statusRequestPending sip.StatusCode = 491
 
 const contentTypeSDP string = "application/sdp"
-
-// hashPassword creates a SHA256 hash of the password for logging purposes
-func hashPassword(password string) string {
-	if password == "" {
-		return "<empty>"
-	}
-	hash := sha256.Sum256([]byte(password))
-	return hex.EncodeToString(hash[:8]) // Use first 8 bytes for shorter hash
-}
 
 type inboundCallInfo struct {
 	sync.Mutex
@@ -192,8 +181,6 @@ func (cm *callManager) handleInviteAuth(log logger.Logger, req *sip.Request, aut
 		auth.Realm = UserAgent
 	}
 	log = log.WithValues(
-		"username", auth.Username,
-		"passwordHash", hashPassword(auth.Password),
 		"method", req.Method.String(),
 		"uri", req.Recipient.String(),
 	)
@@ -250,23 +237,15 @@ func (cm *callManager) validateAuthorization(log logger.Logger, req *sip.Request
 	log.Debugw("Found Proxy-Authorization header, parsing credentials")
 	cred, err := digest.ParseCredentials(credentials)
 	if err != nil {
-		log.Warnw("Failed to parse Proxy-Authorization credentials", err,
-			"headerValue", credentials,
-		)
+		log.Warnw("Failed to parse Proxy-Authorization credentials", err)
 		return Result{Code: sip.StatusUnauthorized, Status: "Bad credentials"}, false
 	}
 
-	// Set credURI and credUsername in logger early to avoid repetitive logging
-	log = log.WithValues("credURI", cred.URI, "credUsername", cred.Username)
-
-	log.Debugw("Parsed credentials successfully", "cred", cred)
+	log.Debugw("Parsed credentials successfully")
 
 	// Validate that the username in the request matches the expected username
 	if cred.Username != auth.Username {
-		log.Warnw("Authentication failed - username mismatch", errors.New("username mismatch"),
-			"expectedUsername", auth.Username,
-			"receivedUsername", cred.Username,
-		)
+		log.Warnw("Authentication failed - username mismatch", errors.New("username mismatch"))
 		return Result{Code: sip.StatusUnauthorized, Status: "Unauthorized"}, false
 	}
 
@@ -303,16 +282,11 @@ func (cm *callManager) validateAuthorization(log logger.Logger, req *sip.Request
 	}
 
 	log.Debugw("Digest computation completed",
-		"expectedResponse", digCred.Response,
-		"receivedResponse", cred.Response,
 		"responsesMatch", cred.Response == digCred.Response,
 	)
 
 	if cred.Response != digCred.Response {
-		log.Warnw("Authentication failed - response mismatch", errors.New("response mismatch"),
-			"expectedResponse", digCred.Response,
-			"receivedResponse", cred.Response,
-		)
+		log.Warnw("Authentication failed - response mismatch", errors.New("response mismatch"))
 		return Result{Code: sip.StatusUnauthorized, Status: "Unauthorized"}, false
 	}
 
@@ -1105,7 +1079,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	rejectMedia := func(err error) error {
 		sipReason, reasonPhrase := sip.StatusInternalServerError, ""
-		log := log.WithValues("sdp", string(sdpOffer))
+		log := log.WithValues("sdp", redactSDP(sdpOffer))
 		status, term := callDropped, stats.ServerError("media-failed")
 		if errors.Is(err, sdp.ErrNoCommonMedia) {
 			status, term = callMediaFailed, stats.ClientError("no-common-codec")
@@ -1266,7 +1240,7 @@ func (c *inboundCall) acceptCall(ctx context.Context, disp CallDispatch, sdpData
 	if r := c.lkRoom.Room(); r != nil {
 		headers = AttrsToHeaders(r.LocalParticipant.Attributes(), c.attrsToHdr, headers)
 	}
-	c.log().Infow("Accepting the call", "headers", headers)
+	c.log().Infow("Accepting the call")
 	taccept := c.mon.StageDurTimer("sip-accept")
 	err := c.cc.Accept(ctx, sdpData, headers, waitForAck)
 	taccept()
@@ -1506,13 +1480,13 @@ func (c *inboundCall) negotiateMedia(sdpOffer []byte) ([]byte, error) {
 	}
 	defer c.mon.StageDurTimer("start-media")()
 
-	c.log().Debugw("SDP offer", "sdp", string(sdpOffer))
+	c.log().Debugw("SDP offer", "sdp", redactSDP(sdpOffer))
 
 	answerData, err := c.media.GenerateAnswer(sdpOffer)
 	if err != nil {
 		return nil, err
 	}
-	c.log().Debugw("SDP answer", "sdp", string(answerData))
+	c.log().Debugw("SDP answer", "sdp", redactSDP(answerData))
 
 	if err = c.updateCallStateAudioLocked(); err != nil {
 		return nil, err
@@ -1533,7 +1507,7 @@ func (c *inboundCall) negotiateMediaForLateAnswer(answerData []byte) error {
 	}
 	defer c.mon.StageDurTimer("process-late-answer")()
 
-	c.log().Debugw("Late SDP answer", "sdp", string(answerData))
+	c.log().Debugw("Late SDP answer", "sdp", redactSDP(answerData))
 	if err := c.media.ProcessAnswer(answerData); err != nil {
 		return err
 	}
