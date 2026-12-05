@@ -57,16 +57,22 @@ type PortStatsSnapshot struct {
 	InputPackets   uint64 `json:"packets_input"`
 	FailedPackets  uint64 `json:"packets_failed"`
 
-	MuxPackets        uint64 `json:"mux_packets"`
-	MuxBytes          uint64 `json:"mux_bytes"`
-	MuxResets         uint64 `json:"mux_resets"`
-	MuxGaps           uint64 `json:"mux_gaps"`
-	MuxGapsSum        uint64 `json:"mux_gaps_sum"`
-	MuxLate           uint64 `json:"mux_late"`
-	MuxLateSum        uint64 `json:"mux_late_sum"`
-	MuxRapidPackets   uint64 `json:"mux_rapid_packets"`
-	MuxDelayedPackets uint64 `json:"mux_delayed_packets"`
-	MuxDelayedSum     uint64 `json:"mux_delayed_sum"`
+	MuxPackets        uint64  `json:"mux_packets"`
+	MuxBytes          uint64  `json:"mux_bytes"`
+	MuxResets         uint64  `json:"mux_resets"`
+	MuxGaps           uint64  `json:"mux_gaps"`
+	MuxGapsSum        uint64  `json:"mux_gaps_sum"`
+	MuxLate           uint64  `json:"mux_late"`
+	MuxLateSum        uint64  `json:"mux_late_sum"`
+	MuxRapidPackets   uint64  `json:"mux_rapid_packets"`
+	MuxDelayedPackets uint64  `json:"mux_delayed_packets"`
+	MuxDelayedSum     uint64  `json:"mux_delayed_sum"`
+	MuxExpected       uint64  `json:"mux_expected"`      // packets expected from the sequence numbers (RFC 3550 A.3)
+	MuxReordered      uint64  `json:"mux_reordered"`     // arrived behind their source's highest sequence number
+	MuxLost           uint64  `json:"mux_lost"`          // expected - received, never below 0
+	MuxDurMs          int64   `json:"mux_dur_ms"`        // first to latest packet
+	MuxJitterMs       float64 `json:"mux_jitter_ms"`     // RFC 3550 interarrival jitter of the audio stream
+	MuxJitterMaxMs    float64 `json:"mux_jitter_max_ms"` // highest jitter seen
 
 	AudioPackets uint64 `json:"audio_packets"`
 	AudioBytes   uint64 `json:"audio_bytes"`
@@ -157,6 +163,12 @@ func (s *PortStats) Load() PortStatsSnapshot {
 		MuxRapidPackets:              s.MuxStats.rapidPackets.Load(),
 		MuxDelayedPackets:            s.MuxStats.delayedPackets.Load(),
 		MuxDelayedSum:                s.MuxStats.delayedSum.Load(),
+		MuxExpected:                  s.MuxStats.expected.Load(),
+		MuxReordered:                 s.MuxStats.reordered.Load(),
+		MuxLost:                      s.MuxStats.lost(),
+		MuxDurMs:                     s.MuxStats.duration().Milliseconds(),
+		MuxJitterMs:                  float64(s.MuxStats.jitterUs.Load()) / 1000,
+		MuxJitterMaxMs:               float64(s.MuxStats.jitterMaxUs.Load()) / 1000,
 		AudioPackets:                 s.AudioPackets.Load(),
 		AudioBytes:                   s.AudioBytes.Load(),
 		AudioInFrames:                s.AudioInFrames.Load(),

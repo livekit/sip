@@ -148,6 +148,10 @@ type Config struct {
 	AudioDTMF              bool    `yaml:"audio_dtmf"`
 	EnableJitterBuffer     bool    `yaml:"enable_jitter_buffer"`
 	EnableJitterBufferProb float64 `yaml:"enable_jitter_buffer_prob"`
+	// RTPStatsAttributesInterval publishes the RTP receive statistics of a call's SIP leg (packets, loss, late
+	// packets, RFC 3550 jitter) as attributes of its SIP participant (sip.rtp.*) at this interval, and once more
+	// when the call ends. Zero (the default) disables it; values below one second are raised to one second.
+	RTPStatsAttributesInterval time.Duration `yaml:"rtp_stats_attributes_interval"`
 
 	// internal
 	ServiceName string `yaml:"-"`

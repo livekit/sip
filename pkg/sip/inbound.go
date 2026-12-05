@@ -1359,11 +1359,15 @@ func (c *inboundCall) waitForCallEnd(ctx context.Context, ackReceived <-chan str
 
 	statsTicker := time.NewTicker(statsInterval)
 	defer statsTicker.Stop()
+	rtpStatsC, stopRTPStats := rtpStatsTicker(c.cm.conf)
+	defer stopRTPStats()
 	for {
 		select {
 		case <-statsTicker.C:
 			c.stats.Update()
 			c.printStats(c.log())
+		case <-rtpStatsC:
+			c.setAttributes(rtpStatsAttributes(c.cm.conf, &c.stats.Port))
 		case <-ticker.C:
 			c.log().Debugw("sending keep-alive")
 			c.state.ForceFlush()
@@ -1786,7 +1790,8 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 		c.printStats(log)
 		c.sigTs.Log(log)
 	}()
-	c.setStatus(end.Status)
+	// The final statistics go with the last status, before the participant leaves the room.
+	c.setStatusWith(end.Status, rtpStatsAttributes(c.cm.conf, &c.stats.Port))
 	c.mon.CallTerminate(end.Term)
 	// AcceptTime is set when acceptCall finishes trying to answer, so a zero
 	// value separates calls we never answered from the rest.
@@ -1968,21 +1973,32 @@ func (c *inboundCall) closeMedia() {
 }
 
 func (c *inboundCall) setStatus(v CallStatus) {
-	attr := v.Attribute()
-	if attr == "" {
-		return
+	c.setStatusWith(v, nil)
+}
+
+// setStatusWith sets the status and extra attributes in one update; a status without an attribute sends only the
+// extra ones.
+func (c *inboundCall) setStatusWith(v CallStatus, extra map[string]string) {
+	attrs := maps.Clone(extra)
+	if attr := v.Attribute(); attr != "" {
+		if attrs == nil {
+			attrs = make(map[string]string, 1)
+		}
+		attrs[livekit.AttrSIPCallStatus] = attr
 	}
-	if c.lkRoom == nil {
+	c.setAttributes(attrs)
+}
+
+// setAttributes updates the given attributes of the SIP participant; others keep their values.
+func (c *inboundCall) setAttributes(attrs map[string]string) {
+	if len(attrs) == 0 || c.lkRoom == nil {
 		return
 	}
 	r := c.lkRoom.Room()
 	if r == nil || r.LocalParticipant == nil {
 		return
 	}
-
-	r.LocalParticipant.SetAttributes(map[string]string{
-		livekit.AttrSIPCallStatus: attr,
-	})
+	r.LocalParticipant.SetAttributes(attrs)
 }
 
 func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomConfig, status CallStatus) error {
