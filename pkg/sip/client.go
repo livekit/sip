@@ -175,7 +175,7 @@ func verifySecureURIs(uri *sip.Uri, headers map[string]string) error {
 
 func verifySecureURI(hop *sip.Uri) error {
 	if tr := uriTransport(hop); tr != "tls" {
-		return fmt.Errorf("secure calls must use TLS, got %q in %q", tr, hop.String())
+		return fmt.Errorf("secure calls must use TLS, got %q", tr)
 	}
 	if _, err := netip.ParseAddr(strings.Trim(hop.Host, "[]")); err == nil {
 		return fmt.Errorf("secure calls must use a hostname, not an IP address: %q", hop.Host)
@@ -186,7 +186,7 @@ func verifySecureURI(hop *sip.Uri) error {
 func parseRouteURIs(routeHeaderValue string) ([]*sip.Uri, error) {
 	hdrs, err := esip.HeadersParser(esip.DefaultHeadersParser()).ParseHeader(nil, []byte("Route: "+routeHeaderValue))
 	if err != nil {
-		return nil, fmt.Errorf("invalid Route header %q: %w", routeHeaderValue, err)
+		return nil, fmt.Errorf("invalid Route header: %w", err)
 	}
 	out := make([]*sip.Uri, 0, len(hdrs))
 	for _, h := range hdrs {
