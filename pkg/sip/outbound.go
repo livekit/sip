@@ -110,6 +110,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 	room.LogSignalChanges = signalLoggingEnabled
 
 	tr := TransportFrom(sipConf.transport)
+	if sipConf.requireSecure {
+		tr = TransportTLS
+	}
 	contact := cm.ContactURI(tr)
 
 	now := time.Now()

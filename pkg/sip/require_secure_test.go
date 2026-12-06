@@ -155,6 +155,10 @@ func TestOutboundRequireSecureFirstHop(t *testing.T) {
 		{name: "auto", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
 			req.Transport = livekit.SIPTransport_SIP_TRANSPORT_AUTO
 		}},
+		{name: "auto with tls uri", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Transport = livekit.SIPTransport_SIP_TRANSPORT_AUTO
+			req.SipRequestUri = &livekit.SIPRequestDest{Uri: &livekit.SIPRequestDest_Raw{Raw: "sip:+15550100@pbx.example.com;transport=tls"}}
+		}, ok: true},
 		{name: "ip address", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
 			req.Address = "203.0.113.10"
 		}},
@@ -185,6 +189,11 @@ func TestOutboundRequireSecureFirstHop(t *testing.T) {
 			go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
 			tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
 			require.Equal(t, sip.INVITE, tr.req.Method)
+			// The peer may send in-dialog requests to our Contact: it must ask for TLS too.
+			contact := tr.req.Contact()
+			require.NotNil(t, contact)
+			ctr, _ := contact.Address.UriParams.Get("transport")
+			require.Equal(t, "tls", strings.ToLower(ctr), "contact: %s", contact.Address.String())
 			require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusServiceUnavailable, "Service Unavailable", nil)))
 		})
 	}
