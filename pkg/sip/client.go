@@ -174,8 +174,12 @@ func verifySecureURIs(uri *sip.Uri, headers map[string]string) error {
 }
 
 func verifySecureURI(hop *sip.Uri) error {
-	if tr := uriTransport(hop); tr != "tls" {
-		return fmt.Errorf("secure calls must use TLS, got %q", tr)
+	var tr string
+	if hop.UriParams != nil {
+		tr, _ = hop.UriParams.Get("transport")
+	}
+	if !strings.EqualFold(tr, "tls") {
+		return fmt.Errorf("secure calls must set transport=tls, got %q", tr)
 	}
 	if _, err := netip.ParseAddr(strings.Trim(hop.Host, "[]")); err == nil {
 		return fmt.Errorf("secure calls must use a hostname, not an IP address: %q", hop.Host)

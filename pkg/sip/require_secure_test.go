@@ -163,7 +163,7 @@ func TestOutboundRequireSecureFirstHop(t *testing.T) {
 			req.Address = "203.0.113.10"
 		}},
 		{name: "routes tls hostname", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
-			req.Headers = map[string]string{"Route": "<sip:proxy.example.com;transport=tls;lr>, <sips:other.example.com;lr>"}
+			req.Headers = map[string]string{"Route": "<sip:proxy.example.com;transport=tls;lr>, <sips:other.example.com;transport=tls;lr>"}
 		}, ok: true},
 		{name: "later route udp", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
 			req.Headers = map[string]string{"Route": "<sip:proxy.example.com;transport=tls;lr>, <sip:other.example.com;lr>"}
@@ -208,28 +208,31 @@ func TestCheckSecureHops(t *testing.T) {
 		ok      bool
 	}{
 		{name: "tls", uri: tlsURI, ok: true},
-		{name: "sips", uri: "sips:+15550100@pbx.example.com", ok: true},
+		{name: "sips with tls", uri: "sips:+15550100@pbx.example.com;transport=tls", ok: true},
+		// sipgo sends a sips: URI without a transport over UDP.
+		{name: "sips without transport", uri: "sips:+15550100@pbx.example.com"},
 		{name: "sips over tcp", uri: "sips:+15550100@pbx.example.com;transport=tcp"},
 		{name: "no transport", uri: "sip:+15550100@pbx.example.com"},
 		{name: "tcp", uri: "sip:+15550100@pbx.example.com;transport=tcp"},
 		{name: "ip address", uri: "sip:+15550100@203.0.113.10;transport=tls"},
 		{name: "ipv6 address", uri: "sip:+15550100@[2001:db8::1];transport=tls"},
 		{name: "tls uri, udp route", uri: tlsURI, headers: map[string]string{"Route": "<sip:proxy.example.com;lr>"}},
-		{name: "tls routes", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>,<sip:b.example.com;transport=tls;lr>"}, ok: true},
-		{name: "second route udp", uri: tlsURI, headers: map[string]string{"route": "<sips:a.example.com;lr>, <sip:b.example.com;lr>"}},
-		{name: "route ip address", uri: tlsURI, headers: map[string]string{"Route": "<sips:203.0.113.10;lr>"}},
+		{name: "tls routes", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;transport=tls;lr>,<sip:b.example.com;transport=tls;lr>"}, ok: true},
+		{name: "second route udp", uri: tlsURI, headers: map[string]string{"route": "<sips:a.example.com;transport=tls;lr>, <sip:b.example.com;lr>"}},
+		{name: "route ip address", uri: tlsURI, headers: map[string]string{"Route": "<sips:203.0.113.10;transport=tls;lr>"}},
 		// Without brackets, ;transport is a header parameter, not a URI one.
 		{name: "route without brackets, transport param", uri: tlsURI, headers: map[string]string{"Route": "sip:a.example.com;transport=tls;lr"}},
-		{name: "route without brackets, sips", uri: tlsURI, headers: map[string]string{"Route": "sips:a.example.com;lr"}, ok: true},
+		{name: "route without brackets, sips", uri: tlsURI, headers: map[string]string{"Route": "sips:a.example.com;lr"}},
+		{name: "route sips without transport", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>"}},
 		// sipgo fails to parse a bare entry after ", ", so sipfe would too.
 		{name: "route bare entry after another", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>, sips:b.example.com"}},
-		{name: "route display name with comma", uri: tlsURI, headers: map[string]string{"Route": `"Proxy, Inc" <sips:a.example.com;lr>`}, ok: true},
+		{name: "route display name with comma", uri: tlsURI, headers: map[string]string{"Route": `"Proxy, Inc" <sips:a.example.com;transport=tls;lr>`}, ok: true},
 		// sipgo, and so sipfe, ignores text after an entry's URI: b isn't a hop.
-		{name: "route text between entries", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr> sip:b.example.com;transport=udp, <sips:c.example.com;lr>"}, ok: true},
+		{name: "route text between entries", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;transport=tls;lr> sip:b.example.com;transport=udp, <sips:c.example.com;transport=tls;lr>"}, ok: true},
 		{name: "route empty entry", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>,"}},
 		{name: "route empty", uri: tlsURI, headers: map[string]string{"Route": ""}},
 		{name: "route invalid", uri: tlsURI, headers: map[string]string{"Route": "garbage"}},
-		{name: "tls uri, udp route under another key", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>", "ROUTE": "<sip:b.example.com;lr>"}},
+		{name: "tls uri, udp route under another key", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;transport=tls;lr>", "ROUTE": "<sip:b.example.com;lr>"}},
 		{name: "other headers ignored", uri: tlsURI, headers: map[string]string{"X-Foo": "<sip:b.example.com>"}, ok: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
