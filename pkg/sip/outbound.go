@@ -834,7 +834,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 	c.sessionDur = c.mon.SessionDur()
 
 	ringing := false
-	sdpResp, err := c.cc.Invite(ctx, c.sipConf.user, c.sipConf.pass, c.sipConf.headers, sdpOfferData, func(code sip.StatusCode, hdrs Headers) {
+	resp, err := c.cc.Invite(ctx, c.sipConf.user, c.sipConf.pass, c.sipConf.headers, sdpOfferData, func(code sip.StatusCode, hdrs Headers) {
 		if code == sip.StatusOK {
 			return // is set separately
 		}
@@ -864,17 +864,16 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.sigTs.AcceptTime = time.Now()
-	if c.sipConf.requireSecure {
-		if resp := c.cc.inviteResponse(); !c.cm.handler.IsSecure(resp) {
-			err := errors.New("secure calls must get their answer over a secure connection")
-			c.log().Warnw("Ending outbound call, insecure signaling", err, "transport", resp.Transport())
-			// ACK so the BYE that closing the call sends ends the dialog.
-			if ackErr := c.cc.AckInviteOK(ctx); ackErr != nil {
-				c.log().Infow("SIP accept failed", "error", ackErr)
-			}
-			return insecureSignalingError{err}
+	if c.sipConf.requireSecure && !c.cm.handler.IsSecure(resp) {
+		err := errors.New("secure calls must get their answer over a secure connection")
+		c.log().Warnw("Ending outbound call, insecure signaling", err, "transport", resp.Transport())
+		// ACK so the BYE that closing the call sends ends the dialog.
+		if ackErr := c.cc.AckInviteOK(ctx); ackErr != nil {
+			c.log().Infow("SIP accept failed", "error", ackErr)
 		}
+		return insecureSignalingError{err}
 	}
+	sdpResp := resp.Body()
 	c.mon.SDPSize(len(sdpResp), false, true)
 	c.log().Debugw("SDP answer", "sdp", string(sdpResp))
 
@@ -1114,13 +1113,6 @@ func (c *sipOutbound) OwnSDP() []byte {
 	return out
 }
 
-// inviteResponse returns the 200 OK to the INVITE, or nil.
-func (c *sipOutbound) inviteResponse() *sip.Response {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.inviteOk
-}
-
 func (c *sipOutbound) RemoteHeaders() Headers {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1130,7 +1122,7 @@ func (c *sipOutbound) RemoteHeaders() Headers {
 	return c.inviteOk.Headers()
 }
 
-func (c *sipOutbound) Invite(ctx context.Context, user, pass string, headers map[string]string, sdpOffer []byte, setState sipRespFunc) (_ []byte, retErr error) {
+func (c *sipOutbound) Invite(ctx context.Context, user, pass string, headers map[string]string, sdpOffer []byte, setState sipRespFunc) (_ *sip.Response, retErr error) {
 	ctx, span := Tracer.Start(ctx, "sip.outbound.Invite")
 	defer span.End()
 	c.mu.Lock()
@@ -1264,7 +1256,7 @@ authLoop:
 	}
 
 	applyInviteResponse(req, resp)
-	return c.inviteOk.Body(), nil
+	return resp, nil
 }
 
 // applyInviteResponse rewrites the INVITE request in place so ACK/BYE built from
