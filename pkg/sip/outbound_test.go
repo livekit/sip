@@ -28,6 +28,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
+	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
 )
 
@@ -869,6 +870,58 @@ func TestURITransport(t *testing.T) {
 			require.Equal(t, tc.want, uriTransport(tc.uri))
 		})
 	}
+}
+
+func TestOutboundDisableUDPListener(t *testing.T) {
+	newHarness := func(t *testing.T) *testSIPHarness {
+		h := NewTestSIP(t, TestSIPConfig{})
+		h.Client.conf.DisableUDPListener = true
+		return h
+	}
+	requireRejected := func(t *testing.T, h *testSIPHarness, req *rpc.InternalCreateSIPParticipantRequest) {
+		_, err := h.manager.CreateSIPParticipant(t.Context(), req)
+		require.Error(t, err)
+		code, ok := psrpc.GetErrorCode(err)
+		require.True(t, ok)
+		require.Equal(t, psrpc.FailedPrecondition, code)
+		require.ErrorContains(t, err, "disable_udp_listener")
+		h.client.mu.Lock()
+		defer h.client.mu.Unlock()
+		require.Empty(t, h.client.transactionByCallID, "no INVITE should be sent")
+	}
+
+	for _, tr := range []livekit.SIPTransport{
+		livekit.SIPTransport_SIP_TRANSPORT_UDP,
+		livekit.SIPTransport_SIP_TRANSPORT_AUTO,
+	} {
+		t.Run("rejects "+tr.String(), func(t *testing.T) {
+			h := newHarness(t)
+			req := MinimalCreateSIPParticipantRequest()
+			req.Transport = tr
+			requireRejected(t, h, req)
+		})
+	}
+
+	t.Run("rejects UDP route", func(t *testing.T) {
+		h := newHarness(t)
+		req := MinimalCreateSIPParticipantRequest()
+		req.Transport = livekit.SIPTransport_SIP_TRANSPORT_TCP
+		req.WaitUntilAnswered = true
+		req.Headers = map[string]string{"Route": "<sip:proxy.example.com;transport=udp;lr>"}
+		requireRejected(t, h, req)
+	})
+
+	t.Run("allows TCP", func(t *testing.T) {
+		h := newHarness(t)
+		req := MinimalCreateSIPParticipantRequest()
+		req.Transport = livekit.SIPTransport_SIP_TRANSPORT_TCP
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { _, _ = h.manager.CreateSIPParticipant(ctx, req) }()
+		tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+		require.Equal(t, sip.INVITE, tr.req.Method)
+		require.Equal(t, "TCP", tr.req.Transport())
+	})
 }
 
 func TestOutboundCallController(t *testing.T) {
