@@ -55,7 +55,7 @@ func TestAttrsToHeaders(t *testing.T) {
 		},
 		{
 			name:      "drops too long value",
-			attrs:     map[string]string{"a": strings.Repeat("a", 1025)},
+			attrs:     map[string]string{"a": strings.Repeat("a", 4097)},
 			attrToHdr: map[string]string{"a": "X-A"},
 			exp:       map[string]string{},
 		},
