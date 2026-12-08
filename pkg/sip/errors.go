@@ -84,6 +84,33 @@ func (e SDPError) ClassifyInvite() inviteFailure {
 	return res
 }
 
+// insecureSignalingError is an answered outbound call that required secure
+// signaling, but whose 200 OK didn't arrive over secure connection.
+type insecureSignalingError struct {
+	Err error
+}
+
+var _ inviteClassifier = insecureSignalingError{}
+
+func (e insecureSignalingError) Error() string { return e.Err.Error() }
+func (e insecureSignalingError) Unwrap() error { return e.Err }
+
+func (e insecureSignalingError) GRPCStatus() *status.Status {
+	return status.New(codes.FailedPrecondition, e.Err.Error())
+}
+
+func (e insecureSignalingError) ClassifyInvite() inviteFailure {
+	return inviteFailure{
+		EndCall: EndCall{
+			Status: callRejected,
+			Term:   stats.ClientError("insecure-signaling"),
+			Reason: livekit.DisconnectReason_SIP_TRUNK_FAILURE,
+			Report: e.Err,
+		},
+		returnErr: e,
+	}
+}
+
 // transactionTimeoutError is an INVITE transaction that terminated without a
 // final response. responses = 1xx provisionals seen first: 0 = upstream went
 // silent (Timer B), >0 = answered but never completed.

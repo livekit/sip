@@ -22,9 +22,11 @@ import (
 	"testing"
 	"time"
 
+	esip "github.com/emiago/sipgo/sip"
 	"github.com/livekit/media-sdk/dtmf"
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
 	"github.com/stretchr/testify/require"
@@ -110,11 +112,228 @@ func TestInboundRequireSecureNotSet(t *testing.T) {
 }
 
 func newRequireSecureTestSIP(t *testing.T) *testSIPHarness {
+	return newRequireSecureTestSIPWith(t, func(sip.Message) bool { return true })
+}
+
+func newRequireSecureTestSIPWith(t *testing.T, isSecure func(sip.Message) bool) *testSIPHarness {
 	return NewTestSIP(t, TestSIPConfig{Handler: &TestHandler{
 		RequireSecureFunc: func(flags map[string]string) bool {
 			return flags[testRequireSecureFlag] == "true"
 		},
+		IsSecureFunc: isSecure,
 	}})
+}
+
+func secureOutboundRequest() *rpc.InternalCreateSIPParticipantRequest {
+	req := MinimalCreateSIPParticipantRequest()
+	req.FeatureFlags = map[string]string{testRequireSecureFlag: "true"}
+	req.Transport = livekit.SIPTransport_SIP_TRANSPORT_TLS
+	enc := livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_REQUIRE
+	req.Media = &livekit.SIPMediaConfig{Encryption: &enc}
+	return req
+}
+
+func requireFailedPrecondition(t *testing.T, err error) {
+	t.Helper()
+	require.Error(t, err)
+	code, _ := psrpc.GetErrorCode(err)
+	require.Equal(t, psrpc.FailedPrecondition, code, "unexpected error: %v", err)
+}
+
+// A secure outbound call is rejected before it is dialed unless its first hop
+// asks for TLS and is a hostname.
+func TestOutboundRequireSecureFirstHop(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		modify func(req *rpc.InternalCreateSIPParticipantRequest)
+		ok     bool
+	}{
+		{name: "tls hostname", modify: func(*rpc.InternalCreateSIPParticipantRequest) {}, ok: true},
+		{name: "udp", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Transport = livekit.SIPTransport_SIP_TRANSPORT_UDP
+		}},
+		{name: "auto", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Transport = livekit.SIPTransport_SIP_TRANSPORT_AUTO
+		}},
+		{name: "auto with tls uri", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Transport = livekit.SIPTransport_SIP_TRANSPORT_AUTO
+			req.SipRequestUri = &livekit.SIPRequestDest{Uri: &livekit.SIPRequestDest_Raw{Raw: "sip:+15550100@pbx.example.com;transport=tls"}}
+		}, ok: true},
+		{name: "ip address", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Address = "203.0.113.10"
+		}},
+		{name: "routes tls hostname", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Headers = map[string]string{"Route": "<sip:proxy.example.com;transport=tls;lr>, <sips:other.example.com;transport=tls;lr>"}
+		}, ok: true},
+		{name: "later route udp", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Headers = map[string]string{"Route": "<sip:proxy.example.com;transport=tls;lr>, <sip:other.example.com;lr>"}
+		}},
+		{name: "route udp", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Headers = map[string]string{"route": "<sip:proxy.example.com;transport=udp;lr>"}
+		}},
+		{name: "route ip address", modify: func(req *rpc.InternalCreateSIPParticipantRequest) {
+			req.Headers = map[string]string{"Route": "<sip:203.0.113.10;transport=tls;lr>"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRequireSecureTestSIP(t)
+			req := secureOutboundRequest()
+			tc.modify(req)
+			if !tc.ok {
+				_, err := h.manager.CreateSIPParticipant(t.Context(), req)
+				requireFailedPrecondition(t, err)
+				_, err = h.client.WaitTransactionTimeout(200*time.Millisecond, req.SipCallId, "")
+				require.Error(t, err, "the call must not be dialed")
+				return
+			}
+			go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
+			tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+			require.Equal(t, sip.INVITE, tr.req.Method)
+			// The peer may send in-dialog requests to our Contact: it must ask for TLS too.
+			contact := tr.req.Contact()
+			require.NotNil(t, contact)
+			ctr, _ := contact.Address.UriParams.Get("transport")
+			require.Equal(t, "tls", strings.ToLower(ctr), "contact: %s", contact.Address.String())
+			require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusServiceUnavailable, "Service Unavailable", nil)))
+		})
+	}
+}
+
+func TestCheckSecureHops(t *testing.T) {
+	const tlsURI = "sip:+15550100@pbx.example.com;transport=tls"
+	for _, tc := range []struct {
+		name    string
+		uri     string
+		headers map[string]string
+		ok      bool
+	}{
+		{name: "tls", uri: tlsURI, ok: true},
+		{name: "sips with tls", uri: "sips:+15550100@pbx.example.com;transport=tls", ok: true},
+		// sipgo sends a sips: URI without a transport over UDP.
+		{name: "sips without transport", uri: "sips:+15550100@pbx.example.com"},
+		{name: "sips over tcp", uri: "sips:+15550100@pbx.example.com;transport=tcp"},
+		{name: "no transport", uri: "sip:+15550100@pbx.example.com"},
+		{name: "tcp", uri: "sip:+15550100@pbx.example.com;transport=tcp"},
+		{name: "ip address", uri: "sip:+15550100@203.0.113.10;transport=tls"},
+		{name: "ipv6 address", uri: "sip:+15550100@[2001:db8::1];transport=tls"},
+		{name: "tls uri, udp route", uri: tlsURI, headers: map[string]string{"Route": "<sip:proxy.example.com;lr>"}},
+		{name: "tls routes", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;transport=tls;lr>,<sip:b.example.com;transport=tls;lr>"}, ok: true},
+		{name: "second route udp", uri: tlsURI, headers: map[string]string{"route": "<sips:a.example.com;transport=tls;lr>, <sip:b.example.com;lr>"}},
+		{name: "route ip address", uri: tlsURI, headers: map[string]string{"Route": "<sips:203.0.113.10;transport=tls;lr>"}},
+		// Without brackets, ;transport is a header parameter, not a URI one.
+		{name: "route without brackets, transport param", uri: tlsURI, headers: map[string]string{"Route": "sip:a.example.com;transport=tls;lr"}},
+		{name: "route without brackets, sips", uri: tlsURI, headers: map[string]string{"Route": "sips:a.example.com;lr"}},
+		{name: "route sips without transport", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>"}},
+		// sipgo fails to parse a bare entry after ", ", so sipfe would too.
+		{name: "route bare entry after another", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>, sips:b.example.com"}},
+		{name: "route display name with comma", uri: tlsURI, headers: map[string]string{"Route": `"Proxy, Inc" <sips:a.example.com;transport=tls;lr>`}, ok: true},
+		// sipgo, and so sipfe, ignores text after an entry's URI: b isn't a hop.
+		{name: "route text between entries", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;transport=tls;lr> sip:b.example.com;transport=udp, <sips:c.example.com;transport=tls;lr>"}, ok: true},
+		{name: "route empty entry", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;lr>,"}},
+		{name: "route empty", uri: tlsURI, headers: map[string]string{"Route": ""}},
+		{name: "route invalid", uri: tlsURI, headers: map[string]string{"Route": "garbage"}},
+		{name: "tls uri, udp route under another key", uri: tlsURI, headers: map[string]string{"Route": "<sips:a.example.com;transport=tls;lr>", "ROUTE": "<sip:b.example.com;lr>"}},
+		{name: "other headers ignored", uri: tlsURI, headers: map[string]string{"X-Foo": "<sip:b.example.com>"}, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uri := &sip.Uri{}
+			require.NoError(t, esip.ParseUri(tc.uri, uri))
+			err := verifySecureURIs(uri, tc.headers)
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+// A secure outbound call is hung up when the handler reports its 200 OK
+// as insecure, and continues otherwise.
+func TestOutboundRequireSecureChecksAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{name: "secure", ok: true},
+		{name: "insecure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checked atomic.Bool
+			h := newRequireSecureTestSIPWith(t, func(msg sip.Message) bool {
+				// Called from the outbound call's goroutine: record, don't fail.
+				resp, isResp := msg.(*sip.Response)
+				checked.Store(isResp && resp.StatusCode == sip.StatusOK)
+				return tc.ok
+			})
+			req := secureOutboundRequest()
+			req.WaitUntilAnswered = true
+			errc := make(chan error, 1)
+			go func() {
+				_, err := h.manager.CreateSIPParticipant(t.Context(), req)
+				errc <- err
+			}()
+
+			tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+			require.Equal(t, sip.INVITE, tr.req.Method)
+			resp := sip.NewSDPResponseFromRequest(tr.req, srtpAnswer(t, tr.req.Body()))
+			require.NoError(t, tr.transaction.SendResponse(resp))
+
+			ack := h.WaitRequest(t, time.Second, req.SipCallId, "")
+			require.Equal(t, sip.ACK, ack.req.Method)
+			require.True(t, checked.Load(), "the 200 OK must be checked")
+			if tc.ok {
+				_, err := h.client.WaitTransactionTimeout(300*time.Millisecond, req.SipCallId, "")
+				require.Error(t, err, "the call must not be hung up")
+				return
+			}
+			answerBYE(t, h, time.Second, req.SipCallId)
+			select {
+			case err := <-errc:
+				requireFailedPrecondition(t, err)
+				require.ErrorAs(t, err, new(insecureSignalingError))
+			case <-time.After(5 * time.Second):
+				t.Fatal("CreateSIPParticipant did not return")
+			}
+		})
+	}
+}
+
+// A re-INVITE on a secure outbound call is rejected when the handler reports
+// it as insecure, and the call stays up either way.
+func TestOutboundRequireSecureReinvite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{name: "secure", ok: true},
+		{name: "insecure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewServiceTest(t, nil)
+			call, oc, _ := st.CreateOutboundCall(t)
+			st.Handler.(*TestHandler).IsSecureFunc = func(msg sip.Message) bool {
+				req, isReq := msg.(*sip.Request)
+				return isReq && req.Method == sip.INVITE && tc.ok
+			}
+			// The test call isn't dialed over TLS; mark it secure once it is up.
+			// cmu orders this before the re-INVITE handler reads it.
+			st.Manager.cmu.Lock()
+			oc.sipConf.requireSecure = true
+			st.Manager.cmu.Unlock()
+
+			req, _, err := call.Invite(call.localSDP)
+			require.NoError(t, err)
+			resp := st.TestUA.TransactionRequest(t, req, false)
+			if tc.ok {
+				require.Equal(t, sip.StatusOK, resp.StatusCode)
+			} else {
+				require.Equal(t, sip.StatusForbidden, resp.StatusCode)
+				require.Equal(t, "Secure Transport Required", resp.Reason)
+			}
+			require.False(t, oc.stopped.IsBroken(), "the call must stay up")
+		})
+	}
 }
 
 // A secure outbound call is rejected before it is dialed if its media
@@ -145,10 +364,7 @@ func TestOutboundRequireSecureRejectsInsecureMediaConfig(t *testing.T) {
 // SRTP-only offer.
 func TestOutboundRequireSecureOffersSRTP(t *testing.T) {
 	h := newRequireSecureTestSIP(t)
-	req := MinimalCreateSIPParticipantRequest()
-	req.FeatureFlags = map[string]string{testRequireSecureFlag: "true"}
-	enc := livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_REQUIRE
-	req.Media = &livekit.SIPMediaConfig{Encryption: &enc}
+	req := secureOutboundRequest()
 	go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
 
 	tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
@@ -231,6 +447,17 @@ func srtpOffer(t *testing.T, st *serviceTest) []byte {
 	data, err := offer.SDP.Marshal()
 	require.NoError(t, err)
 	return data
+}
+
+func srtpAnswer(t *testing.T, offer []byte) []byte {
+	t.Helper()
+	o, err := sdp.ParseOfferWith(defaultCodecs, offer)
+	require.NoError(t, err)
+	answer, _, err := o.Answer(netip.MustParseAddr("4.3.2.1"), 0xB00, sdp.EncryptionRequire)
+	require.NoError(t, err)
+	body, err := answer.SDP.Marshal()
+	require.NoError(t, err)
+	return body
 }
 
 // A secure inbound call is rejected if its INVITE isn't secure.
