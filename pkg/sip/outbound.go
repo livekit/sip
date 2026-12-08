@@ -826,7 +826,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.mon.SDPSize(len(sdpOfferData), true, false)
-	c.log().Debugw("SDP offer", "sdp", string(sdpOfferData))
+	c.log().Debugw("SDP offer", "sdp", redactSDP(sdpOfferData))
 	joinDur := c.mon.JoinDur()
 
 	c.mon.InviteReq()
@@ -865,7 +865,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 	}
 	c.sigTs.AcceptTime = time.Now()
 	c.mon.SDPSize(len(sdpResp), false, true)
-	c.log().Debugw("SDP answer", "sdp", string(sdpResp))
+	c.log().Debugw("SDP answer", "sdp", redactSDP(sdpResp))
 
 	c.setLog(LoggerWithHeaders(c.log(), c.cc))
 
@@ -949,11 +949,11 @@ func (c *outboundCall) transferCall(ctx context.Context, transferTo string, head
 
 	err = c.cc.transferCall(ctx, transferTo, headers, c.closing.Watch())
 	if err != nil {
-		c.log().Infow("outbound call failed to transfer", "error", err, "transferTo", transferTo)
+		c.log().Infow("outbound call failed to transfer", "error", err)
 		return transferID, err
 	}
 
-	c.log().Infow("outbound call transferred", "transferTo", transferTo)
+	c.log().Infow("outbound call transferred")
 
 	// Give time for the peer to hang up first, but hang up ourselves if this doesn't happen within 1 second
 	time.AfterFunc(referByeTimeout, func() {
