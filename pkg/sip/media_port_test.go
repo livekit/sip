@@ -974,3 +974,36 @@ func TestParseSDPWithRecovery(t *testing.T) {
 		require.Equal(t, stats.ClientError("sdp-error"), f.Term)
 	})
 }
+
+func TestRedactSDP(t *testing.T) {
+	in := "v=0\r\n" +
+		"m=audio 4000 RTP/SAVP 0\r\n" +
+		"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^20|1:4\r\n" +
+		"a=crypto:2 AES_256_CM_HMAC_SHA1_80 inline:d0RmdmcmVCspeEc3QGZiNWpVLFJhQX1cfHAwJSoj+/=;INLINE:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\r\n" +
+		"k=base64:c2VjcmV0LWstbGluZS1rZXk=\r\n" +
+		"k=prompt\r\n" +
+		"a=key-mgmt:mikey AQAFgM0XflABAAAAAAAAAAAAAAsAyO\r\n" +
+		"a=key-mgmt: mikey AQAFgM0XspaceAAAAAAAAAAsAyO\r\n"
+	out := redactSDP([]byte(in))
+	require.NotContains(t, out, "WVNfX19zZW1jdGwg")
+	require.NotContains(t, out, "d0RmdmcmVCspeEc3")
+	require.NotContains(t, out, "QUJDREVGR0hJSktM")
+	require.Contains(t, out, "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:REDACTED|2^20|1:4\r\n")
+	require.Contains(t, out, "a=crypto:2 AES_256_CM_HMAC_SHA1_80 inline:REDACTED;inline:REDACTED\r\n")
+	require.NotContains(t, out, "c2VjcmV0")
+	require.NotContains(t, out, "AQAFgM0X")
+	require.Contains(t, out, "k=base64:REDACTED\r\n")
+	require.Contains(t, out, "k=prompt\r\n")
+	require.Contains(t, out, "a=key-mgmt:mikey REDACTED\r\n")
+	require.NotContains(t, out, "AQAFgM0Xspace")
+	require.Contains(t, out, "a=key-mgmt: mikey REDACTED\r\n")
+	require.Contains(t, out, "m=audio 4000 RTP/SAVP 0\r\n")
+}
+
+func TestRedactErr(t *testing.T) {
+	require.NoError(t, redactErr(nil))
+	err := fmt.Errorf("cannot parse srtp profile %q: %v", "1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^x", errors.New("invalid lifetime"))
+	out := redactErr(err).Error()
+	require.NotContains(t, out, "WVNfX19zZW1jdGwg")
+	require.Contains(t, out, `inline:REDACTED|2^x`)
+}

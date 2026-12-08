@@ -1112,7 +1112,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	rejectMedia := func(err error) error {
 		sipReason, reasonPhrase := sip.StatusInternalServerError, ""
-		log := log.WithValues("sdp", string(sdpOffer))
+		log := log.WithValues("sdp", redactSDP(sdpOffer))
 		status, term := callDropped, stats.ServerError("media-failed")
 		if errors.Is(err, sdp.ErrNoCommonMedia) {
 			status, term = callMediaFailed, stats.ClientError("no-common-codec")
@@ -1125,9 +1125,9 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 			sipReason, reasonPhrase = sip.StatusNotAcceptableHere, "Invalid SDP"
 		}
 		if sipReason >= 500 {
-			log.Errorw("Cannot start media", err)
+			log.Errorw("Cannot start media", redactErr(err))
 		} else {
-			log.Warnw("Cannot start media", err)
+			log.Warnw("Cannot start media", redactErr(err))
 		}
 		c.cc.RespondAndDrop(sipReason, reasonPhrase)
 		c.close(ctx, EndCall{
@@ -1513,13 +1513,10 @@ func (c *inboundCall) negotiateMedia(sdpOffer []byte) ([]byte, error) {
 	}
 	defer c.mon.StageDurTimer("start-media")()
 
-	c.log().Debugw("SDP offer", "sdp", string(sdpOffer))
-
 	answerData, err := c.media.GenerateAnswer(sdpOffer)
 	if err != nil {
 		return nil, err
 	}
-	c.log().Debugw("SDP answer", "sdp", string(answerData))
 
 	if err = c.updateCallStateAudioLocked(); err != nil {
 		return nil, err
@@ -1540,7 +1537,6 @@ func (c *inboundCall) negotiateMediaForLateAnswer(answerData []byte) error {
 	}
 	defer c.mon.StageDurTimer("process-late-answer")()
 
-	c.log().Debugw("Late SDP answer", "sdp", string(answerData))
 	if err := c.media.ProcessAnswer(answerData); err != nil {
 		return err
 	}
