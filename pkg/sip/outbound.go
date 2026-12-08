@@ -601,7 +601,7 @@ func (c *outboundCall) dialSIP(ctx context.Context) error {
 		// Write initial DTMF to SIP
 		dtmfWriter := c.media.GetOutboundDTMFWriter()
 		if err := dtmfWriter.WriteSample(digits); err != nil {
-			return fmt.Errorf("error writing digits (%s): %w", digits, err)
+			return fmt.Errorf("error writing digits: %w", err)
 		}
 	}
 	c.setStatusWith(CallActive, answered)
