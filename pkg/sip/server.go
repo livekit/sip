@@ -121,10 +121,11 @@ type CallDispatch struct {
 }
 
 type CallIdentifier struct {
-	TraceID   traceid.ID
-	ProjectID string
-	CallID    string
-	SipCallID string
+	TraceID       traceid.ID
+	ProjectID     string
+	CallID        string
+	SipCallID     string
+	RequireSecure bool
 }
 
 type MediaProcessorOpts struct {
