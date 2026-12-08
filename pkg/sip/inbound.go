@@ -1429,11 +1429,11 @@ func (w *pinDTMFWriter) Close() error {
 
 func (w *pinDTMFWriter) WriteSample(sample string) error {
 	if len(sample) != 1 {
-		return fmt.Errorf("invalid DTMF sample length %d: %v", len(sample), sample)
+		return fmt.Errorf("invalid DTMF sample length %d", len(sample))
 	}
 	code, tones := dtmf.Tone(byte(sample[0]))
 	if len(tones) == 0 {
-		return fmt.Errorf("invalid DTMF sample %v", sample)
+		return errors.New("invalid DTMF sample")
 	}
 	ev := dtmf.Event{
 		Code:  byte(code),
@@ -1660,7 +1660,7 @@ func (c *inboundCall) pinPrompt(ctx context.Context, trunkID string) (disp CallD
 				// End of the pin
 				noPin = pin == ""
 
-				c.log().Infow("Checking Pin for SIP call", "pin", pin, "noPin", noPin)
+				c.log().Infow("Checking Pin for SIP call", "noPin", noPin)
 				// from here on the caller waits on us, not on their own input
 				dispStart := time.Now()
 				disp = c.cm.handler.DispatchCall(ctx, &CallInfo{
@@ -1686,12 +1686,12 @@ func (c *inboundCall) pinPrompt(ctx context.Context, trunkID string) (disp CallD
 					c.appendLogValues("sipRule", disp.DispatchRuleID)
 				}
 				if disp.Result == DispatchServiceUnavailable {
-					c.log().Warnw("Rejecting call, dispatch evaluation failed", nil, "pin", pin, "noPin", noPin)
+					c.log().Warnw("Rejecting call, dispatch evaluation failed", nil, "noPin", noPin)
 					c.closeWithTerm(ctx, stats.ServerError("dispatch-error"))
 					return disp, false, psrpc.NewErrorf(psrpc.Unavailable, "dispatch rule evaluation unavailable")
 				}
 				if disp.Result != DispatchAccept || disp.Room.RoomName == "" {
-					c.log().Infow("Rejecting call", "pin", pin, "noPin", noPin)
+					c.log().Infow("Rejecting call", "noPin", noPin)
 					c.playAudio(ctx, c.cm.res.wrongPin)
 					c.closeWithTerm(ctx, stats.ClientError("wrong-pin"))
 					return disp, false, psrpc.NewErrorf(psrpc.PermissionDenied, "wrong pin")

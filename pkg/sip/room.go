@@ -916,11 +916,11 @@ func (w *inboundDTMFWriter) Close() error {
 
 func (w *inboundDTMFWriter) WriteSample(sample string) error {
 	if len(sample) != 1 {
-		return fmt.Errorf("invalid DTMF sample length %d: %v", len(sample), sample)
+		return fmt.Errorf("invalid DTMF sample length %d", len(sample))
 	}
 	code, tones := dtmf.Tone(byte(sample[0]))
 	if len(tones) == 0 {
-		return fmt.Errorf("invalid DTMF sample %v", sample)
+		return errors.New("invalid DTMF sample")
 	}
 	return w.send(&livekit.SipDTMF{
 		Code:  uint32(code),
