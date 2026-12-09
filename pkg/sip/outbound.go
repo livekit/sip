@@ -477,10 +477,11 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 				ctx, span := Tracer.Start(ctx, "sip.outbound.OnSessionEnd")
 				defer span.End()
 				c.cm.handler.OnSessionEnd(ctx, &CallIdentifier{
-					TraceID:   tid,
-					ProjectID: c.projectID,
-					CallID:    callID,
-					SipCallID: c.cc.SIPCallID(),
+					TraceID:       tid,
+					ProjectID:     c.projectID,
+					CallID:        callID,
+					SipCallID:     c.cc.SIPCallID(),
+					RequireSecure: c.sipConf.requireSecure,
 				}, state, end.Term.Reason)
 			}(c.tid)
 		}

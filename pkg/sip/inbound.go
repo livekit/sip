@@ -1853,17 +1853,18 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 		}
 
 		state := c.state
-		go func(tid traceid.ID) {
+		go func(tid traceid.ID, requireSecure bool) {
 			ctx := context.WithoutCancel(ctx)
 			ctx, span := Tracer.Start(ctx, "sip.inbound.OnSessionEnd")
 			defer span.End()
 			h.OnSessionEnd(ctx, &CallIdentifier{
-				TraceID:   tid,
-				ProjectID: c.projectID,
-				CallID:    c.call.LkCallId,
-				SipCallID: c.call.SipCallId,
+				TraceID:       tid,
+				ProjectID:     c.projectID,
+				CallID:        c.call.LkCallId,
+				SipCallID:     c.call.SipCallId,
+				RequireSecure: requireSecure,
 			}, state, end.Term.Reason)
-		}(c.tid)
+		}(c.tid, c.requireSecure.Load())
 	}
 
 	c.cancel()

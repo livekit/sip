@@ -16,6 +16,7 @@ package sip
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"strings"
 	"sync/atomic"
@@ -552,6 +553,83 @@ func TestInboundRequireSecureLateOfferAck(t *testing.T) {
 			}
 			c.expectBye(t, ctx)
 			c.expectClosedWithoutMedia(t)
+		})
+	}
+}
+
+// onSessionEndIDs records the CallIdentifier of each call that ends.
+func onSessionEndIDs(st *serviceTest) <-chan *CallIdentifier {
+	ch := make(chan *CallIdentifier, 4)
+	st.Handler.(*TestHandler).OnSessionEndFunc = func(_ context.Context, id *CallIdentifier, _ *CallState, _ string) {
+		ch <- id
+	}
+	return ch
+}
+
+func requireSessionEnd(t *testing.T, ch <-chan *CallIdentifier) *CallIdentifier {
+	t.Helper()
+	select {
+	case id := <-ch:
+		return id
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnSessionEnd was not called")
+		return nil
+	}
+}
+
+// OnSessionEnd tells the handler that a call was required to be secure, even
+// when the call was rejected for not being secure.
+func TestInboundRequireSecureOnSessionEnd(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	requireSecureHandler(st, livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_DISABLE)
+	ends := onSessionEndIDs(st)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	res := getFinalResponseOrFail(t, ctx, sendInvite(t, st))
+	require.Equal(t, sip.StatusForbidden, res.StatusCode)
+	require.True(t, requireSessionEnd(t, ends).RequireSecure)
+}
+
+func TestInboundRequireSecureNotSetOnSessionEnd(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	requireSecureHandler(st, livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_DISABLE)
+	st.Handler.(*TestHandler).RequireSecureFunc = nil
+	ends := onSessionEndIDs(st)
+
+	call, ic := st.CreateInboundCall(t)
+	require.Eventually(t, ic.started.IsBroken, 5*time.Second, 10*time.Millisecond)
+	st.TestUA.TransactionRequest(t, call.NewRequest(sip.BYE), true)
+	require.False(t, requireSessionEnd(t, ends).RequireSecure)
+}
+
+// OnSessionEnd tells the handler whether an outbound call was required to be
+// secure.
+func TestOutboundRequireSecureOnSessionEnd(t *testing.T) {
+	for _, secure := range []bool{true, false} {
+		t.Run(fmt.Sprintf("secure=%v", secure), func(t *testing.T) {
+			ends := make(chan *CallIdentifier, 4)
+			h := NewTestSIP(t, TestSIPConfig{Handler: &TestHandler{
+				RequireSecureFunc: func(flags map[string]string) bool {
+					return flags[testRequireSecureFlag] == "true"
+				},
+				IsSecureFunc: func(sip.Message) bool { return true },
+				OnSessionEndFunc: func(_ context.Context, id *CallIdentifier, _ *CallState, _ string) {
+					ends <- id
+				},
+			}})
+			req := secureOutboundRequest()
+			if !secure {
+				req.FeatureFlags = nil
+			}
+			go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
+
+			tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+			require.Equal(t, sip.INVITE, tr.req.Method)
+			require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusServiceUnavailable, "Service Unavailable", nil)))
+			id := requireSessionEnd(t, ends)
+			require.Equal(t, req.SipCallId, id.CallID)
+			require.Equal(t, secure, id.RequireSecure)
 		})
 	}
 }
