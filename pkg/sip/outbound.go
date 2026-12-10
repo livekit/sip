@@ -830,7 +830,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.mon.SDPSize(len(sdpOfferData), true, false)
-	c.log().Debugw("SDP offer", "sdp", string(sdpOfferData))
+	c.log().Debugw("SDP offer", "sdp", redactSDP(sdpOfferData))
 	joinDur := c.mon.JoinDur()
 
 	c.mon.InviteReq()
@@ -879,7 +879,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 	}
 	sdpResp := resp.Body()
 	c.mon.SDPSize(len(sdpResp), false, true)
-	c.log().Debugw("SDP answer", "sdp", string(sdpResp))
+	c.log().Debugw("SDP answer", "sdp", redactSDP(sdpResp))
 
 	c.setLog(LoggerWithHeaders(c.log(), c.cc))
 
