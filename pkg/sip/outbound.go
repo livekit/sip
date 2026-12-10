@@ -1397,8 +1397,12 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 	for _, route := range c.routeHeaders {
 		req.PrependHeader(sip.NewHeader("Route", route))
 	}
-	if len(c.routeHeaders) != 0 && c.cli.conf.OutboundRouteLocalVia {
-		req.PrependHeader(c.localVia(req))
+	tr := req.Transport()
+	if len(c.routeHeaders) != 0 && useLocalVia(c.cli.conf, tr) {
+		req.PrependHeader(newVia(tr, c.cli.sconf.SignalingIPLocal, c.cli.conf.LocalViaPort))
+	} else {
+		// What sipgo adds: the signaling IP, and the port the transport layer sends from.
+		req.PrependHeader(newVia(tr, c.cli.sconf.SignalingIP, 0))
 	}
 
 	cseq := requestCSeq(req)
@@ -1456,19 +1460,6 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 		})
 	}
 	return req, resp, err
-}
-
-// localVia returns a Via for req with the local signaling IP as its host.
-func (c *sipOutbound) localVia(req *sip.Request) *sip.ViaHeader {
-	via := &sip.ViaHeader{
-		ProtocolName:    "SIP",
-		ProtocolVersion: "2.0",
-		Transport:       req.Transport(),
-		Host:            c.cli.sconf.SignalingIPLocal.String(),
-		Params:          sip.NewParams(),
-	}
-	via.Params.Add("branch", sip.GenerateBranchN(16))
-	return via
 }
 
 func (c *sipOutbound) WriteRequest(req *sip.Request) error {

@@ -1191,3 +1191,46 @@ func TestInboundCallControllerRinging(t *testing.T) {
 	require.NoError(t, tx.Cancel())
 	require.Equal(t, sip.StatusCode(487), getFinalResponseOrFail(t, ctx, tx).StatusCode)
 }
+
+func TestInboundLocalVia(t *testing.T) {
+	localIP := netip.MustParseAddr("10.1.2.3")
+
+	for _, tc := range []struct {
+		name     string
+		localVia bool
+		tcp      bool
+		expLocal bool
+	}{
+		{name: "local via over TCP", localVia: true, tcp: true, expLocal: true},
+		{name: "local via over UDP", localVia: true, tcp: false},
+		{name: "local via unset", localVia: false, tcp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewServiceTest(t, nil)
+			if tc.localVia {
+				st.Manager.conf.LocalViaPort = 9999
+			}
+			st.Manager.sconf.SignalingIPLocal = localIP // differs from SignalingIP
+
+			var opts []createCallTestOption
+			if tc.tcp {
+				opts = append(opts, overTCP)
+			}
+			call, ic := st.CreateInboundCall(t, opts...)
+			byes := call.RegisterRequestChannel("BYE")
+			require.NoError(t, ic.Close())
+			bye := expectBye(t, byes, 200, "OK")
+
+			require.Len(t, bye.GetHeaders("Via"), 1)
+			via := bye.Via()
+			require.NotEmpty(t, via.Params.GetOr("branch", ""))
+			// Not the port: the BYE goes out on the INVITE's TCP connection, and sipgo replaces the
+			// Via port with that connection's local port.
+			if tc.expLocal {
+				require.Equal(t, localIP.String(), via.Host)
+			} else {
+				require.Equal(t, st.Manager.sconf.SignalingIP.String(), via.Host)
+			}
+		})
+	}
+}

@@ -887,23 +887,31 @@ func TestOutboundCallController(t *testing.T) {
 }
 
 func TestOutboundRouteLocalVia(t *testing.T) {
-	const route = "<sip:proxy.local:40004;transport=tcp;lr>"
+	const (
+		tcpRoute  = "<sip:proxy.local:40004;transport=tcp;lr>"
+		udpRoute  = "<sip:proxy.local:40004;lr>"
+		localPort = 9999
+	)
 	localIP := netip.MustParseAddr("10.1.2.3")
 
 	for _, tc := range []struct {
 		name      string
 		localVia  bool
+		route     string
 		routeFlag bool
 		expLocal  bool
 	}{
-		{name: "local via with route", localVia: true, routeFlag: true, expLocal: true},
-		{name: "local via without route", localVia: true, routeFlag: false, expLocal: false},
-		{name: "route without local via", localVia: false, routeFlag: true, expLocal: false},
+		{name: "local via with TCP route", localVia: true, route: tcpRoute, routeFlag: true, expLocal: true},
+		{name: "local via with UDP route", localVia: true, route: udpRoute, routeFlag: true},
+		{name: "local via without route", localVia: true, route: tcpRoute, routeFlag: false},
+		{name: "route without local via", localVia: false, route: tcpRoute, routeFlag: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := NewTestSIP(t, TestSIPConfig{})
-			h.Client.conf.OutboundRouteHeaders = []string{route}
-			h.Client.conf.OutboundRouteLocalVia = tc.localVia
+			h.Client.conf.OutboundRouteHeaders = []string{tc.route}
+			if tc.localVia {
+				h.Client.conf.LocalViaPort = localPort
+			}
 			h.Client.sconf.SignalingIPLocal = localIP // differs from SignalingIP
 
 			req := MinimalCreateSIPParticipantRequest()
@@ -920,17 +928,16 @@ func TestOutboundRouteLocalVia(t *testing.T) {
 			require.NotNil(t, tr)
 			require.Equal(t, sip.INVITE, tr.req.Method)
 
-			via := tr.req.Via()
-			if !tc.expLocal {
-				if via != nil {
-					require.NotEqual(t, localIP.String(), via.Host)
-				}
-				return
-			}
-			require.NotNil(t, via)
-			require.Equal(t, localIP.String(), via.Host)
-			require.NotEmpty(t, via.Params.GetOr("branch", ""))
 			require.Len(t, tr.req.GetHeaders("Via"), 1)
+			via := tr.req.Via()
+			require.NotEmpty(t, via.Params.GetOr("branch", ""))
+			if tc.expLocal {
+				require.Equal(t, localIP.String(), via.Host)
+				require.Equal(t, localPort, via.Port)
+				require.Equal(t, "TCP", via.Transport)
+			} else {
+				require.Equal(t, h.Client.sconf.SignalingIP.String(), via.Host)
+			}
 		})
 	}
 }

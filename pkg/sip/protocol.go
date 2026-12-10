@@ -239,6 +239,25 @@ func callTransportFromReq(req *sip.Request) Transport {
 	return ""
 }
 
+// newVia returns the Via for a request we originate, with a new branch. A zero port lets the
+// transport layer fill in the port it sends from.
+func newVia(transport string, host netip.Addr, port int) *sip.ViaHeader {
+	via := &sip.ViaHeader{
+		ProtocolName:    "SIP",
+		ProtocolVersion: "2.0",
+		Transport:       transport,
+		Host:            host.String(),
+		Port:            port,
+		Params:          sip.NewParams(),
+	}
+	via.Params.Add("branch", sip.GenerateBranchN(16))
+	return via
+}
+
+func useLocalVia(conf *config.Config, transport string) bool {
+	return conf.LocalViaPort != 0 && strings.EqualFold(transport, string(TransportTCP))
+}
+
 // legTransportFromReq returns the SIP transport used between SIP server and LK SIP edge.
 // For the transport used between LK SIP and the provider, see callTransportFromReq.
 func legTransportFromReq(req *sip.Request) Transport {

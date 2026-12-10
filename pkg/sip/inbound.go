@@ -2764,19 +2764,14 @@ func (c *sipInbound) swapSrcDst(req *sip.Request) (fallback string) {
 	return fallback
 }
 
+// generateViaHeader returns either the local Via, when local_via_port is set (inbound calls come
+// through a proxy on the local network), or the Via with the signaling IP and SIP port.
 func (c *sipInbound) generateViaHeader(req *sip.Request) *sip.ViaHeader {
-	newvia := &sip.ViaHeader{
-		ProtocolName:    "SIP",
-		ProtocolVersion: "2.0",
-		Transport:       req.Transport(),
-		Host:            c.cm.sconf.SignalingIP.String(), // This can be rewritten by transport layer
-		Port:            c.cm.conf.SIPPort,               // This can be rewritten by transport layer
-		Params:          sip.NewParams(),
+	tr := req.Transport()
+	if useLocalVia(c.cm.conf, tr) {
+		return newVia(tr, c.cm.sconf.SignalingIPLocal, c.cm.conf.LocalViaPort)
 	}
-	// NOTE: Consider length of branch configurable
-	newvia.Params.Add("branch", sip.GenerateBranchN(16))
-
-	return newvia
+	return newVia(tr, c.cm.sconf.SignalingIP, c.cm.conf.SIPPort) // The transport layer may rewrite these
 }
 
 func (c *sipInbound) setCSeq(req *sip.Request) {
