@@ -236,8 +236,13 @@ func reasonHeaders(resp *sip.Response) string {
 	if s := strings.Join(vals, ", "); len(s) <= maxReasonLen {
 		return s
 	}
-	var b strings.Builder
+	// One header line may carry several comma-separated values.
+	var split []string
 	for _, v := range vals {
+		split = append(split, splitOutsideQuotes(v, ',')...)
+	}
+	var b strings.Builder
+	for _, v := range split {
 		v = withoutReasonText(v)
 		sep := 0
 		if b.Len() > 0 {
@@ -255,19 +260,48 @@ func reasonHeaders(resp *sip.Response) string {
 }
 
 // withoutReasonText drops the free-form text parameter of a Reason value
-// (RFC 3326 reason-text, always quoted), keeping the protocol and cause.
+// (RFC 3326 reason-text), keeping the protocol, the cause and any other
+// parameter. Parameter names are case-insensitive and SIP allows whitespace
+// around ";" and "=" (RFC 3261 25.1).
 func withoutReasonText(v string) string {
-	i := strings.Index(strings.ToLower(v), ";text=")
-	if i < 0 {
-		return v
+	parts := splitOutsideQuotes(v, ';')
+	kept := parts[:0]
+	for i, p := range parts {
+		name, _, _ := strings.Cut(p, "=")
+		if i > 0 && strings.EqualFold(strings.TrimSpace(name), "text") {
+			continue
+		}
+		kept = append(kept, p)
 	}
-	rest := v[i+len(";text="):]
-	if strings.HasPrefix(rest, `"`) {
-		if end := strings.Index(rest[1:], `"`); end >= 0 {
-			return strings.TrimSpace(v[:i] + rest[end+2:])
+	return strings.Join(kept, ";")
+}
+
+// splitOutsideQuotes splits s at sep, except inside a quoted string (where a
+// backslash escapes the next byte), and drops empty parts. A quoted string
+// left open runs to the end of s.
+func splitOutsideQuotes(s string, sep byte) []string {
+	var parts []string
+	start, quoted, escaped := 0, false, false
+	add := func(p string) {
+		if p = strings.TrimSpace(p); p != "" {
+			parts = append(parts, p)
 		}
 	}
-	return strings.TrimSpace(v[:i])
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case escaped:
+			escaped = false
+		case quoted && c == '\\':
+			escaped = true
+		case c == '"':
+			quoted = !quoted
+		case c == sep && !quoted:
+			add(s[start:i])
+			start = i + 1
+		}
+	}
+	add(s[start:])
+	return parts
 }
 
 // authError wraps an auth sentinel with the last 401/407 response's detail

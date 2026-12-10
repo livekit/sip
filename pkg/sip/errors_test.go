@@ -254,6 +254,22 @@ func TestSIPStatusFromResponseReason(t *testing.T) {
 	st = sipStatusFromResponse(resp)
 	require.Equal(t, "Temporarily Unavailable", st.Status)
 
+	// Several values on one header line are budgeted one by one.
+	resp = sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", `SIP;cause=480;text="Unavailable, try later", Q.850;cause=18;text="`+strings.Repeat("z", 200)+`"`))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "Temporarily Unavailable [Reason: SIP;cause=480, Q.850;cause=18]", st.Status)
+
+	// Whitespace around ";" and "=", and escaped quotes in the text.
+	resp = sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", `Q.850;cause=18; text = "`+strings.Repeat("w", 220)+`"`))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "Temporarily Unavailable [Reason: Q.850;cause=18]", st.Status)
+	resp = sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", `Q.850;text="\"`+strings.Repeat("q", 220)+`\"";cause=18`))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "Temporarily Unavailable [Reason: Q.850;cause=18]", st.Status)
+
 	// The 5xx CPS matching still sees the reason phrase.
 	resp = sip.NewResponse(503, "CPS limit exceeded")
 	resp.AppendHeader(sip.NewHeader("Reason", "Q.850;cause=34"))
