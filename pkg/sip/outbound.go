@@ -1398,10 +1398,10 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 		req.PrependHeader(sip.NewHeader("Route", route))
 	}
 	tr := req.Transport()
-	if len(c.routeHeaders) != 0 && useLocalVia(c.cli.conf, tr) {
+	if useLocalVia(c.cli.conf, tr) {
 		req.PrependHeader(newVia(tr, c.cli.sconf.SignalingIPLocal, c.cli.conf.LocalViaPort))
 	} else {
-		// What sipgo adds: the signaling IP, and the port the transport layer sends from.
+		// When the port is 0, the transport layer fills in the port it sends from.
 		req.PrependHeader(newVia(tr, c.cli.sconf.SignalingIP, 0))
 	}
 

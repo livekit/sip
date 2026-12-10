@@ -895,16 +895,15 @@ func TestOutboundRouteLocalVia(t *testing.T) {
 	localIP := netip.MustParseAddr("10.1.2.3")
 
 	for _, tc := range []struct {
-		name      string
-		localVia  bool
-		route     string
-		routeFlag bool
-		expLocal  bool
+		name     string
+		localVia bool
+		route    string
+		expLocal bool
 	}{
-		{name: "local via with TCP route", localVia: true, route: tcpRoute, routeFlag: true, expLocal: true},
-		{name: "local via with UDP route", localVia: true, route: udpRoute, routeFlag: true},
-		{name: "local via without route", localVia: true, route: tcpRoute, routeFlag: false},
-		{name: "route without local via", localVia: false, route: tcpRoute, routeFlag: true},
+		{name: "local via with TCP route", localVia: true, route: tcpRoute, expLocal: true},
+		{name: "local via with UDP route", localVia: true, route: udpRoute},
+		{name: "local via without route", localVia: true, route: tcpRoute},
+		{name: "route without local via", localVia: false, route: tcpRoute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := NewTestSIP(t, TestSIPConfig{})
@@ -915,9 +914,6 @@ func TestOutboundRouteLocalVia(t *testing.T) {
 			h.Client.sconf.SignalingIPLocal = localIP // differs from SignalingIP
 
 			req := MinimalCreateSIPParticipantRequest()
-			if tc.routeFlag {
-				req.FeatureFlags = map[string]string{outboundRouteHeadersFeatureFlag: "true"}
-			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			go func() {
