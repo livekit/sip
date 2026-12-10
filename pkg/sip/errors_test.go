@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,6 +197,67 @@ func TestSIPStatusFromResponse(t *testing.T) {
 	resp.SetBody([]byte("some carrier body"))
 	st = sipStatusFromResponse(resp)
 	require.Equal(t, "CPS limit exceeded", st.Status)
+	res = classifyInviteError(fmt.Errorf("unexpected status from INVITE response: %w", st))
+	require.Equal(t, stats.ClientError("cps-limit-exceeded"), res.Term)
+}
+
+func TestSIPStatusFromResponseReason(t *testing.T) {
+	// A carrier that answers every failure with 480 carries the cause in Reason.
+	resp := sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", `Q.850;cause=18;text="NO_USER_RESPONSE"`))
+	st := sipStatusFromResponse(resp)
+	require.Equal(t, livekit.SIPStatusCode(480), st.Code)
+	require.Equal(t, `Temporarily Unavailable [Reason: Q.850;cause=18;text="NO_USER_RESPONSE"]`, st.Status)
+	res := classifyInviteError(fmt.Errorf("unexpected status from INVITE response: %w", st))
+	require.Equal(t, stats.ClientError("unavailable"), res.Term)
+
+	// Several Reason headers are kept in the order received.
+	resp = sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", "SIP;cause=480"))
+	resp.AppendHeader(sip.NewHeader("reason", "Q.850;cause=1"))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "Temporarily Unavailable [Reason: SIP;cause=480, Q.850;cause=1]", st.Status)
+
+	// X-Twilio-Error still replaces the reason phrase; Reason follows it.
+	resp = sip.NewResponse(404, "Not Found")
+	resp.AppendHeader(sip.NewHeader("X-Twilio-Error", "13224 Invalid phone number"))
+	resp.AppendHeader(sip.NewHeader("Reason", "Q.850;cause=1"))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "13224 Invalid phone number [Reason: Q.850;cause=1]", st.Status)
+
+	// An empty Reason header adds nothing.
+	resp = sip.NewResponse(486, "Busy Here")
+	resp.AppendHeader(sip.NewHeader("Reason", " "))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "Busy Here", st.Status)
+
+	// A text too long for the cap is dropped; the cause is never cut.
+	resp = sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", "Q.850;cause=18;text=\""+strings.Repeat("x", 500)+"\""))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "Temporarily Unavailable [Reason: Q.850;cause=18]", st.Status)
+
+	// A long first header leaves no room for a cut-off "cause=1" from the second.
+	resp = sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", "SIP;cause=480;text=\""+strings.Repeat("y", 170)+"\""))
+	resp.AppendHeader(sip.NewHeader("Reason", "Q.850;cause=18;text=\"NO_USER_RESPONSE\""))
+	st = sipStatusFromResponse(resp)
+	reason := strings.TrimSuffix(strings.TrimPrefix(st.Status, "Temporarily Unavailable [Reason: "), "]")
+	require.LessOrEqual(t, len(reason), maxReasonLen)
+	require.Equal(t, "SIP;cause=480, Q.850;cause=18", reason)
+
+	// Parameters after the text survive; a value that cannot fit at all is left out.
+	require.Equal(t, "Q.850;cause=18;x=1", withoutReasonText(`Q.850;cause=18;text="a;b";x=1`))
+	require.Equal(t, "Q.850;cause=18", withoutReasonText(`Q.850;cause=18;TEXT="unterminated`))
+	resp = sip.NewResponse(480, "Temporarily Unavailable")
+	resp.AppendHeader(sip.NewHeader("Reason", "Q.850;cause=18;"+strings.Repeat("p=1;", 60)))
+	st = sipStatusFromResponse(resp)
+	require.Equal(t, "Temporarily Unavailable", st.Status)
+
+	// The 5xx CPS matching still sees the reason phrase.
+	resp = sip.NewResponse(503, "CPS limit exceeded")
+	resp.AppendHeader(sip.NewHeader("Reason", "Q.850;cause=34"))
+	st = sipStatusFromResponse(resp)
 	res = classifyInviteError(fmt.Errorf("unexpected status from INVITE response: %w", st))
 	require.Equal(t, stats.ClientError("cps-limit-exceeded"), res.Term)
 }

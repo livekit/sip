@@ -197,6 +197,11 @@ func (e carrierBlockedError) ClassifyInvite() inviteFailure {
 // X-Twilio-Error header replaces it when present (e.g. Twilio 32202 bad trunk
 // credentials on a 403). The 5xx CPS/concurrency matching in
 // classifyInviteError reads it from Status.
+//
+// Any Reason header (RFC 3326) is appended as " [Reason: ...]". Some carriers
+// answer every failed call with one generic status (e.g. 480) and carry the
+// actual cause only there, e.g. Q.850 cause 1 (unallocated number) versus 18
+// (no user responding), so the caller needs it to tell the two apart.
 func sipStatusFromResponse(resp *sip.Response) *livekit.SIPStatus {
 	st := &livekit.SIPStatus{
 		Code:   livekit.SIPStatusCode(resp.StatusCode),
@@ -205,7 +210,64 @@ func sipStatusFromResponse(resp *sip.Response) *livekit.SIPStatus {
 	if h := resp.GetHeader("X-Twilio-Error"); h != nil {
 		st.Status = h.Value()
 	}
+	if r := reasonHeaders(resp); r != "" {
+		st.Status += " [Reason: " + r + "]"
+	}
 	return st
+}
+
+// maxReasonLen caps the Reason header text appended to SIPStatus.Status: the
+// remote side controls it.
+const maxReasonLen = 200
+
+// reasonHeaders joins the values of every Reason header in resp, in the order
+// received (e.g. `SIP;cause=480, Q.850;cause=18;text="NO_USER_RESPONSE"`),
+// within maxReasonLen bytes. A value is never cut, so a cut can never turn
+// cause=18 into cause=1: when they do not all fit, every value loses its text
+// parameter first, and a value that still does not fit is left out. Empty when
+// there is none.
+func reasonHeaders(resp *sip.Response) string {
+	var vals []string
+	for _, h := range resp.GetHeaders("Reason") {
+		if v := strings.TrimSpace(h.Value()); v != "" {
+			vals = append(vals, v)
+		}
+	}
+	if s := strings.Join(vals, ", "); len(s) <= maxReasonLen {
+		return s
+	}
+	var b strings.Builder
+	for _, v := range vals {
+		v = withoutReasonText(v)
+		sep := 0
+		if b.Len() > 0 {
+			sep = len(", ")
+		}
+		if b.Len()+sep+len(v) > maxReasonLen {
+			continue
+		}
+		if sep > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(v)
+	}
+	return b.String()
+}
+
+// withoutReasonText drops the free-form text parameter of a Reason value
+// (RFC 3326 reason-text, always quoted), keeping the protocol and cause.
+func withoutReasonText(v string) string {
+	i := strings.Index(strings.ToLower(v), ";text=")
+	if i < 0 {
+		return v
+	}
+	rest := v[i+len(";text="):]
+	if strings.HasPrefix(rest, `"`) {
+		if end := strings.Index(rest[1:], `"`); end >= 0 {
+			return strings.TrimSpace(v[:i] + rest[end+2:])
+		}
+	}
+	return strings.TrimSpace(v[:i])
 }
 
 // authError wraps an auth sentinel with the last 401/407 response's detail
