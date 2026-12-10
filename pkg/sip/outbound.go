@@ -1397,6 +1397,9 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 	for _, route := range c.routeHeaders {
 		req.PrependHeader(sip.NewHeader("Route", route))
 	}
+	if len(c.routeHeaders) != 0 && c.cli.conf.OutboundRouteLocalVia {
+		req.PrependHeader(c.localVia(req))
+	}
 
 	cseq := requestCSeq(req)
 	tx, err := c.cli.sipCli.TransactionRequest(req)
@@ -1453,6 +1456,19 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 		})
 	}
 	return req, resp, err
+}
+
+// localVia returns a Via for req with the local signaling IP as its host.
+func (c *sipOutbound) localVia(req *sip.Request) *sip.ViaHeader {
+	via := &sip.ViaHeader{
+		ProtocolName:    "SIP",
+		ProtocolVersion: "2.0",
+		Transport:       req.Transport(),
+		Host:            c.cli.sconf.SignalingIPLocal.String(),
+		Params:          sip.NewParams(),
+	}
+	via.Params.Add("branch", sip.GenerateBranchN(16))
+	return via
 }
 
 func (c *sipOutbound) WriteRequest(req *sip.Request) error {
