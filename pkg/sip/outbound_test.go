@@ -885,3 +885,52 @@ func TestOutboundCallController(t *testing.T) {
 		require.Equal(t, sip.StatusOK, resp.StatusCode)
 	})
 }
+
+func TestOutboundRouteLocalVia(t *testing.T) {
+	const route = "<sip:proxy.local:40004;transport=tcp;lr>"
+	localIP := netip.MustParseAddr("10.1.2.3")
+
+	for _, tc := range []struct {
+		name      string
+		localVia  bool
+		routeFlag bool
+		expLocal  bool
+	}{
+		{name: "local via with route", localVia: true, routeFlag: true, expLocal: true},
+		{name: "local via without route", localVia: true, routeFlag: false, expLocal: false},
+		{name: "route without local via", localVia: false, routeFlag: true, expLocal: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewTestSIP(t, TestSIPConfig{})
+			h.Client.conf.OutboundRouteHeaders = []string{route}
+			h.Client.conf.OutboundRouteLocalVia = tc.localVia
+			h.Client.sconf.SignalingIPLocal = localIP // differs from SignalingIP
+
+			req := MinimalCreateSIPParticipantRequest()
+			if tc.routeFlag {
+				req.FeatureFlags = map[string]string{outboundRouteHeadersFeatureFlag: "true"}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				_, _ = h.manager.CreateSIPParticipant(ctx, req)
+			}()
+
+			tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+			require.NotNil(t, tr)
+			require.Equal(t, sip.INVITE, tr.req.Method)
+
+			via := tr.req.Via()
+			if !tc.expLocal {
+				if via != nil {
+					require.NotEqual(t, localIP.String(), via.Host)
+				}
+				return
+			}
+			require.NotNil(t, via)
+			require.Equal(t, localIP.String(), via.Host)
+			require.NotEmpty(t, via.Params.GetOr("branch", ""))
+			require.Len(t, tr.req.GetHeaders("Via"), 1)
+		})
+	}
+}
