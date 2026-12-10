@@ -1513,10 +1513,13 @@ func (c *inboundCall) negotiateMedia(sdpOffer []byte) ([]byte, error) {
 	}
 	defer c.mon.StageDurTimer("start-media")()
 
+	c.log().Debugw("SDP offer", "sdp", redactSDP(sdpOffer))
+
 	answerData, err := c.media.GenerateAnswer(sdpOffer)
 	if err != nil {
 		return nil, err
 	}
+	c.log().Debugw("SDP answer", "sdp", redactSDP(answerData))
 
 	if err = c.updateCallStateAudioLocked(); err != nil {
 		return nil, err
@@ -1537,6 +1540,7 @@ func (c *inboundCall) negotiateMediaForLateAnswer(answerData []byte) error {
 	}
 	defer c.mon.StageDurTimer("process-late-answer")()
 
+	c.log().Debugw("Late SDP answer", "sdp", redactSDP(answerData))
 	if err := c.media.ProcessAnswer(answerData); err != nil {
 		return err
 	}
