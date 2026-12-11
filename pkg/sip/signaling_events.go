@@ -107,9 +107,11 @@ const (
 	// EventRemoteAudioReceived: the first audio frame from the remote side (the
 	// caller on an inbound call, the callee on an outbound call) that is above
 	// the silence threshold (see voiceThresholdDBFS) reached the room. Once per
-	// call. The remote audio reaches the room only after the 200 OK, so early
-	// media (ringback, announcements) does not count. On an inbound call with a
-	// PIN, the audio reaches the room only after the PIN.
+	// call. Early media (ringback, announcements) does not count: the remote
+	// audio reaches the room only after the 200 OK, unless the sip.early_media
+	// feature flag is set on an outbound call, and even then only frames after
+	// the 200 OK are reported. On an inbound call with a PIN, the audio reaches
+	// the room only after the PIN.
 	// Time is when the frame was written to the room, after decoding and the
 	// media processor (e.g. noise cancellation), if any. Background noise or
 	// in-band DTMF above the threshold also counts.
