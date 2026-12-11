@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -843,6 +844,64 @@ func TestInboundCallStatusCode(t *testing.T) {
 		require.NotNil(t, ended.CallStatusCode, "CallStatusCode must be set")
 		require.EqualValues(t, res.StatusCode, ended.CallStatusCode.Code, "the recorded status must be the one sent to the caller")
 	})
+
+	// The room can close while the call joins it. Then the publish fails, and the
+	// close reason decides the result: a removal of the room is a normal end, and
+	// any other reason is a failed setup.
+	for _, tc := range []struct {
+		name       string
+		reason     livekit.DisconnectReason
+		wantStatus livekit.SIPCallStatus
+		wantResult stats.TerminationResult
+		wantTerm   string
+	}{
+		{"PublishTrackErrorRoomDeleted", livekit.DisconnectReason_ROOM_DELETED, livekit.SIPCallStatus_SCS_DISCONNECTED, stats.ResultSuccess, "removed"},
+		{"PublishTrackErrorServerShutdown", livekit.DisconnectReason_SERVER_SHUTDOWN, livekit.SIPCallStatus_SCS_ERROR, stats.ResultServerError, "server-shutdown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var errTestPublishFailed = errors.New("test: connection closed")
+
+			initTest(t, newTestRoomConfig(&testRoomConfig{
+				inboundAudioErr:      errTestPublishFailed,
+				closeReasonOnPublish: tc.reason,
+			}))
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			call := newTestCall(st.TestUA, false)
+			req, localSDP, err := call.Invite(nil)
+			require.NoError(t, err)
+			call.SetLocalSDP(localSDP)
+
+			tx, err := st.TestUA.Client.TransactionRequest(req)
+			require.NoError(t, err)
+			defer tx.Terminate()
+
+			res := getFinalResponseOrFail(t, ctx, tx)
+			require.GreaterOrEqual(t, int(res.StatusCode), 400, "the call was never answered")
+
+			require.Eventually(t, func() bool {
+				last := states.Last()
+				return last != nil && last.EndedAtNs != 0
+			}, 5*time.Second, 10*time.Millisecond, "the ended call should be reported")
+
+			ended := states.Last()
+			require.Equal(t, tc.reason, ended.DisconnectReason)
+			require.Equal(t, tc.wantStatus, ended.CallStatus)
+			if tc.wantStatus == livekit.SIPCallStatus_SCS_ERROR {
+				require.Contains(t, ended.Error, errTestPublishFailed.Error(), "a failed setup must report its error")
+			} else {
+				require.Empty(t, ended.Error, "a removed room is not a failure")
+			}
+
+			i := slices.IndexFunc(states.Events(), func(ev SignalingEvent) bool { return ev.Type == EventCallEnded })
+			require.NotEqual(t, -1, i, "the call end must be reported")
+			ev := states.Events()[i]
+			require.Equal(t, string(tc.wantResult), ev.Result)
+			require.Equal(t, tc.wantTerm, ev.Reason)
+		})
+	}
 
 	t.Run("HangupDuringAccept", func(t *testing.T) {
 		initTest(t, nil)
