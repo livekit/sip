@@ -197,6 +197,11 @@ func (e carrierBlockedError) ClassifyInvite() inviteFailure {
 // X-Twilio-Error header replaces it when present (e.g. Twilio 32202 bad trunk
 // credentials on a 403). The 5xx CPS/concurrency matching in
 // classifyInviteError reads it from Status.
+//
+// Any Reason header (RFC 3326) is appended as " [Reason: ...]". Some carriers
+// answer every failed call with one generic status (e.g. 480) and carry the
+// actual cause only there, e.g. Q.850 cause 1 (unallocated number) versus 18
+// (no user responding), so the caller needs it to tell the two apart.
 func sipStatusFromResponse(resp *sip.Response) *livekit.SIPStatus {
 	st := &livekit.SIPStatus{
 		Code:   livekit.SIPStatusCode(resp.StatusCode),
@@ -205,7 +210,98 @@ func sipStatusFromResponse(resp *sip.Response) *livekit.SIPStatus {
 	if h := resp.GetHeader("X-Twilio-Error"); h != nil {
 		st.Status = h.Value()
 	}
+	if r := reasonHeaders(resp); r != "" {
+		st.Status += " [Reason: " + r + "]"
+	}
 	return st
+}
+
+// maxReasonLen caps the Reason header text appended to SIPStatus.Status: the
+// remote side controls it.
+const maxReasonLen = 200
+
+// reasonHeaders joins the values of every Reason header in resp, in the order
+// received (e.g. `SIP;cause=480, Q.850;cause=18;text="NO_USER_RESPONSE"`),
+// within maxReasonLen bytes. A value is never cut, so a cut can never turn
+// cause=18 into cause=1: when they do not all fit, every value loses its text
+// parameter first, and a value that still does not fit is left out. Empty when
+// there is none.
+func reasonHeaders(resp *sip.Response) string {
+	var vals []string
+	for _, h := range resp.GetHeaders("Reason") {
+		if v := strings.TrimSpace(h.Value()); v != "" {
+			vals = append(vals, v)
+		}
+	}
+	if s := strings.Join(vals, ", "); len(s) <= maxReasonLen {
+		return s
+	}
+	// One header line may carry several comma-separated values.
+	var split []string
+	for _, v := range vals {
+		split = append(split, splitOutsideQuotes(v, ',')...)
+	}
+	var b strings.Builder
+	for _, v := range split {
+		v = withoutReasonText(v)
+		sep := 0
+		if b.Len() > 0 {
+			sep = len(", ")
+		}
+		if b.Len()+sep+len(v) > maxReasonLen {
+			continue
+		}
+		if sep > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(v)
+	}
+	return b.String()
+}
+
+// withoutReasonText drops the free-form text parameter of a Reason value
+// (RFC 3326 reason-text), keeping the protocol, the cause and any other
+// parameter. Parameter names are case-insensitive and SIP allows whitespace
+// around ";" and "=" (RFC 3261 25.1).
+func withoutReasonText(v string) string {
+	parts := splitOutsideQuotes(v, ';')
+	kept := parts[:0]
+	for i, p := range parts {
+		name, _, _ := strings.Cut(p, "=")
+		if i > 0 && strings.EqualFold(strings.TrimSpace(name), "text") {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return strings.Join(kept, ";")
+}
+
+// splitOutsideQuotes splits s at sep, except inside a quoted string (where a
+// backslash escapes the next byte), and drops empty parts. A quoted string
+// left open runs to the end of s.
+func splitOutsideQuotes(s string, sep byte) []string {
+	var parts []string
+	start, quoted, escaped := 0, false, false
+	add := func(p string) {
+		if p = strings.TrimSpace(p); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case escaped:
+			escaped = false
+		case quoted && c == '\\':
+			escaped = true
+		case c == '"':
+			quoted = !quoted
+		case c == sep && !quoted:
+			add(s[start:i])
+			start = i + 1
+		}
+	}
+	add(s[start:])
+	return parts
 }
 
 // authError wraps an auth sentinel with the last 401/407 response's detail
