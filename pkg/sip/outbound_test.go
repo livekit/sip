@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
+	"github.com/livekit/sipgo"
 	"github.com/livekit/sipgo/sip"
 )
 
@@ -322,7 +324,7 @@ func TestSIPResponseCancelReturnsImmediately(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	res, cancelled, err := sipResponse(ctx, tx, nil, nil)
+	res, cancelled, err := sipResponse(ctx, tx, nil, nil, nil)
 	require.Error(t, err)
 	require.Nil(t, res)
 	require.Equal(t, "hangup", cancelled)
@@ -364,7 +366,7 @@ func TestWatchCancelledInvite(t *testing.T) {
 				tx.responses <- r
 			}
 			cli := newTestSIPClient(logger.NewTestLogger(t), nil)
-			watchCancelledInvite(logger.NewTestLogger(t), cli, nil, newInvite(), tx, nil)
+			watchCancelledInvite(logger.NewTestLogger(t), cli, nil, newInvite(), tx, nil, nil)
 			require.Equal(t, tt.want, cli.requestMethods("call-123"))
 		})
 	}
@@ -374,7 +376,7 @@ func TestWatchCancelledInvite(t *testing.T) {
 		cancelResponseGrace = 10 * time.Millisecond
 		tx := &testSIPClientTransaction{log: logger.NewTestLogger(t), responses: make(chan *sip.Response), done: make(chan struct{})}
 		cli := newTestSIPClient(logger.NewTestLogger(t), nil)
-		watchCancelledInvite(logger.NewTestLogger(t), cli, nil, newInvite(), tx, nil)
+		watchCancelledInvite(logger.NewTestLogger(t), cli, nil, newInvite(), tx, nil, nil)
 		require.Empty(t, cli.requestMethods("call-123"))
 	})
 }
@@ -884,4 +886,177 @@ func TestOutboundCallController(t *testing.T) {
 		resp := st.TestUA.TransactionRequest(t, call.NewRequest(sip.BYE), false)
 		require.Equal(t, sip.StatusOK, resp.StatusCode)
 	})
+}
+
+// sipResponse uses the onCancel hook when set, instead of tx.Cancel.
+func TestSIPResponseCancelUsesHook(t *testing.T) {
+	tx := &testSIPClientTransaction{
+		log:       logger.NewTestLogger(t),
+		responses: make(chan *sip.Response),
+		cancels:   make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		err:       make(chan error, 1),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	hooked := 0
+	res, _, err := sipResponse(ctx, tx, nil, nil, func() { hooked++ })
+	require.Error(t, err)
+	require.Nil(t, res)
+	require.Equal(t, 1, hooked)
+	require.Empty(t, tx.cancels, "tx.Cancel should not be called when a hook is set")
+}
+
+// buildCancelTestInvite returns a minimal INVITE for CANCEL construction.
+func buildCancelTestInvite() *sip.Request {
+	req := sip.NewRequest(sip.INVITE, sip.Uri{User: "callee", Host: "sip.example.com"})
+	from := &sip.FromHeader{Address: sip.Uri{User: "caller", Host: "lk"}, Params: sip.NewParams()}
+	from.Params.Add("tag", "caller-tag")
+	req.AppendHeader(from)
+	req.AppendHeader(&sip.ToHeader{Address: sip.Uri{User: "callee", Host: "sip.example.com"}, Params: sip.NewParams()})
+	cid := sip.CallIDHeader("cancel-test-call")
+	req.AppendHeader(&cid)
+	req.AppendHeader(&sip.CSeqHeader{MethodName: sip.INVITE, SeqNo: 7})
+	via := &sip.ViaHeader{ProtocolName: "SIP", ProtocolVersion: "2.0", Transport: "UDP", Host: "lk", Port: 5060, Params: sip.NewParams()}
+	via.Params.Add("branch", "z9hG4bK.cancel-test")
+	req.AppendHeader(via)
+	return req
+}
+
+// Closing a still-ringing outbound call must send a CANCEL that carries
+// attributes_to_headers and the caller-supplied headers.
+// See: https://github.com/livekit/sip/issues/846
+func TestOutboundCloseWhileRingingSendsCancelWithHeaders(t *testing.T) {
+	cli := newTestSIPClient(logger.NewTestLogger(t), nil)
+	c := &sipOutbound{
+		log: logger.NewTestLogger(t),
+		cli: &Client{log: logger.NewTestLogger(t), sipCli: cli},
+		getHeaders: func(map[string]string) map[string]string {
+			return map[string]string{"X-From-Attrs": "mapped"}
+		},
+	}
+	c.invite = buildCancelTestInvite()
+	invCSeq := c.invite.CSeq().SeqNo
+
+	c.Close(context.Background(), map[string]string{"Reason": `SIP;cause=200;text="Call completed elsewhere"`})
+
+	sipReq, err := cli.WaitRequestTimeout(time.Second, "caller-tag", "cancel-test-call")
+	require.NoError(t, err)
+	require.NotNil(t, sipReq)
+	cancelReq := sipReq.req
+	require.Equal(t, sip.CANCEL, cancelReq.Method)
+
+	h := cancelReq.GetHeader("Reason")
+	require.NotNil(t, h, "caller-supplied headers must be present on CANCEL")
+	require.Equal(t, `SIP;cause=200;text="Call completed elsewhere"`, h.Value())
+	h = cancelReq.GetHeader("X-From-Attrs")
+	require.NotNil(t, h, "attributes_to_headers must be present on CANCEL")
+	require.Equal(t, "mapped", h.Value())
+
+	// The CANCEL must share the INVITE's CSeq number (RFC 3261 §9.1).
+	require.NotNil(t, cancelReq.CSeq())
+	require.Equal(t, invCSeq, cancelReq.CSeq().SeqNo)
+	require.NotNil(t, cancelReq.Via(), "CANCEL must carry the INVITE's Via")
+
+	// The call state is dropped after the cancel.
+	c.mu.Lock()
+	invite := c.invite
+	c.mu.Unlock()
+	require.Nil(t, invite)
+
+	// The CANCEL was the only request written for this call.
+	require.Empty(t, cli.requestMethods("cancel-test-call"), "no further requests after the CANCEL")
+}
+
+// Cancelling CreateSIPParticipant while the call is still ringing must put a
+// CANCEL on the wire. See: https://github.com/livekit/sip/issues/846
+func TestOutboundCancelWhileRinging(t *testing.T) {
+	h := NewTestSIP(t, TestSIPConfig{})
+	req := MinimalCreateSIPParticipantRequest()
+	req.WaitUntilAnswered = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := h.manager.CreateSIPParticipant(ctx, req); err != nil && ctx.Err() == nil {
+			t.Logf("CreateSIPParticipant error: %v", err)
+		}
+	}()
+
+	tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+	require.NotNil(t, tr)
+	require.Equal(t, sip.INVITE, tr.req.Method)
+
+	// Ring for a bit, then give up while nobody answers.
+	ringing := sip.NewResponseFromRequest(tr.req, sip.StatusRinging, "Ringing", nil)
+	tr.transaction.SendResponse(ringing)
+	time.Sleep(50 * time.Millisecond)
+
+	cancel()
+	sipReq := h.WaitRequest(t, time.Second, req.SipCallId, "")
+	require.NotNil(t, sipReq)
+	require.Equal(t, sip.CANCEL, sipReq.req.Method)
+	ua := sipReq.req.GetHeader("User-Agent")
+	require.NotNil(t, ua)
+	require.Equal(t, "LiveKit", ua.Value())
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CreateSIPParticipant did not return after cancel")
+	}
+}
+
+// mtuFailSIPClient fails any write whose serialized message exceeds maxBytes,
+// like sipgo's UDP transport does (it rejects messages over UDPMTUSize-200 =
+// 1300 bytes before sending), and records every request that fit.
+type mtuFailSIPClient struct {
+	SIPClient
+	maxBytes int
+	written  []*sip.Request
+}
+
+func (c *mtuFailSIPClient) WriteRequest(req *sip.Request, _ ...sipgo.ClientRequestOption) error {
+	if len(req.String()) > c.maxBytes {
+		return errors.New("size of packet larger than MTU")
+	}
+	c.written = append(c.written, req)
+	return nil
+}
+
+// A CANCEL bloated by attributes_to_headers mappings must not be lost on UDP:
+// sendCancel retries without the mapped headers so the cancellation still
+// reaches the far end. See: https://github.com/livekit/sip/issues/846
+func TestSendCancelFallsBackWhenTooLargeForUDP(t *testing.T) {
+	cli := &mtuFailSIPClient{
+		SIPClient: newTestSIPClient(logger.NewTestLogger(t), nil),
+		maxBytes:  1300,
+	}
+	c := &sipOutbound{
+		log: logger.NewTestLogger(t),
+		cli: &Client{log: logger.NewTestLogger(t), sipCli: cli},
+		getHeaders: func(map[string]string) map[string]string {
+			return map[string]string{"X-Big": strings.Repeat("x", 1400)}
+		},
+	}
+	c.invite = buildCancelTestInvite()
+
+	c.sendCancel(context.Background(), map[string]string{"Reason": `SIP;cause=200;text="Call completed elsewhere"`})
+
+	// Only the retry made it onto the wire.
+	require.Len(t, cli.written, 1)
+	r := cli.written[0]
+	require.Equal(t, sip.CANCEL, r.Method)
+	require.Nil(t, r.GetHeader("X-Big"), "mapped attribute headers must be dropped on the retry")
+	reason := r.GetHeader("Reason")
+	require.NotNil(t, reason, "caller-supplied headers must be kept when they fit")
+	require.Equal(t, `SIP;cause=200;text="Call completed elsewhere"`, reason.Value())
+	require.NotNil(t, r.CSeq())
+	require.Equal(t, uint32(7), r.CSeq().SeqNo, "CANCEL must still mirror the INVITE")
+
+	// The call state is dropped even though the first write failed.
+	require.Nil(t, c.invite)
 }
