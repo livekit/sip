@@ -1482,9 +1482,9 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 			defer c.mu.Unlock()
 			c.drop()
 		})
-	} else if resp == nil || resp.StatusCode/100 != 2 {
-		// The INVITE transaction is complete (final response or timeout) and
-		// nothing races with a cancel anymore; there is nothing left to cancel.
+	} else if resp == nil || resp.StatusCode != sip.StatusOK {
+		// Only 200 OK is accepted by Invite. For any other final response or
+		// timeout, there is no pending INVITE to cancel.
 		c.invite = nil
 	}
 	return req, resp, err
@@ -1558,7 +1558,24 @@ func (c *sipOutbound) sendCancel(ctx context.Context, headers map[string]string)
 	for k, v := range headers {
 		r.AppendHeader(sip.NewHeader(k, v))
 	}
-	_ = c.WriteRequest(r)
+	// The CANCEL must reach the wire: without it the far end keeps ringing
+	// after the call is gone. A UDP write fails when the serialized message
+	// exceeds 1300 bytes (sipgo rejects anything over UDPMTUSize-200 before
+	// sending), and attributes_to_headers mappings can grow that large while
+	// the INVITE itself went out without them. On failure, retry with a
+	// CANCEL carrying only the caller-supplied headers — losing the attribute
+	// mapping is better than losing the cancellation.
+	if err := c.WriteRequest(r); err != nil {
+		c.log.Warnw("failed to send CANCEL with mapped attribute headers, retrying without them", err)
+		r = sip.NewCancelRequest(c.invite)
+		r.AppendHeader(sip.NewHeader("User-Agent", "LiveKit"))
+		for k, v := range headers {
+			r.AppendHeader(sip.NewHeader(k, v))
+		}
+		if err := c.WriteRequest(r); err != nil {
+			c.log.Errorw("failed to send CANCEL", err)
+		}
+	}
 	c.drop()
 }
 
