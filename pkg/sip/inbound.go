@@ -536,7 +536,12 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		cmon := cm.mon.NewCall(stats.Inbound, cc.From().Host, cc.To().Host)
 		cmon.InviteReq()
 		cmon.InviteErrorShort(stats.ServerError("not-ready"))
-		cc.RespondAndDrop(sip.StatusServiceUnavailable, "Service Unavailable")
+		// Node readiness is transient state, not a per-call rejection: answer
+		// without populating the provider-retry rejection cache. A stale
+		// in-dialog re-INVITE falls through the CSeq checks above and lands
+		// here; a cached 503 keyed by Call-ID + From-tag would be replayed
+		// before dialog handling and block the dialog's next valid re-INVITE.
+		cc.respondAndDropNoCache(sip.StatusServiceUnavailable, "Service Unavailable")
 		return psrpc.NewErrorf(psrpc.Unavailable, "sip node health: %s", h.String())
 	}
 
@@ -2476,6 +2481,20 @@ func (c *sipInbound) RespondAndDrop(status sip.StatusCode, reason string) {
 			rejectedInviteResponse{status: status, reason: reason},
 		)
 	}
+}
+
+// respondAndDropNoCache is RespondAndDrop without the rejection cache, for
+// rejections that reflect transient node state (readiness) rather than a
+// verdict on this call. In-dialog re-INVITEs share the Call-ID + From-tag key
+// with their dialog, and the replay runs before dialog handling, so caching a
+// transient rejection here would keep replaying it to the dialog's subsequent
+// valid requests.
+func (c *sipInbound) respondAndDropNoCache(status sip.StatusCode, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopRinging()
+	c.respond(status, reason)
+	c.drop()
 }
 
 func (c *sipInbound) Address() sip.Uri {

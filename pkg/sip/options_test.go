@@ -94,3 +94,40 @@ func TestOnOptionsNotStarted(t *testing.T) {
 	require.NotNil(t, tx.resp)
 	require.Equal(t, sip.StatusCode(503), tx.resp.StatusCode)
 }
+
+// During drain, a stale in-dialog re-INVITE falls through the CSeq checks and
+// lands on the readiness gate. Its 503 must not populate the provider-retry
+// rejection cache: the replay is keyed by Call-ID + From-tag (shared by every
+// re-INVITE in the dialog) and runs before dialog handling, so a cached entry
+// would also block the dialog's next valid re-INVITE (#764).
+func TestDrainStaleReinviteDoesNotBlockValidReinvite(t *testing.T) {
+	st, _ := newServiceTestWithProcessor(t)
+	call, _, _ := st.CreateOutboundCall(t)
+
+	// A far-end re-INVITE with a fresh CSeq is accepted and recorded.
+	req, _, err := call.Invite(nil)
+	require.NoError(t, err)
+	resp := call.TransactionRequest(t, req)
+	require.Equal(t, sip.StatusCode(200), resp.StatusCode, "first re-INVITE should be accepted")
+
+	// The node starts draining.
+	st.Manager.mon.Shutdown()
+	require.Equal(t, stats.HealthStopped, st.Manager.mon.Health())
+
+	// A stale re-INVITE (retransmitted CSeq) arrives as its own transaction and
+	// gets the readiness 503.
+	call.localCseq--
+	staleReq, _, err := call.Invite(nil)
+	require.NoError(t, err)
+	staleResp := call.TransactionRequest(t, staleReq)
+	require.Equal(t, sip.StatusServiceUnavailable, staleResp.StatusCode,
+		"stale re-INVITE during drain should get the readiness 503")
+
+	// The dialog is not poisoned: the next valid re-INVITE still succeeds
+	// instead of being replayed the cached 503.
+	validReq, _, err := call.Invite(nil)
+	require.NoError(t, err)
+	validResp := call.TransactionRequest(t, validReq)
+	require.Equal(t, sip.StatusCode(200), validResp.StatusCode,
+		"valid re-INVITE after the drain rejection must reach the active call")
+}
