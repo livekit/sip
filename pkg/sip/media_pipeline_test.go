@@ -655,6 +655,50 @@ func TestMediaPipelineConcurrentSSRCPump(t *testing.T) {
 	}
 }
 
+// Interleaved sources with independent sequence ranges: the published receive statistics count each source on its
+// own, so there is no loss and nothing out of order.
+func TestMediaPipelineSSRCStats(t *testing.T) {
+	const (
+		ssrcCount = 3
+		packets   = 30 // Currently the built-in limit of media-sdk's ssrc mux
+	)
+	codec := audioCodecByName(t, g711.ULawSDPNameOnly)
+	h := newPipelineHarness(t, RoomSampleRate)
+	cinfo := h.configureType(codec, 0, testAudioPT(codec), testDTMFPT, false)
+
+	silence := make(msdk.PCM16Sample, cinfo.Info.SampleRate/msrtp.DefFramesPerSec)
+	var encoded msrtp.Buffer
+	clock := cinfo.Info.RTPClockRate
+	if clock == 0 {
+		clock = cinfo.Info.SampleRate
+	}
+	enc := msrtp.EncodePCM(msrtp.NewSeqWriter(&encoded, clock).NewStream(cinfo.Type, clock), h.codec)
+	require.NoError(t, enc.WriteSample(silence))
+	require.NoError(t, enc.Close())
+	require.NotEmpty(t, encoded, "codec produced no RTP")
+	payload := slices.Clone(encoded[0].Payload)
+
+	pkt := &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: cinfo.Type}, Payload: payload}
+	for i := range packets {
+		src := i % ssrcCount
+		pkt.SSRC = uint32(src)
+		pkt.SequenceNumber = uint16(src*20000 + i/ssrcCount)
+		pkt.Timestamp = uint32(src*1_000_000 + (i/ssrcCount)*len(silence))
+		h.injectRTP(pkt)
+	}
+
+	mux := &h.conf.stats.MuxStats
+	require.Eventually(t, func() bool { return mux.packets.Load() == packets }, time.Second, time.Millisecond)
+	assert.EqualValues(t, packets, mux.expected.Load())
+	assert.Zero(t, mux.lost())
+	assert.Zero(t, mux.reordered.Load())
+	snap := h.conf.stats.Load()
+	attrs := snap.RTPAttributes()
+	assert.Equal(t, "30", attrs[AttrSIPRTPPackets])
+	assert.Equal(t, "0", attrs[AttrSIPRTPLost])
+	assert.Equal(t, "0", attrs[AttrSIPRTPLate])
+}
+
 func TestMediaPipelineReuseUDPConn(t *testing.T) {
 	const rate = 48000
 	d := pipelineTestDTMF[1] // event-only
