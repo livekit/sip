@@ -86,14 +86,16 @@ type outboundCall struct {
 
 	byeReceived atomic.Bool // EventByeReceived was emitted
 
-	mu         sync.RWMutex
-	mon        *stats.CallMonitor
-	sessionDur func() time.Duration
-	callDur    func() time.Duration // set once the call is answered
-	lkRoom     RoomInterface
-	lkRoomIn   msdk.PCM16Writer // output to room; OPUS at 48k
-	sipConf    sipOutboundConfig
-	ctl        callController
+	mu          sync.RWMutex
+	mon         *stats.CallMonitor
+	sessionDur  func() time.Duration
+	callDur     func() time.Duration // set once the call is answered
+	lkRoom      RoomInterface
+	lkRoomIn    msdk.PCM16Writer // output to room; OPUS at 48k
+	sipConf     sipOutboundConfig
+	ctl         callController
+	attrsMu     sync.Mutex
+	cachedAttrs map[string]string // last-seen participant attrs for BYE after room teardown (#404)
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -212,11 +214,47 @@ func (c *outboundCall) setAttrsToHeaders(headers map[string]string) map[string]s
 	if len(c.sipConf.attrsToHeaders) == 0 {
 		return headers
 	}
-	r := c.lkRoom.Room()
-	if r == nil {
+	attrs := c.participantAttributes()
+	if len(attrs) == 0 {
 		return headers
 	}
-	return AttrsToHeaders(r.LocalParticipant.Attributes(), c.sipConf.attrsToHeaders, headers)
+	return AttrsToHeaders(attrs, c.sipConf.attrsToHeaders, headers)
+}
+
+func (c *outboundCall) snapshotParticipantAttrs() {
+	if c == nil || c.lkRoom == nil {
+		return
+	}
+	r := c.lkRoom.Room()
+	if r == nil || r.LocalParticipant == nil {
+		return
+	}
+	attrs := r.LocalParticipant.Attributes() // clones
+	if len(attrs) == 0 {
+		// An empty read (room or participant already torn down) must not
+		// wipe the last known attributes: they back attributes_to_headers
+		// on BYE (livekit/sip#404).
+		return
+	}
+	c.attrsMu.Lock()
+	c.cachedAttrs = attrs
+	c.attrsMu.Unlock()
+}
+
+func (c *outboundCall) storeParticipantAttrs(attrs map[string]string) {
+	if c == nil || len(attrs) == 0 {
+		return
+	}
+	c.attrsMu.Lock()
+	c.cachedAttrs = maps.Clone(attrs)
+	c.attrsMu.Unlock()
+}
+
+func (c *outboundCall) participantAttributes() map[string]string {
+	c.snapshotParticipantAttrs()
+	c.attrsMu.Lock()
+	defer c.attrsMu.Unlock()
+	return maps.Clone(c.cachedAttrs)
 }
 
 func (c *outboundCall) ensureClosed(ctx context.Context) {
@@ -442,10 +480,10 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 		// Before stopSIP, which can wait for the BYE transaction.
 		c.state.EmitSignalingEvent(callEndedEvent(endedAt, end.Term, c.cc.finalStatusCode()))
 
+		// Snapshot attrs before teardown so attributes_to_headers still works
+		// when the room was already deleted (livekit/sip#404).
+		c.snapshotParticipantAttrs()
 		// Send BYE _before_ closing media/room connection.
-		// This ensures participant attributes are still available for
-		// attributes_to_headers mapping in the setHeaders callback.
-		// See: https://github.com/livekit/sip/issues/404
 		c.stopSIP(ctx, end.Term, end.Headers)
 		if c.media != nil {
 			c.media.Close()
@@ -557,6 +595,8 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 			c.log().Warnw("could not set RoomId: room is nil", nil)
 		}
 	})
+	c.storeParticipantAttrs(attrs)
+	c.snapshotParticipantAttrs()
 	if err := registerSignalingRPC(c.lkRoom, c.cc); err != nil {
 		return err
 	}
@@ -787,6 +827,7 @@ func (c *outboundCall) setStatusWith(v CallStatus, extra map[string]string) {
 	}
 	maps.Copy(attrs, extra)
 	r.LocalParticipant.SetAttributes(attrs)
+	c.snapshotParticipantAttrs()
 }
 
 func (c *outboundCall) setExtraAttrs(hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, cc Signaling, hdrs Headers) {
@@ -795,6 +836,7 @@ func (c *outboundCall) setExtraAttrs(hdrToAttr map[string]string, opts livekit.S
 		room := c.lkRoom.Room()
 		if room != nil {
 			room.LocalParticipant.SetAttributes(extra)
+			c.snapshotParticipantAttrs()
 		} else {
 			c.log().Warnw("could not set attributes on nil room", nil, "attrs", extra)
 		}
