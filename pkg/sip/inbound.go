@@ -526,6 +526,25 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		return nil
 	}
 
+	// New dialogs only: reject while draining / not started so graceful
+	// shutdown and OPTIONS-based load balancers stop sending fresh calls (#764).
+	// Do not reject on HealthUnderLoad — transient CPU spikes must not drop
+	// inbound INVITEs (outbound CreateSIPParticipant already gates on HealthOK).
+	// In-dialog re-INVITEs for active calls were handled above.
+	if h := cm.mon.Health(); h == stats.HealthStopped || h == stats.HealthNotStarted {
+		log.Infow("rejecting new invite, node not ready", "health", h.String())
+		cmon := cm.mon.NewCall(stats.Inbound, cc.From().Host, cc.To().Host)
+		cmon.InviteReq()
+		cmon.InviteErrorShort(stats.ServerError("not-ready"))
+		// Node readiness is transient state, not a per-call rejection: answer
+		// without populating the provider-retry rejection cache. A stale
+		// in-dialog re-INVITE falls through the CSeq checks above and lands
+		// here; a cached 503 keyed by Call-ID + From-tag would be replayed
+		// before dialog handling and block the dialog's next valid re-INVITE.
+		cc.respondAndDropNoCache(sip.StatusServiceUnavailable, "Service Unavailable")
+		return psrpc.NewErrorf(psrpc.Unavailable, "sip node health: %s", h.String())
+	}
+
 	from, to := cc.From(), cc.To()
 
 	cmon := cm.mon.NewCall(stats.Inbound, from.Host, to.Host)
@@ -705,6 +724,29 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) HandleOptions(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction) {
+	// In-dialog OPTIONS are session keepalives from SBCs for active calls.
+	// Answer 200 even while draining so existing calls are not torn down (#764).
+	if tag, err := GetLocalTagUAS(req); err == nil {
+		cm.cmu.RLock()
+		c := cm.byLocalTag[tag]
+		cm.cmu.RUnlock()
+		if c != nil {
+			_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
+			return
+		}
+		if oc := cm.getActiveCall(tag); oc != nil {
+			_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
+			return
+		}
+	}
+
+	// Out-of-dialog OPTIONS are used by SIP proxies as health probes.
+	// Mirror CreateSIPParticipant / HTTP health: only answer 200 when ready.
+	if h := cm.mon.Health(); h != stats.HealthOK {
+		log.Debug("OPTIONS rejected", "health", h.String())
+		_ = tx.Respond(newResponse(req, sip.StatusServiceUnavailable, "Service Unavailable", nil))
+		return
+	}
 	_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
 }
 
@@ -2439,6 +2481,20 @@ func (c *sipInbound) RespondAndDrop(status sip.StatusCode, reason string) {
 			rejectedInviteResponse{status: status, reason: reason},
 		)
 	}
+}
+
+// respondAndDropNoCache is RespondAndDrop without the rejection cache, for
+// rejections that reflect transient node state (readiness) rather than a
+// verdict on this call. In-dialog re-INVITEs share the Call-ID + From-tag key
+// with their dialog, and the replay runs before dialog handling, so caching a
+// transient rejection here would keep replaying it to the dialog's subsequent
+// valid requests.
+func (c *sipInbound) respondAndDropNoCache(status sip.StatusCode, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopRinging()
+	c.respond(status, reason)
+	c.drop()
 }
 
 func (c *sipInbound) Address() sip.Uri {
