@@ -72,6 +72,12 @@ func disconnectReasonFromRoomClose(reason livekit.DisconnectReason) livekit.Disc
 	return reason
 }
 
+// RoomCloseEnding is how a call ends when its LiveKit room closes: the
+// termination for the metrics, and the disconnect reason for the call info.
+func RoomCloseEnding(reason livekit.DisconnectReason) (stats.Termination, livekit.DisconnectReason) {
+	return terminationFromRoomDisconnect(reason), disconnectReasonFromRoomClose(reason)
+}
+
 // roomClosedGrace bounds the wait for the room close event after a failed track
 // publish. The publish can fail just before the room reports that it closed.
 const roomClosedGrace = time.Second
