@@ -17,6 +17,7 @@ package sip
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -301,6 +302,90 @@ func TestSilenceSuppressionDifferentCodecs(t *testing.T) {
 
 			// Should have 5 signal + 2 silence + 5 signal = 12 total frames
 			tester.assertSilenceIndexes(t, 12, []int{5, 6})
+		})
+	}
+}
+
+// Gaps too long to fill with silence are handed to the room track as a timestamp skip.
+func TestSilenceFillerTimestampSkip(t *testing.T) {
+	const (
+		sampleRate = 8000
+		tsPerFrame = uint32(sampleRate / rtp.DefFramesPerSec)
+	)
+	type packet struct {
+		seq     uint16 // sequence step from the previous packet
+		frames  int    // timestamp step from the previous packet, in frames
+		elapsed time.Duration
+	}
+	on := func(n int) []packet {
+		return slices.Repeat([]packet{{seq: 1, frames: 1, elapsed: rtp.DefFrameDur}}, n)
+	}
+	cases := []struct {
+		name    string
+		packets []packet
+		skip    time.Duration
+		silence uint64
+	}{
+		{name: "steady stream", packets: on(10)},
+		{
+			name:    "silence suppression",
+			packets: append(on(5), packet{seq: 1, frames: 501, elapsed: 501 * rtp.DefFrameDur}),
+			skip:    10 * time.Second,
+		},
+		{
+			name:    "short gap is filled, not skipped",
+			packets: append(on(5), packet{seq: 1, frames: 4, elapsed: 4 * rtp.DefFrameDur}),
+			silence: 3,
+		},
+		{
+			name: "stall then burst",
+			packets: append(on(5),
+				packet{seq: 1, frames: 1, elapsed: time.Second},
+				packet{seq: 1, frames: 1},
+				packet{seq: 1, frames: 1},
+			),
+		},
+		{
+			name:    "packet loss",
+			packets: append(on(5), packet{seq: 6, frames: 6, elapsed: 6 * rtp.DefFrameDur}),
+			skip:    5 * rtp.DefFrameDur,
+		},
+		{
+			name:    "timestamp reset",
+			packets: append(on(5), packet{seq: 1, frames: 1 << 20, elapsed: rtp.DefFrameDur}),
+		},
+		{
+			name:    "timestamp goes back",
+			packets: append(on(5), packet{seq: 1, frames: -1000, elapsed: 5 * time.Second}),
+		},
+		{
+			name: "reordered packets",
+			packets: append(on(5),
+				packet{seq: 2, frames: 2, elapsed: rtp.DefFrameDur},
+				packet{seq: 0xffff, frames: -1},
+				packet{seq: 2, frames: 2, elapsed: rtp.DefFrameDur},
+			),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tester := newSilenceSuppressionTester(sampleRate, logger.NewTestLogger(t))
+			var skip TimestampSkip
+			now := time.Unix(1000, 0)
+			filler := newSilenceFiller(tester, msdk.NopCloser[msdk.PCM16Sample](tester), sampleRate, sampleRate, logger.NewTestLogger(t),
+				WithTimestampSkip(&skip)).(*silenceFiller)
+			filler.now = func() time.Time { return now }
+
+			seq, ts := uint16(100), uint32(10000)
+			for _, p := range tc.packets {
+				seq += p.seq
+				ts += uint32(p.frames) * tsPerFrame
+				now = now.Add(p.elapsed)
+				require.NoError(t, filler.HandleRTP(&rtp.Header{SequenceNumber: seq, Timestamp: ts}, make([]byte, tsPerFrame)))
+			}
+			require.Equal(t, tc.skip, skip.take())
+			require.Equal(t, tc.silence, tester.receivedSilenceFrames)
+			require.Equal(t, uint64(len(tc.packets)), tester.receivedSignalFrames)
 		})
 	}
 }

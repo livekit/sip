@@ -80,6 +80,7 @@ type outboundCall struct {
 	stopped   core.Fuse
 	closing   core.Fuse
 	stats     Stats
+	tsSkip    TimestampSkip
 	sigTs     SignalingTimestamps
 	jitterBuf bool
 	projectID string
@@ -170,6 +171,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		Codecs:               sipConf.mediaConfig.Codecs,
 		Encryption:           sipConf.mediaConfig.Encryption,
 		DropAudioDuringDTMF:  sipConf.mediaConfig.DropAudioDuringDTMF,
+		TimestampSkip:        &call.tsSkip,
 	}, RoomSampleRate)
 	if err != nil {
 		call.close(ctx, EndCall{
@@ -534,6 +536,7 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 	attrs[livekit.AttrSIPCallStatus] = CallDialing.Attribute()
 	lkNew.Participant.Attributes = attrs
 	lkNew.OnRoomAudio = c.state.roomAudioSent
+	lkNew.TimestampSkip = &c.tsSkip
 	r := getRoom(c.log(), &c.stats.Room)
 	if err := r.Connect(ctx, c.cm.conf, c.cm.withPreferredRegion(lkNew)); err != nil {
 		_ = r.Close()

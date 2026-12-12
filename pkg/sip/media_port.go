@@ -389,6 +389,8 @@ type MediaOptions struct {
 	Encryption           sdp.Encryption
 	DTMFAudio            bool
 	DropAudioDuringDTMF  bool // stop sending audio RTP while DTMF is sent
+	// TimestampSkip, if set, collects the inbound audio gaps that are too long to fill with silence.
+	TimestampSkip *TimestampSkip
 }
 
 func (o *MediaOptions) ApplyDefaults() {
@@ -762,6 +764,8 @@ func (p *mediaPort) GetOutboundAudioWriter() msdk.PCM16Writer {
 }
 
 func (p *mediaPort) WriteInboundAudioTo(w msdk.PCM16Writer) msdk.PCM16Writer {
+	// Gaps in audio that the previous writer never got do not apply to the new one.
+	p.opts.TimestampSkip.take()
 	return p.audioIn.Swap(w)
 }
 

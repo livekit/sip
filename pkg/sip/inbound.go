@@ -860,6 +860,7 @@ type inboundCall struct {
 	started           core.Fuse
 	lateAnswerPending atomic.Bool // later offer generated, answer pending
 	stats             Stats
+	tsSkip            TimestampSkip
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
 	projectID         string
@@ -1491,6 +1492,7 @@ func (c *inboundCall) createMediaPort(mconf *sipMediaConfig, conf *config.Config
 		Encryption:           mconf.Encryption,
 		DTMFAudio:            conf.AudioDTMF,
 		DropAudioDuringDTMF:  mconf.DropAudioDuringDTMF,
+		TimestampSkip:        &c.tsSkip,
 	}, RoomSampleRate)
 	if err != nil {
 		return err
@@ -2021,6 +2023,7 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 		partConf.Attributes = make(map[string]string)
 	}
 	rconf.OnRoomAudio = c.state.roomAudioSent
+	rconf.TimestampSkip = &c.tsSkip
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}
