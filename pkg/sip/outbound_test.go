@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
+	"github.com/livekit/sipgo"
 	"github.com/livekit/sipgo/sip"
 )
 
@@ -1006,4 +1008,55 @@ func TestOutboundCancelWhileRinging(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("CreateSIPParticipant did not return after cancel")
 	}
+}
+
+// mtuFailSIPClient fails any write whose serialized message exceeds maxBytes,
+// like sipgo's UDP transport does (it rejects messages over UDPMTUSize-200 =
+// 1300 bytes before sending), and records every request that fit.
+type mtuFailSIPClient struct {
+	SIPClient
+	maxBytes int
+	written  []*sip.Request
+}
+
+func (c *mtuFailSIPClient) WriteRequest(req *sip.Request, _ ...sipgo.ClientRequestOption) error {
+	if len(req.String()) > c.maxBytes {
+		return errors.New("size of packet larger than MTU")
+	}
+	c.written = append(c.written, req)
+	return nil
+}
+
+// A CANCEL bloated by attributes_to_headers mappings must not be lost on UDP:
+// sendCancel retries without the mapped headers so the cancellation still
+// reaches the far end. See: https://github.com/livekit/sip/issues/846
+func TestSendCancelFallsBackWhenTooLargeForUDP(t *testing.T) {
+	cli := &mtuFailSIPClient{
+		SIPClient: newTestSIPClient(logger.NewTestLogger(t), nil),
+		maxBytes:  1300,
+	}
+	c := &sipOutbound{
+		log: logger.NewTestLogger(t),
+		cli: &Client{log: logger.NewTestLogger(t), sipCli: cli},
+		getHeaders: func(map[string]string) map[string]string {
+			return map[string]string{"X-Big": strings.Repeat("x", 1400)}
+		},
+	}
+	c.invite = buildCancelTestInvite()
+
+	c.sendCancel(context.Background(), map[string]string{"Reason": `SIP;cause=200;text="Call completed elsewhere"`})
+
+	// Only the retry made it onto the wire.
+	require.Len(t, cli.written, 1)
+	r := cli.written[0]
+	require.Equal(t, sip.CANCEL, r.Method)
+	require.Nil(t, r.GetHeader("X-Big"), "mapped attribute headers must be dropped on the retry")
+	reason := r.GetHeader("Reason")
+	require.NotNil(t, reason, "caller-supplied headers must be kept when they fit")
+	require.Equal(t, `SIP;cause=200;text="Call completed elsewhere"`, reason.Value())
+	require.NotNil(t, r.CSeq())
+	require.Equal(t, uint32(7), r.CSeq().SeqNo, "CANCEL must still mirror the INVITE")
+
+	// The call state is dropped even though the first write failed.
+	require.Nil(t, c.invite)
 }
