@@ -963,11 +963,11 @@ func (c *outboundCall) transferCall(ctx context.Context, transferTo string, head
 
 	err = c.cc.transferCall(ctx, transferTo, headers, c.closing.Watch())
 	if err != nil {
-		c.log().Infow("outbound call failed to transfer", "error", err, "transferTo", transferTo)
+		c.log().Infow("outbound call failed to transfer", "error", err)
 		return transferID, err
 	}
 
-	c.log().Infow("outbound call transferred", "transferTo", transferTo)
+	c.log().Infow("outbound call transferred")
 
 	// Give time for the peer to hang up first, but hang up ourselves if this doesn't happen within 1 second
 	time.AfterFunc(referByeTimeout, func() {

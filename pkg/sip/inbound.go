@@ -16,8 +16,6 @@ package sip
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -77,15 +75,6 @@ var errNoACK = errors.New("no ACK received for 200 OK")
 const statusRequestPending sip.StatusCode = 491
 
 const contentTypeSDP string = "application/sdp"
-
-// hashPassword creates a SHA256 hash of the password for logging purposes
-func hashPassword(password string) string {
-	if password == "" {
-		return "<empty>"
-	}
-	hash := sha256.Sum256([]byte(password))
-	return hex.EncodeToString(hash[:8]) // Use first 8 bytes for shorter hash
-}
 
 type inboundCallInfo struct {
 	sync.Mutex
@@ -192,10 +181,7 @@ func (cm *callManager) handleInviteAuth(log logger.Logger, req *sip.Request, aut
 		auth.Realm = UserAgent
 	}
 	log = log.WithValues(
-		"username", auth.Username,
-		"passwordHash", hashPassword(auth.Password),
 		"method", req.Method.String(),
-		"uri", req.Recipient.String(),
 	)
 
 	log.Infow("Starting SIP invite authentication")
@@ -250,23 +236,15 @@ func (cm *callManager) validateAuthorization(log logger.Logger, req *sip.Request
 	log.Debugw("Found Proxy-Authorization header, parsing credentials")
 	cred, err := digest.ParseCredentials(credentials)
 	if err != nil {
-		log.Warnw("Failed to parse Proxy-Authorization credentials", err,
-			"headerValue", credentials,
-		)
+		log.Warnw("Failed to parse Proxy-Authorization credentials", err)
 		return Result{Code: sip.StatusUnauthorized, Status: "Bad credentials"}, false
 	}
 
-	// Set credURI and credUsername in logger early to avoid repetitive logging
-	log = log.WithValues("credURI", cred.URI, "credUsername", cred.Username)
-
-	log.Debugw("Parsed credentials successfully", "cred", cred)
+	log.Debugw("Parsed credentials successfully")
 
 	// Validate that the username in the request matches the expected username
 	if cred.Username != auth.Username {
-		log.Warnw("Authentication failed - username mismatch", errors.New("username mismatch"),
-			"expectedUsername", auth.Username,
-			"receivedUsername", cred.Username,
-		)
+		log.Warnw("Authentication failed - username mismatch", errors.New("username mismatch"))
 		return Result{Code: sip.StatusUnauthorized, Status: "Unauthorized"}, false
 	}
 
@@ -303,16 +281,11 @@ func (cm *callManager) validateAuthorization(log logger.Logger, req *sip.Request
 	}
 
 	log.Debugw("Digest computation completed",
-		"expectedResponse", digCred.Response,
-		"receivedResponse", cred.Response,
 		"responsesMatch", cred.Response == digCred.Response,
 	)
 
 	if cred.Response != digCred.Response {
-		log.Warnw("Authentication failed - response mismatch", errors.New("response mismatch"),
-			"expectedResponse", digCred.Response,
-			"receivedResponse", cred.Response,
-		)
+		log.Warnw("Authentication failed - response mismatch", errors.New("response mismatch"))
 		return Result{Code: sip.StatusUnauthorized, Status: "Unauthorized"}, false
 	}
 
@@ -790,12 +763,12 @@ func (cm *callManager) HandleNoRoute(log *slog.Logger, req *sip.Request, tx sip.
 	}
 	from := ""
 	if h := req.From(); h != nil {
-		from = h.Address.String()
+		from = redactUser(h.Address.User) + "@" + h.Address.Host
 	}
 	to := ""
 	toTag := ""
 	if h := req.To(); h != nil {
-		to = h.Address.String()
+		to = redactUser(h.Address.User) + "@" + h.Address.Host
 		toTag = h.Params.GetOr("tag", "")
 	}
 	cm.log.Infow("Inbound SIP request not handled",
@@ -1293,7 +1266,7 @@ func (c *inboundCall) acceptCall(ctx context.Context, disp CallDispatch, sdpData
 	if r := c.lkRoom.Room(); r != nil {
 		headers = AttrsToHeaders(r.LocalParticipant.Attributes(), c.attrsToHdr, headers)
 	}
-	c.log().Infow("Accepting the call", "headers", headers)
+	c.log().Infow("Accepting the call")
 	taccept := c.mon.StageDurTimer("sip-accept")
 	err := c.cc.Accept(ctx, sdpData, headers, waitForAck)
 	taccept()
@@ -2094,7 +2067,6 @@ func (c *inboundCall) joinRoom(ctx context.Context, rconf RoomConfig, status Cal
 	c.appendLogValues(
 		"room", rconf.RoomName,
 		"participant", rconf.Participant.Identity,
-		"participantName", rconf.Participant.Name,
 	)
 	c.log().Infow("Joining room")
 	if err := c.createLiveKitParticipant(ctx, rconf, status); err != nil {
@@ -2174,11 +2146,11 @@ func (c *inboundCall) transferCall(ctx context.Context, transferTo string, heade
 
 	err = c.cc.TransferCall(ctx, transferTo, headers, c.ctx.Done())
 	if err != nil {
-		c.log().Infow("inbound call failed to transfer", "error", err, "transferTo", transferTo)
+		c.log().Infow("inbound call failed to transfer", "error", err)
 		return transferID, err
 	}
 
-	c.log().Infow("inbound call transferred", "transferTo", transferTo)
+	c.log().Infow("inbound call transferred")
 
 	// Give time for the peer to hang up first, but hang up ourselves if this doesn't happen within 1 second
 	time.AfterFunc(referByeTimeout, func() { c.Close() })
@@ -2241,9 +2213,9 @@ func (cm *callManager) newInbound(invite *sip.Request, inviteTx sip.ServerTransa
 		"fromIP", src.Addr().String(),
 		"toIP", invite.Destination(),
 		"fromHost", fromHdr.Address.Host,
-		"fromUser", fromHdr.Address.User,
+		"fromUser", redactUser(fromHdr.Address.User),
 		"toHost", toHdr.Address.Host,
-		"toUser", toHdr.Address.User,
+		"toUser", redactUser(toHdr.Address.User),
 		"sipTag", fromTag,
 		"direction", "inbound",
 		"transport", tr,

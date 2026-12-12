@@ -388,7 +388,7 @@ func transferError(out transferOutcome) error {
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) transferSIPParticipant(ctx context.Context, req *rpc.InternalTransferSIPParticipantRequest) transferOutcome {
 	req.Upgrade()
-	cm.log.Infow("transferring SIP call", "callID", req.SipCallId, "transferTo", req.TransferTo)
+	cm.log.Infow("transferring SIP call", "callID", req.SipCallId)
 
 	// Check if provider is internal and config is set before allowing transfer
 	if err := cm.checkInternalProviderRequest(ctx, req.SipCallId, req.TransferTo); err != nil {
@@ -402,7 +402,7 @@ func (cm *callManager) transferSIPParticipant(ctx context.Context, req *rpc.Inte
 			return transferOutcome{Err: err}
 		}
 		// Already transferred, resume wait
-		cm.log.Debugw("repeated request for call transfer", "callID", req.SipCallId, "transferTo", req.TransferTo)
+		cm.log.Debugw("repeated request for call transfer", "callID", req.SipCallId)
 		// TODO: Maybe just bump the psrpc timeout? It gets auto retried anyway internally.
 	} else {
 		// Initial transfer request for this call
@@ -422,7 +422,7 @@ func (cm *callManager) transferSIPParticipant(ctx context.Context, req *rpc.Inte
 			select {
 			case pending.Done <- out:
 			default:
-				cm.log.Errorw("pending transfer received more than one error", out.Err, "callID", req.SipCallId, "transferTo", req.TransferTo)
+				cm.log.Errorw("pending transfer received more than one error", out.Err, "callID", req.SipCallId)
 			}
 			pending.Outcome.Store(&out)
 			close(pending.Done)
