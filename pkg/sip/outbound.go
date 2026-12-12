@@ -1497,7 +1497,7 @@ func (c *sipOutbound) sendBye(ctx context.Context, headers map[string]string) {
 	c.setCSeq(r)
 	c.drop()
 	ev.CSeq = requestCSeq(r)
-	res, err := sendBye(ctx, c.log, c, r)
+	res, err := sendBye(ctx, c.log, c.Transaction, r)
 	ev.Duration = time.Since(ev.Time)
 	ev.Result = byeOutcome(res, err)
 	if res != nil {

@@ -2832,7 +2832,7 @@ func (c *sipInbound) sendBye(ctx context.Context, headers map[string]string) {
 	if cseq := r.CSeq(); cseq != nil {
 		ev.CSeq = cseq.SeqNo
 	}
-	res, err := sendBye(ctx, c.log, c, r)
+	res, err := sendBye(ctx, c.log, c.Transaction, r)
 	ev.Duration = time.Since(sentAt)
 	if !byeSucceeded(res, err) && fallback != "" {
 		c.log.Infow("retrying BYE via Contact", "addr", fallback)
@@ -2846,7 +2846,7 @@ func (c *sipInbound) sendBye(ctx context.Context, headers map[string]string) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			retryRes, retryErr = sendBye(ctx, c.log, c, r)
+			retryRes, retryErr = sendBye(ctx, c.log, c.Transaction, r)
 		}()
 		select {
 		case <-done:
