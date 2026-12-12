@@ -68,9 +68,10 @@ func SIPTransportFrom(t Transport) livekit.SIPTransport {
 type Transport string
 
 const (
-	TransportUDP = Transport("udp")
-	TransportTCP = Transport("tcp")
-	TransportTLS = Transport("tls")
+	TransportUnknown = Transport("unknown")
+	TransportUDP     = Transport("udp")
+	TransportTCP     = Transport("tcp")
+	TransportTLS     = Transport("tls")
 )
 
 type URI struct {

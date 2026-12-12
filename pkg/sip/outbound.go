@@ -64,6 +64,7 @@ type sipOutboundConfig struct {
 	enabledFeatures []livekit.SIPFeature
 	featureFlags    map[string]string
 	mediaConfig     *sipMediaConfig
+	requireSecure   bool
 }
 
 type outboundCall struct {
@@ -108,6 +109,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 	room.LogSignalChanges = signalLoggingEnabled
 
 	tr := TransportFrom(sipConf.transport)
+	if sipConf.requireSecure {
+		tr = TransportTLS
+	}
 	contact := cm.ContactURI(tr)
 
 	now := time.Now()
@@ -140,7 +144,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		info.ParticipantAttributes[AttrSIPCallIDFull] = sipCallID
 	})
 	state.EmitSignalingEvent(SignalingEvent{Type: EventCallRequested, Time: now})
-	if sipConf.featureFlags[outboundRouteHeadersFeatureFlag] == "true" {
+	if sipConf.requireSecure || sipConf.featureFlags[outboundRouteHeadersFeatureFlag] == "true" {
 		call.cc.routeHeaders = conf.OutboundRouteHeaders
 	}
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
@@ -472,10 +476,11 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 				ctx, span := Tracer.Start(ctx, "sip.outbound.OnSessionEnd")
 				defer span.End()
 				c.cm.handler.OnSessionEnd(ctx, &CallIdentifier{
-					TraceID:   tid,
-					ProjectID: c.projectID,
-					CallID:    callID,
-					SipCallID: c.cc.SIPCallID(),
+					TraceID:       tid,
+					ProjectID:     c.projectID,
+					CallID:        callID,
+					SipCallID:     c.cc.SIPCallID(),
+					RequireSecure: c.sipConf.requireSecure,
 				}, state, end.Term.Reason)
 			}(c.tid)
 		}
@@ -596,7 +601,7 @@ func (c *outboundCall) dialSIP(ctx context.Context) error {
 		// Write initial DTMF to SIP
 		dtmfWriter := c.media.GetOutboundDTMFWriter()
 		if err := dtmfWriter.WriteSample(digits); err != nil {
-			return fmt.Errorf("error writing digits (%s): %w", digits, err)
+			return fmt.Errorf("error writing digits: %w", err)
 		}
 	}
 	c.setStatusWith(CallActive, answered)
@@ -835,7 +840,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.mon.SDPSize(len(sdpOfferData), true, false)
-	c.log().Debugw("SDP offer", "sdp", string(sdpOfferData))
+	c.log().Debugw("SDP offer", "sdp", redactSDP(sdpOfferData))
 	joinDur := c.mon.JoinDur()
 
 	c.mon.InviteReq()
@@ -843,7 +848,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 	c.sessionDur = c.mon.SessionDur()
 
 	ringing := false
-	sdpResp, err := c.cc.Invite(ctx, c.sipConf.user, c.sipConf.pass, c.sipConf.headers, sdpOfferData, func(code sip.StatusCode, hdrs Headers) {
+	resp, err := c.cc.Invite(ctx, c.sipConf.user, c.sipConf.pass, c.sipConf.headers, sdpOfferData, func(code sip.StatusCode, hdrs Headers) {
 		if code == sip.StatusOK {
 			return // is set separately
 		}
@@ -873,8 +878,18 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.sigTs.AcceptTime = time.Now()
+	if c.sipConf.requireSecure && !c.cm.handler.IsSecure(resp) {
+		err := errors.New("secure calls must get their answer over a secure connection")
+		c.log().Warnw("Ending outbound call, insecure signaling", err, "transport", resp.Transport())
+		// ACK so the BYE that closing the call sends ends the dialog.
+		if ackErr := c.cc.AckInviteOK(ctx); ackErr != nil {
+			c.log().Infow("SIP accept failed", "error", ackErr)
+		}
+		return insecureSignalingError{err}
+	}
+	sdpResp := resp.Body()
 	c.mon.SDPSize(len(sdpResp), false, true)
-	c.log().Debugw("SDP answer", "sdp", string(sdpResp))
+	c.log().Debugw("SDP answer", "sdp", redactSDP(sdpResp))
 
 	c.setLog(LoggerWithHeaders(c.log(), c.cc))
 
@@ -1121,7 +1136,7 @@ func (c *sipOutbound) RemoteHeaders() Headers {
 	return c.inviteOk.Headers()
 }
 
-func (c *sipOutbound) Invite(ctx context.Context, user, pass string, headers map[string]string, sdpOffer []byte, setState sipRespFunc) (_ []byte, retErr error) {
+func (c *sipOutbound) Invite(ctx context.Context, user, pass string, headers map[string]string, sdpOffer []byte, setState sipRespFunc) (_ *sip.Response, retErr error) {
 	ctx, span := Tracer.Start(ctx, "sip.outbound.Invite")
 	defer span.End()
 	c.mu.Lock()
@@ -1239,7 +1254,7 @@ authLoop:
 	}
 
 	applyInviteResponse(req, resp)
-	return c.inviteOk.Body(), nil
+	return resp, nil
 }
 
 // applyInviteResponse rewrites the INVITE request in place so ACK/BYE built from

@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -1099,4 +1100,33 @@ func (c ChangeSetSummary) shouldReconfigure() bool {
 
 func (c ChangeSetSummary) includes(feature ChangeSetSummary) bool {
 	return c&feature != 0
+}
+
+// SDP key material that must not be logged:
+//   - SDES a=crypto "inline:" key params (RFC 4568). ABNF literals are
+//     case-insensitive; any |lifetime|MKI suffix is kept.
+//   - k= lines (RFC 4566, obsolete in RFC 8866) with clear:/base64:/uri: keys.
+//   - a=key-mgmt MIKEY payloads (RFC 4567, optional space after the colon),
+//     which can carry keys.
+var (
+	sdesKeyRe = regexp.MustCompile(`(?i)inline:[A-Za-z0-9+/=]+`)
+	kLineRe   = regexp.MustCompile(`(?im)^(k=[a-z0-9-]+:)[^\r\n]*`)
+	keyMgmtRe = regexp.MustCompile(`(?im)^(a=key-mgmt: ?[^ \r\n]+ )[^\r\n]*`)
+)
+
+// redactSDP returns the SDP with key material removed, so it is safe to log.
+func redactSDP(sdp []byte) string {
+	s := sdesKeyRe.ReplaceAllString(string(sdp), "inline:REDACTED")
+	s = kLineRe.ReplaceAllString(s, "${1}REDACTED")
+	return keyMgmtRe.ReplaceAllString(s, "${1}REDACTED")
+}
+
+// redactErr returns err with SDP key material removed from its text, for
+// logging only: the result does not wrap err. Older media-sdk parse errors
+// quote the whole a=crypto value, key included.
+func redactErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(redactSDP([]byte(err.Error())))
 }

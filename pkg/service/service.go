@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/psrpc"
+	lksipgo "github.com/livekit/sipgo/sip"
 
 	"github.com/livekit/sip/pkg/stats"
 
@@ -255,6 +257,14 @@ func (s *Service) DeregisterTransferSIPParticipantTopic(sipCallId string) {
 
 func (s *Service) OnInboundInfo(log logger.Logger, callInfo *rpc.SIPCall, headers sip.Headers) {
 
+}
+
+func (s *Service) IsSecure(msg lksipgo.Message) bool {
+	return strings.EqualFold(msg.Transport(), string(sip.TransportTLS))
+}
+
+func (s *Service) RequireSecure(_ map[string]string) bool {
+	return false
 }
 
 func (s *Service) OnSessionEnd(ctx context.Context, callIdentifier *sip.CallIdentifier, state *sip.CallState, reason string) {

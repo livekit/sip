@@ -78,6 +78,10 @@ func RoomCloseEnding(reason livekit.DisconnectReason) (stats.Termination, liveki
 	return terminationFromRoomDisconnect(reason), disconnectReasonFromRoomClose(reason)
 }
 
+// roomClosedGrace bounds the wait for the room close event after a failed track
+// publish. The publish can fail just before the room reports that it closed.
+const roomClosedGrace = time.Second
+
 const (
 	// maxCallDuration sets a global max call duration.
 	maxCallDuration = 24 * time.Hour
