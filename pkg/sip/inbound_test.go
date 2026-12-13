@@ -33,6 +33,25 @@ import (
 	"github.com/livekit/sipgo/sip"
 )
 
+// An offer is found when its Content-Type has another case or a parameter.
+func TestSDPBodyFromRequest(t *testing.T) {
+	for value, want := range map[string]string{
+		"application/sdp":                "offer",
+		"application/SDP":                "offer",
+		"application/sdp; charset=utf-8": "offer",
+		"text/plain":                     "",
+	} {
+		req := sip.NewRequest(sip.INVITE, sip.Uri{User: "+15550111", Host: "sip.example.com"})
+		req.AppendHeader(sip.NewHeader("Content-Type", value))
+		req.SetBody([]byte("offer"))
+		require.Equal(t, want, string(sdpBodyFromRequest(req)), value)
+	}
+	// Without a Content-Type, the body counts as the offer.
+	req := sip.NewRequest(sip.INVITE, sip.Uri{User: "+15550111", Host: "sip.example.com"})
+	req.SetBody([]byte("offer"))
+	require.Equal(t, "offer", string(sdpBodyFromRequest(req)))
+}
+
 func TestProviderLabel(t *testing.T) {
 	cases := []struct {
 		name string
