@@ -18,26 +18,56 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	esip "github.com/emiago/sipgo/sip"
 	"github.com/frostbyte73/core"
 
+	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/sipgo/sip"
 )
 
-// ErrDialogEnded is returned for a request on a dialog that has ended.
-var ErrDialogEnded = errors.New("dialog ended")
+var (
+	// ErrDialogEnded is returned for a request on a dialog that a BYE, or a
+	// response that says the dialog is gone, has ended.
+	ErrDialogEnded = errors.New("dialog ended")
+	// ErrRequestPending is returned for an INVITE while another INVITE is in
+	// progress on the dialog (RFC 3261 section 14.1).
+	ErrRequestPending = errors.New("an INVITE is in progress on the dialog")
+)
+
+// dialogInviteAttempts is how many times one Invite sends the request: the
+// first attempt, and the retries after a 491 or a digest challenge.
+const dialogInviteAttempts = 5
+
+// glareRetryDelay is how long to wait before the retry of an INVITE that got
+// a 491 (RFC 3261 section 14.1): 2.1 to 4 seconds for the owner of the
+// Call-ID, 0 to 2 seconds for the other side, in units of 10 ms.
+var glareRetryDelay = func(ownsCallID bool) time.Duration {
+	if ownsCallID {
+		return 2100*time.Millisecond + time.Duration(rand.IntN(191))*10*time.Millisecond
+	}
+	return time.Duration(rand.IntN(201)) * 10 * time.Millisecond
+}
 
 // DialogSessionOptions configures a DialogSession. All fields are optional.
 type DialogSessionOptions struct {
 	Log logger.Logger
+	// Username and Password answer a digest challenge (401 or 407) to a
+	// request of this side.
+	Username string
+	Password string
 	// Transport sends this side's requests over this transport, whatever the
 	// URI of the next hop says. By default that URI selects it.
 	Transport Transport
+	// Handler receives a snapshot of the dialog after each change: a
+	// re-INVITE that was accepted. It is called without a lock held.
+	Handler DialogHandler
 }
 
 // DialogSession is this side of an established SIP dialog, built from a
@@ -54,10 +84,12 @@ type DialogSession struct {
 	local  sip.Uri
 	remote sip.Uri
 
-	mu        sync.Mutex
-	d         Dialog
-	target    sip.Uri
-	routes    []sip.Uri
+	mu     sync.Mutex
+	d      Dialog
+	target sip.Uri
+	routes []sip.Uri
+	// inviting is set while an INVITE of this side is in progress.
+	inviting  bool
 	remoteBye *ReasonHeader
 	ended     core.Fuse
 }
@@ -151,7 +183,8 @@ func (s *DialogSession) Dialog() *Dialog {
 	return cloneDialog(&s.d)
 }
 
-// Ended is closed when the dialog ended: a BYE of either side.
+// Ended is closed when the dialog ended: a BYE of either side, or a response
+// that says the remote side no longer has the dialog.
 func (s *DialogSession) Ended() <-chan struct{} {
 	return s.ended.Watch()
 }
@@ -177,6 +210,20 @@ func (s *DialogSession) Matches(req *sip.Request) bool {
 	toTag, _ := to.Params.Get("tag")
 	fromTag, _ := from.Params.Get("tag")
 	return callID.Value() == s.d.CallID && toTag == s.d.LocalTag && fromTag == s.d.RemoteTag
+}
+
+// changedLocked gives the dialog a new version and returns the snapshot for
+// the handler. The version of the first snapshot can be above this process's
+// counter, so the new version is also above the dialog's last one.
+func (s *DialogSession) changedLocked() *Dialog {
+	s.d.Version = max(s.d.Version+1, dialogVersion.Add(1))
+	return cloneDialog(&s.d)
+}
+
+func (s *DialogSession) emit(d *Dialog) {
+	if s.opts.Handler != nil && d != nil {
+		s.opts.Handler.HandleDialog(d)
+	}
 }
 
 // newRequestLocked builds a request within the dialog and takes the next
@@ -245,12 +292,162 @@ func (s *DialogSession) buildRequestLocked(method sip.RequestMethod, cseq uint32
 	return req
 }
 
+// contact is this side's Contact for a message sent over the transport.
+func (s *DialogSession) contact(tr string) *sip.ContactHeader {
+	uri := s.cli.ContactURI(Transport(strings.ToLower(tr)))
+	return &sip.ContactHeader{Address: *uri.GetContactURI()}
+}
+
 // transaction starts the client transaction of a request of this side.
 func (s *DialogSession) transaction(req *sip.Request) (sip.ClientTransaction, error) {
 	if s.cli.sipCli == nil {
 		return nil, errors.New("SIP client is not started")
 	}
 	return s.cli.sipCli.TransactionRequest(req)
+}
+
+// sendInvite sends the INVITE and waits for its final response. When ctx
+// ends, it sends a CANCEL, and still returns a 2xx that the remote side sent
+// before it saw the CANCEL: that 2xx needs its ACK (RFC 3261 section 9.1).
+func (s *DialogSession) sendInvite(ctx context.Context, req *sip.Request) (*sip.Response, error) {
+	tx, err := s.transaction(req)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Terminate()
+	res, cancelled, err := sipResponse(ctx, tx, nil, nil)
+	if cancelled != "" {
+		if accepted := cancelledInviteAnswer(tx); accepted != nil {
+			s.log.Infow("cancelled re-INVITE was accepted", "cseq", requestCSeq(req))
+			return accepted, nil
+		}
+	}
+	return res, err
+}
+
+// Invite sends a re-INVITE with the offer and returns the answer. It sends
+// the ACK for a 2xx, and tries again after a 491 or a digest challenge.
+//
+// A 481 or a 408 ends the session: the error wraps ErrDialogEnded.
+//
+// When ctx ends, Invite cancels the request. If the remote side accepted the
+// INVITE before it saw the CANCEL, Invite returns the answer and no error.
+func (s *DialogSession) Invite(ctx context.Context, offer []byte) ([]byte, error) {
+	s.mu.Lock()
+	if s.ended.IsBroken() {
+		s.mu.Unlock()
+		return nil, ErrDialogEnded
+	}
+	if s.inviting {
+		s.mu.Unlock()
+		return nil, ErrRequestPending
+	}
+	s.inviting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inviting = false
+		s.mu.Unlock()
+	}()
+
+	var auth sip.Header
+	for attempt := 1; ; attempt++ {
+		s.mu.Lock()
+		req := s.newRequestLocked(sip.INVITE)
+		s.mu.Unlock()
+		req.AppendHeader(s.contact(req.Transport()))
+		req.AppendHeader(sip.NewHeader("Content-Type", contentTypeSDP))
+		req.AppendHeader(sip.HeaderClone(allowHeader))
+		if auth != nil {
+			req.AppendHeader(sip.HeaderClone(auth))
+		}
+		req.SetBody(offer)
+
+		s.log.Infow("sending re-INVITE", "cseq", requestCSeq(req), "attempt", attempt)
+		res, err := s.sendInvite(ctx, req)
+		if err != nil {
+			if ctx.Err() == nil {
+				// No final response: the same as a 408 (RFC 3261 section 12.2.1.2).
+				s.ended.Break()
+				return nil, fmt.Errorf("%w: re-INVITE got no response: %v", ErrDialogEnded, err)
+			}
+			return nil, fmt.Errorf("re-INVITE: %w", err)
+		}
+		last := attempt >= dialogInviteAttempts
+		switch {
+		case res.StatusCode >= 200 && res.StatusCode < 300:
+			// Any 2xx accepts the request (RFC 3261 section 8.1.3.2).
+			return s.inviteAccepted(req, res, offer, auth)
+		case res.StatusCode == statusRequestPending && !last:
+			delay := glareRetryDelay(s.d.Direction == livekit.SIPCallDirection_SCD_OUTBOUND)
+			s.log.Infow("re-INVITE got 491, retrying", "delay", delay)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-s.ended.Watch():
+				return nil, ErrDialogEnded
+			case <-time.After(delay):
+			}
+		case (res.StatusCode == sip.StatusUnauthorized || res.StatusCode == sip.StatusProxyAuthRequired) && !last && s.opts.Username != "" && s.opts.Password != "":
+			if auth, err = s.digestHeader(req, res); err != nil {
+				return nil, err
+			}
+		case res.StatusCode == sip.StatusCallTransactionDoesNotExists || res.StatusCode == sip.StatusRequestTimeout:
+			// The remote side no longer has the dialog (RFC 3261 section 12.2.1.2).
+			s.ended.Break()
+			return nil, fmt.Errorf("%w: re-INVITE answered %d %s", ErrDialogEnded, res.StatusCode, res.Reason)
+		default:
+			return nil, fmt.Errorf("re-INVITE rejected: %w", sipStatusFromResponse(res))
+		}
+	}
+}
+
+// digestHeader answers the challenge in the response to the request.
+func (s *DialogSession) digestHeader(req *sip.Request, res *sip.Response) (sip.Header, error) {
+	challengeName, name := "WWW-Authenticate", "Authorization"
+	if res.StatusCode == sip.StatusProxyAuthRequired {
+		challengeName, name = "Proxy-Authenticate", "Proxy-Authorization"
+	}
+	cred, err := digestCredentials(res, challengeName, req.Method, req.Recipient.String(), s.opts.Username, s.opts.Password)
+	if err != nil {
+		return nil, err
+	}
+	return sip.NewHeader(name, cred), nil
+}
+
+// inviteAccepted handles the 2xx to this side's re-INVITE: it refreshes the
+// remote target, sends the ACK, and records the new session descriptions.
+func (s *DialogSession) inviteAccepted(req *sip.Request, res *sip.Response, offer []byte, auth sip.Header) ([]byte, error) {
+	answer := res.Body()
+	s.mu.Lock()
+	if c := res.Contact(); c != nil && c.Address.Host != "" {
+		// A 2xx to a re-INVITE refreshes the remote target (RFC 3261 section 12.2.1.2).
+		s.target = *c.Address.Clone()
+		s.d.RemoteTarget = c.Address.String()
+	}
+	// The ACK has the sequence number of the INVITE and its credentials
+	// (RFC 3261 section 13.2.2.4).
+	ack := s.buildRequestLocked(sip.ACK, requestCSeq(req))
+	s.d.LocalSDP = slices.Clone(offer)
+	if len(answer) != 0 {
+		s.d.RemoteSDP = slices.Clone(answer)
+	}
+	snapshot := s.changedLocked()
+	s.mu.Unlock()
+
+	if auth != nil {
+		ack.AppendHeader(sip.HeaderClone(auth))
+	}
+	// The ACK goes out before the handler runs: the remote side sends the
+	// 2xx again until it has the ACK. The dialog changed even if the ACK is
+	// lost, so the handler gets the snapshot in both cases.
+	err := s.cli.sipCli.WriteRequest(ack)
+	s.emit(snapshot)
+	if err != nil {
+		return nil, fmt.Errorf("ACK: %w", err)
+	}
+	s.log.Infow("re-INVITE accepted", "cseq", requestCSeq(req), "status", res.StatusCode)
+	return answer, nil
 }
 
 // Bye ends the dialog with a BYE and waits for its final response. The

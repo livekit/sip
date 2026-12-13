@@ -23,6 +23,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/icholy/digest"
+
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/psrpc"
@@ -217,6 +219,29 @@ type Signaling interface {
 
 // transactFunc starts the client transaction of a request.
 type transactFunc func(req *sip.Request) (sip.ClientTransaction, error)
+
+// digestCredentials answers the digest challenge that the response has in the
+// header challengeName, for a request with the method and the URI.
+func digestCredentials(res *sip.Response, challengeName string, method sip.RequestMethod, uri, user, pass string) (string, error) {
+	h := res.GetHeader(challengeName)
+	if h == nil {
+		return "", authError(ErrAuthNoHeader, res)
+	}
+	challenge, err := digest.ParseChallenge(h.Value())
+	if err != nil {
+		return "", psrpc.NewErrorf(psrpc.Internal, "invalid challenge %q: %v", h.Value(), err)
+	}
+	cred, err := digest.Digest(challenge, digest.Options{
+		Method:   method.String(),
+		URI:      uri,
+		Username: user,
+		Password: pass,
+	})
+	if err != nil {
+		return "", err
+	}
+	return cred.String(), nil
+}
 
 func transportFromURI(u *sip.Uri) Transport {
 	if tr, _ := u.UriParams.Get("transport"); tr != "" {
