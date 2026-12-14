@@ -107,6 +107,8 @@ func TestNewDialogSessionValidates(t *testing.T) {
 		"tel target":     func(d *Dialog) { d.RemoteTarget = "tel:+15550100" },
 		"bad local uri":  func(d *Dialog) { d.LocalURI = "not a uri" },
 		"bad remote uri": func(d *Dialog) { d.RemoteURI = "" },
+		"no local host":  func(d *Dialog) { d.LocalURI = "sip:alice@" },
+		"no remote host": func(d *Dialog) { d.RemoteURI = "sips:alice@" },
 		"bad route":      func(d *Dialog) { d.RouteSet = []string{""} },
 	} {
 		t.Run(name, func(t *testing.T) {

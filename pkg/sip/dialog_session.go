@@ -110,19 +110,24 @@ func NewDialogSession(cli *Client, d *Dialog, opts DialogSessionOptions) (*Dialo
 	return s, nil
 }
 
-// parseDialogURI parses the URI of a party (From or To). It only names the
-// party, so it can have no host, for example a tel: URI.
+// parseDialogURI parses the URI of a party (From or To). A SIP URI needs a
+// host. Another scheme only names the party, for example a tel: URI.
 func parseDialogURI(raw string) (sip.Uri, error) {
 	var u sip.Uri
 	if raw == "" {
 		return u, errors.New("empty URI")
 	}
-	err := esip.ParseUri(raw, &u)
-	return u, err
+	if err := esip.ParseUri(raw, &u); err != nil {
+		return u, err
+	}
+	if (u.Scheme == "sip" || u.Scheme == "sips") && u.Host == "" {
+		return u, errors.New("URI has no host")
+	}
+	return u, nil
 }
 
 // parseDialogHop parses a URI that requests are sent to: the remote target
-// or a route. It needs a host.
+// or a route. It needs a host, whatever the scheme.
 func parseDialogHop(raw string) (sip.Uri, error) {
 	u, err := parseDialogURI(raw)
 	if err == nil && u.Host == "" {
