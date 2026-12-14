@@ -2596,11 +2596,11 @@ func (c *sipInbound) RejectAsKeepAlive(status sip.StatusCode, reason string) {
 // and log at Error.
 func (c *sipInbound) RejectReinvite(log logger.Logger, msg string, err error) {
 	if e := (SDPError{}); !errors.As(err, &e) {
-		log.Errorw(msg, err)
+		log.Errorw(msg, redactErr(err))
 		c.RejectAsKeepAlive(sip.StatusInternalServerError, "Internal Server Error")
 		return
 	}
-	log.Warnw(msg, err)
+	log.Warnw(msg, redactErr(err))
 	reason := "Invalid SDP"
 	switch {
 	case errors.Is(err, sdp.ErrNoCommonMedia):
