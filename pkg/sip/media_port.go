@@ -90,6 +90,8 @@ type PortStatsSnapshot struct {
 	JitterBufferPacketsStray     uint64 `json:"jitter_buffer_packets_stray"`
 	JitterBufferPacketsDuplicate uint64 `json:"jitter_buffer_packets_duplicate"`
 
+	TimestampSkip TimestampSkipStatsSnapshot `json:"timestamp_skip"`
+
 	LatencyInE2E LatencyStatsSnapshot `json:"latency_in_e2e"`
 	LatencyOut   LatencyStatsSnapshot `json:"latency_out"`
 
@@ -126,6 +128,8 @@ type PortStats struct {
 	JitterBufferSequenceRestarts atomic.Uint64
 	JitterBufferPacketsStray     atomic.Uint64
 	JitterBufferPacketsDuplicate atomic.Uint64
+
+	TimestampSkip TimestampSkipStats
 
 	LatencyInE2E LatencyStats
 	LatencyOut   LatencyStats
@@ -174,6 +178,7 @@ func (s *PortStats) Load() PortStatsSnapshot {
 		JitterBufferSequenceRestarts: s.JitterBufferSequenceRestarts.Load(),
 		JitterBufferPacketsStray:     s.JitterBufferPacketsStray.Load(),
 		JitterBufferPacketsDuplicate: s.JitterBufferPacketsDuplicate.Load(),
+		TimestampSkip:                s.TimestampSkip.Load(),
 		LatencyInE2E:                 s.LatencyInE2E.Load(),
 		LatencyOut:                   s.LatencyOut.Load(),
 		Closed:                       s.Closed.Load(),
@@ -388,7 +393,7 @@ type MediaOptions struct {
 	Encryption           sdp.Encryption
 	DTMFAudio            bool
 	DropAudioDuringDTMF  bool // stop sending audio RTP while DTMF is sent
-	// TimestampSkip, if set, collects the inbound audio gaps that are too long to fill with silence.
+	// TimestampSkip, if set, collects the time that is missing from the inbound audio.
 	TimestampSkip *TimestampSkip
 }
 
@@ -763,8 +768,6 @@ func (p *mediaPort) GetOutboundAudioWriter() msdk.PCM16Writer {
 }
 
 func (p *mediaPort) WriteInboundAudioTo(w msdk.PCM16Writer) msdk.PCM16Writer {
-	// Gaps in audio that the previous writer never got do not apply to the new one.
-	p.opts.TimestampSkip.take()
 	return p.audioIn.Swap(w)
 }
 
