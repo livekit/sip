@@ -726,6 +726,87 @@ func TestBuildOutboundHeaders(t *testing.T) {
 			expectErr(t, req, "invalid To header: to user override should be a phone number or SIP user, not a full SIP URI")
 		}
 	})
+	t.Run("callee values that break the request line are rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			callTo, expErr string
+		}{
+			{"+15551234567\r\nContent-Length: 0", `request URI contains invalid character '\r'`},
+			{"+15551234567\nX: y", `request URI contains invalid character '\n'`},
+			{"91 73537 20720", `request URI contains invalid character ' '`},
+			{"089\t20007\t1810", `request URI contains invalid character '\t'`},
+			{"\u202a+9118005703333", `request URI contains invalid character '\u202a'`},
+			{"<333>", `request URI contains invalid character '<'`},
+			{`333"x`, `request URI contains invalid character '"'`},
+			{"333\x00", `request URI contains invalid character '\x00'`},
+			{"333\xff", `request URI is not valid UTF-8`},
+		} {
+			req := newReq()
+			req.Address = "sip.test.com"
+			req.Number = "111"
+			req.CallTo = tc.callTo
+			expectErr(t, req, tc.expErr)
+		}
+	})
+	t.Run("injection through other fields is rejected", func(t *testing.T) {
+		legacy := func() *rpc.InternalCreateSIPParticipantRequest {
+			req := newReq()
+			req.Address = "sip.test.com"
+			req.Number = "111"
+			req.CallTo = "222"
+			return req
+		}
+
+		req := legacy()
+		req.Address = "sip.test.com:5060;transport=tcp SIP/2.0\r\nX: y"
+		_, _, _, err := buildOutboundHeaders(req, "sip.default.test")
+		require.Error(t, err)
+
+		req = legacy()
+		req.SipRequestUri = uriVals(&livekit.SIPUri{User: "222", Host: "sip.test.com SIP/2.0\r\nEvil"})
+		expectErr(t, req, `request URI contains invalid character ' '`)
+
+		req = legacy()
+		req.SipRequestUri = uriRaw("sip:222@sip.test.com\r\nX: y")
+		_, _, _, err = buildOutboundHeaders(req, "sip.default.test")
+		require.Error(t, err)
+
+		req = legacy()
+		req.Number = "111\r\nX: y"
+		expectErr(t, req, `From URI contains invalid character '\r'`)
+
+		req = legacy()
+		req.DisplayName = new("LK\r\nX: y")
+		expectErr(t, req, `From display name contains invalid character '\r'`)
+
+		req = legacy()
+		req.DisplayName = new(`LK" <sip:evil@example.com>`)
+		expectErr(t, req, `From display name must not contain quotes or backslashes`)
+
+		req = newReq()
+		req.Address = "sip.test.com"
+		req.Number = "111"
+		req.SipRequestUri = uriVals(&livekit.SIPUri{User: "222", Host: "sip.test.com"})
+		req.SipToHeader = namedVals("User\nX: y", &livekit.SIPUri{User: "333", Host: "sip.another.com"})
+		expectErr(t, req, `To display name contains invalid character '\n'`)
+
+		req = legacy()
+		req.Headers = map[string]string{"X-Foo": "a\r\nX: y"}
+		expectErr(t, req, `header "X-Foo" contains invalid character '\r'`)
+
+		req = legacy()
+		req.Headers = map[string]string{"X Foo: y\r\nX-Bar": "a"}
+		expectErr(t, req, `invalid header name "X Foo: y\r\nX-Bar"`)
+
+		// Header values may still hold spaces and UTF-8.
+		req = legacy()
+		req.Headers = map[string]string{"X-Note": "café au lait"}
+		expect(t, req,
+			`sip:222@sip.test.com`,
+			`From: "111" <sip:111@sip.default.test>`,
+			`To: <sip:222@sip.test.com>`,
+		)
+	})
+
 }
 
 // startInvite places an outbound call and returns the harness plus the INVITE

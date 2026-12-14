@@ -395,6 +395,9 @@ func buildOutboundHeaders(req *rpc.InternalCreateSIPParticipantRequest, defaultH
 	if err != nil {
 		return nil, nil, nil, psrpc.NewError(psrpc.InvalidArgument, fmt.Errorf("invalid From header: %w", err))
 	}
+	if err := checkOutboundRequest(uri, from, to, req.Headers); err != nil {
+		return nil, nil, nil, psrpc.NewError(psrpc.InvalidArgument, err)
+	}
 	return uri, from, to, nil
 }
 
@@ -421,7 +424,12 @@ func (cm *callManager) createSIPParticipant(ctx context.Context, req *rpc.Intern
 	}
 	uri, from, to, err := buildOutboundHeaders(req, defaultHost)
 	if err != nil {
+		log.Warnw("Rejecting outbound call, invalid request", err)
 		return nil, err
+	}
+	if fields := nonStandardUsers(uri, from, to); len(fields) != 0 {
+		log.Warnw("Outbound call has characters outside the SIP user set", nil,
+			"fields", fields, "reqUser", uri.User, "fromUser", from.Address.User, "toUser", to.Address.User)
 	}
 	requireSecure := cm.handler.RequireSecure(req.FeatureFlags)
 	if requireSecure {
