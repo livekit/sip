@@ -41,6 +41,8 @@ var (
 	ErrRequestPending = errors.New("an INVITE is in progress on the dialog")
 
 	errClientNotStarted = errors.New("SIP client is not started")
+	// errInviteTimeout is the cause when dialogInviteTimeout ends an INVITE.
+	errInviteTimeout = errors.New("no final response to the INVITE")
 )
 
 // dialogInviteAttempts is how many times one Invite sends the request: the
@@ -80,6 +82,9 @@ type DialogSessionOptions struct {
 	// Handler receives a snapshot of the dialog after each change: a
 	// re-INVITE that was accepted. It is called without a lock held.
 	Handler DialogHandler
+	// NoByeOnTimeout stops the BYE that Invite sends after a 408 or no
+	// response. Set it when another user agent can still own the dialog.
+	NoByeOnTimeout bool
 }
 
 // DialogSession is this side of an established SIP dialog, built from a
@@ -327,13 +332,18 @@ func (s *DialogSession) sendInvite(ctx context.Context, req *sip.Request) (*sip.
 		return nil, err
 	}
 	defer tx.Terminate()
-	waitCtx, stop := context.WithTimeout(ctx, dialogInviteTimeout)
+	waitCtx, stop := context.WithTimeoutCause(ctx, dialogInviteTimeout, errInviteTimeout)
 	defer stop()
 	res, cancelled, err := sipResponse(waitCtx, tx, nil, nil)
 	if cancelled != "" {
 		if accepted := cancelledInviteAnswer(tx); accepted != nil {
 			s.log.Infow("cancelled re-INVITE was accepted", "cseq", requestCSeq(req))
 			return accepted, nil
+		}
+		// ctx can end during the wait above. The cause still says which of
+		// the two ended the request.
+		if context.Cause(waitCtx) == errInviteTimeout {
+			return nil, errInviteTimeout
 		}
 	}
 	return res, err
@@ -343,7 +353,8 @@ func (s *DialogSession) sendInvite(ctx context.Context, req *sip.Request) (*sip.
 // the ACK for a 2xx, and tries again after a 491 or a digest challenge.
 //
 // A 481, a 408 or no response ends the session: the error wraps
-// ErrDialogEnded. After a 408 or no response, the session sends a BYE.
+// ErrDialogEnded. After a 408 or no response, the session sends a BYE,
+// unless NoByeOnTimeout is set.
 //
 // When ctx ends, Invite cancels the request. If the remote side accepted the
 // INVITE before it saw the CANCEL, Invite returns the answer and no error.
@@ -387,7 +398,7 @@ func (s *DialogSession) Invite(ctx context.Context, offer []byte) ([]byte, error
 		s.log.Infow("sending re-INVITE", "cseq", requestCSeq(req), "attempt", attempt)
 		res, err := s.sendInvite(ctx, req)
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil || err == errInviteTimeout {
 				// No final response: the same as a 408 (RFC 3261 section 12.2.1.2).
 				s.endUnanswered()
 				return nil, fmt.Errorf("%w: re-INVITE got no response: %v", ErrDialogEnded, err)
@@ -428,9 +439,13 @@ func (s *DialogSession) Invite(ctx context.Context, offer []byte) ([]byte, error
 }
 
 // endUnanswered ends the session after an INVITE that got a 408 or no
-// response. It sends one BYE, so that a remote side that still has the dialog
-// does not stay in the call.
+// response. By default it sends one BYE, so that a remote side that still has
+// the dialog does not stay in the call.
 func (s *DialogSession) endUnanswered() {
+	if s.opts.NoByeOnTimeout {
+		s.ended.Break()
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), dialogByeTimeout)
 	defer cancel()
 	// sendBye logs a failure.
