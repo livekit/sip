@@ -585,9 +585,9 @@ func (s *DialogSession) HandleInvite(req *sip.Request, tx sip.ServerTransaction)
 		if answer, err = s.opts.OnOffer(offer); err != nil {
 			code, reason := reinviteRejection(err)
 			if code == sip.StatusInternalServerError {
-				s.log.Errorw("rejecting re-INVITE, cannot apply the offer", err, "cseq", cseq)
+				s.log.Errorw("rejecting re-INVITE, cannot apply the offer", redactErr(err), "cseq", cseq)
 			} else {
-				s.log.Warnw("rejecting re-INVITE, offer not supported", err, "cseq", cseq)
+				s.log.Warnw("rejecting re-INVITE, offer not supported", redactErr(err), "cseq", cseq)
 			}
 			_ = tx.Respond(newResponse(req, code, reason, nil))
 			return

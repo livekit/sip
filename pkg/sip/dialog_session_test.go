@@ -17,11 +17,14 @@ package sip
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/livekit"
@@ -915,6 +918,22 @@ func TestDialogSessionHandleInviteRejects(t *testing.T) {
 		tx := newTestServerTx(h, req)
 		s.HandleInvite(req, tx)
 		require.Equal(t, sip.StatusInternalServerError, tx.WaitResponseTimeout(t, dialogTestTimeout).StatusCode)
+	})
+	// The parser quotes a malformed a=crypto value in its error, with the key.
+	t.Run("the log has no key", func(t *testing.T) {
+		const key = "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"
+		parseErr := fmt.Errorf("cannot parse crypto key %q: invalid lifetime", "inline:"+key+"|2^x")
+		for _, err := range []error{SDPError{Err: parseErr}, parseErr} {
+			var logged strings.Builder
+			h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{
+				Log:     logger.LogRLogger(funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{})),
+				OnOffer: func([]byte) ([]byte, error) { return nil, err },
+			})
+			req := remoteRequest(sip.INVITE, 11, "remote-offer")
+			s.HandleInvite(req, newTestServerTx(h, req))
+			require.Contains(t, logged.String(), "inline:REDACTED")
+			require.NotContains(t, logged.String(), key)
+		}
 	})
 	t.Run("own INVITE in progress", func(t *testing.T) {
 		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
