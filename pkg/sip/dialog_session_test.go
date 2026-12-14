@@ -59,8 +59,16 @@ func newTestDialogSession(t *testing.T, d *Dialog, opts DialogSessionOptions) (*
 func sessionRequest(t *testing.T, h *testSIPHarness, s *DialogSession) *sip.Request {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = s.Bye(ctx, nil) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = s.Bye(ctx, nil)
+	}()
+	// Bye writes to the test log, so it must return before the test ends.
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	return h.WaitTransaction(t, dialogTestTimeout, "local-tag", "").req
 }
 
