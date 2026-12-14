@@ -312,11 +312,12 @@ func TestOutboundRequireSecureReinvite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := NewServiceTest(t, nil)
-			call, oc, _ := st.CreateOutboundCall(t)
+			// Set before the call starts: the call's goroutines read the handler.
 			st.Handler.(*TestHandler).IsSecureFunc = func(msg sip.Message) bool {
 				req, isReq := msg.(*sip.Request)
 				return isReq && req.Method == sip.INVITE && tc.ok
 			}
+			call, oc, _ := st.CreateOutboundCall(t)
 			// The test call isn't dialed over TLS; mark it secure once it is up.
 			// cmu orders this before the re-INVITE handler reads it.
 			st.Manager.cmu.Lock()
