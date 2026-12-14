@@ -2593,9 +2593,9 @@ func (c *sipInbound) RejectAsKeepAlive(status sip.StatusCode, reason string) {
 func (c *sipInbound) RejectReinvite(log logger.Logger, msg string, err error) {
 	code, reason := reinviteRejection(err)
 	if code == sip.StatusInternalServerError {
-		log.Errorw(msg, err)
+		log.Errorw(msg, redactErr(err))
 	} else {
-		log.Warnw(msg, err)
+		log.Warnw(msg, redactErr(err))
 	}
 	c.RejectAsKeepAlive(code, reason)
 }
