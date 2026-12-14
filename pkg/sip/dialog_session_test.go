@@ -271,6 +271,11 @@ func TestDialogSessionByeResults(t *testing.T) {
 func TestDialogSessionClientNotStarted(t *testing.T) {
 	s, err := NewDialogSession(&Client{log: logger.NewTestLogger(t)}, testDialog(), DialogSessionOptions{})
 	require.NoError(t, err)
+	// Invite fails before it takes a sequence number, and the session stays.
+	_, err = s.Invite(context.Background(), []byte("offer"))
+	require.ErrorContains(t, err, "not started")
+	require.NotErrorIs(t, err, ErrDialogEnded)
+	require.Equal(t, uint32(3), s.Dialog().NextLocalCSeq)
 	require.ErrorContains(t, s.Bye(context.Background(), nil), "not started")
 }
 
@@ -501,6 +506,27 @@ func TestDialogSessionInviteNoResponse(t *testing.T) {
 	default:
 		t.Fatal("the session did not end")
 	}
+	// A BYE went out: the INVITE and the BYE each took a sequence number.
+	require.Equal(t, uint32(5), s.Dialog().NextLocalCSeq)
+}
+
+// A 408 comes from a proxy when the remote side did not answer in time. The
+// session ends, and the remote side gets a BYE.
+func TestDialogSessionInviteRequestTimeout(t *testing.T) {
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+	res := startSessionInvite(s, "offer")
+	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusRequestTimeout, "Request Timeout", nil)))
+
+	bye := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.Equal(t, sip.BYE, bye.req.Method)
+	require.Equal(t, uint32(4), bye.req.CSeq().SeqNo)
+	require.NoError(t, bye.transaction.SendResponse(sip.NewResponseFromRequest(bye.req, sip.StatusOK, "OK", nil)))
+
+	require.ErrorIs(t, waitSessionInvite(t, res).err, ErrDialogEnded)
+	<-s.Ended()
+	_, sent := s.RemoteBye()
+	require.False(t, sent)
 }
 
 // cancelWatchClient closes cancelled when the transaction it started is
@@ -604,6 +630,34 @@ func TestDialogSessionInviteCancelled(t *testing.T) {
 
 // After a 491 the session waits and sends the INVITE again with the next
 // sequence number.
+// A remote side that sends only a provisional response does not block Invite:
+// the request is cancelled after dialogInviteTimeout, and the session ends
+// with a BYE.
+func TestDialogSessionInviteTimeout(t *testing.T) {
+	prevTimeout, prevGrace := dialogInviteTimeout, cancelResponseGrace
+	t.Cleanup(func() { dialogInviteTimeout, cancelResponseGrace = prevTimeout, prevGrace })
+	dialogInviteTimeout, cancelResponseGrace = 50*time.Millisecond, 20*time.Millisecond
+
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+	cancelled := make(chan struct{})
+	h.Client.sipCli = cancelWatchClient{h.Client.sipCli, cancelled}
+	res := startSessionInvite(s, "offer")
+	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusTrying, "Trying", nil)))
+
+	select {
+	case <-cancelled:
+	case <-time.After(dialogTestTimeout):
+		t.Fatal("no CANCEL was sent")
+	}
+	bye := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.Equal(t, sip.BYE, bye.req.Method)
+	require.NoError(t, bye.transaction.SendResponse(sip.NewResponseFromRequest(bye.req, sip.StatusOK, "OK", nil)))
+
+	require.ErrorIs(t, waitSessionInvite(t, res).err, ErrDialogEnded)
+	<-s.Ended()
+}
+
 func TestDialogSessionInviteGlare(t *testing.T) {
 	prev := glareRetryDelay
 	var owner bool
@@ -691,4 +745,6 @@ func TestDialogSessionInviteDialogGone(t *testing.T) {
 	_, err := s.Invite(context.Background(), []byte("offer"))
 	require.ErrorIs(t, err, ErrDialogEnded)
 	require.ErrorIs(t, s.Bye(context.Background(), nil), ErrDialogEnded)
+	// No BYE went out: only the INVITE took a sequence number.
+	require.Equal(t, uint32(4), s.Dialog().NextLocalCSeq)
 }
