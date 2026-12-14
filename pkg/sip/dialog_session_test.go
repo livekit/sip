@@ -104,6 +104,7 @@ func TestNewDialogSessionValidates(t *testing.T) {
 		"no call id":     func(d *Dialog) { d.CallID = "" },
 		"no remote tag":  func(d *Dialog) { d.RemoteTag = "" },
 		"bad target":     func(d *Dialog) { d.RemoteTarget = "" },
+		"tel target":     func(d *Dialog) { d.RemoteTarget = "tel:+15550100" },
 		"bad local uri":  func(d *Dialog) { d.LocalURI = "not a uri" },
 		"bad remote uri": func(d *Dialog) { d.RemoteURI = "" },
 		"bad route":      func(d *Dialog) { d.RouteSet = []string{""} },
@@ -158,6 +159,23 @@ func TestDialogSessionBye(t *testing.T) {
 	_, sent := s.RemoteBye()
 	require.False(t, sent)
 	require.ErrorIs(t, s.Bye(context.Background(), nil), ErrDialogEnded)
+}
+
+// A tel: URI in From or To names a party and needs no host. The request
+// goes to the remote target.
+func TestDialogSessionTelIdentity(t *testing.T) {
+	d := testDialog()
+	d.LocalURI = "tel:+15550111"
+	d.RemoteURI = "tel:+15550100"
+	d.RouteSet = nil
+	h, s := newTestDialogSession(t, d, DialogSessionOptions{})
+	req := sessionRequest(t, h, s)
+	require.Equal(t, "tel:+15550111", req.From().Address.String())
+	require.Equal(t, "tel:+15550100", req.To().Address.String())
+	require.Equal(t, "sip:callee@203.0.113.9:5070", req.Recipient.String())
+	// The headers go on the wire as they are in the snapshot.
+	require.Contains(t, req.String(), "From: <tel:+15550111>;tag=local-tag\r\n")
+	require.Contains(t, req.String(), "To: <tel:+15550100>;tag=remote-tag\r\n")
 }
 
 // The session is ended after each result of a BYE. A 481 is no error: the

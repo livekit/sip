@@ -97,11 +97,11 @@ func NewDialogSession(cli *Client, d *Dialog, opts DialogSessionOptions) (*Dialo
 	if s.remote, err = parseDialogURI(d.RemoteURI); err != nil {
 		return nil, fmt.Errorf("remote URI: %w", err)
 	}
-	if s.target, err = parseDialogURI(d.RemoteTarget); err != nil {
+	if s.target, err = parseDialogHop(d.RemoteTarget); err != nil {
 		return nil, fmt.Errorf("remote target: %w", err)
 	}
 	for _, r := range d.RouteSet {
-		u, err := parseDialogURI(r)
+		u, err := parseDialogHop(r)
 		if err != nil {
 			return nil, fmt.Errorf("route %q: %w", r, err)
 		}
@@ -110,18 +110,25 @@ func NewDialogSession(cli *Client, d *Dialog, opts DialogSessionOptions) (*Dialo
 	return s, nil
 }
 
+// parseDialogURI parses the URI of a party (From or To). It only names the
+// party, so it can have no host, for example a tel: URI.
 func parseDialogURI(raw string) (sip.Uri, error) {
 	var u sip.Uri
 	if raw == "" {
 		return u, errors.New("empty URI")
 	}
-	if err := esip.ParseUri(raw, &u); err != nil {
-		return u, err
+	err := esip.ParseUri(raw, &u)
+	return u, err
+}
+
+// parseDialogHop parses a URI that requests are sent to: the remote target
+// or a route. It needs a host.
+func parseDialogHop(raw string) (sip.Uri, error) {
+	u, err := parseDialogURI(raw)
+	if err == nil && u.Host == "" {
+		err = errors.New("URI has no host")
 	}
-	if u.Host == "" {
-		return u, errors.New("URI has no host")
-	}
-	return u, nil
+	return u, err
 }
 
 func cloneDialog(d *Dialog) *Dialog {
