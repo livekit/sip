@@ -353,8 +353,9 @@ func (s *DialogSession) sendInvite(ctx context.Context, req *sip.Request) (*sip.
 // the ACK for a 2xx, and tries again after a 491 or a digest challenge.
 //
 // A 481, a 408 or no response ends the session: the error wraps
-// ErrDialogEnded. After a 408 or no response, the session sends a BYE,
-// unless NoByeOnTimeout is set.
+// ErrDialogEnded and, for a 481 or a 408, the *livekit.SIPStatus of the
+// response. After a 408 or no response, the session sends a BYE, unless
+// NoByeOnTimeout is set.
 //
 // When ctx ends, Invite cancels the request. If the remote side accepted the
 // INVITE before it saw the CANCEL, Invite returns the answer and no error.
@@ -431,7 +432,7 @@ func (s *DialogSession) Invite(ctx context.Context, offer []byte) ([]byte, error
 			} else {
 				s.ended.Break()
 			}
-			return nil, fmt.Errorf("%w: re-INVITE answered %d %s", ErrDialogEnded, res.StatusCode, res.Reason)
+			return nil, fmt.Errorf("%w: re-INVITE answered: %w", ErrDialogEnded, sipStatusFromResponse(res))
 		default:
 			return nil, fmt.Errorf("re-INVITE rejected: %w", sipStatusFromResponse(res))
 		}
