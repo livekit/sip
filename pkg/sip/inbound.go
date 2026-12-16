@@ -1848,7 +1848,13 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	// BYE and blocks until the remote side responds to it, or until the BYE
 	// transaction times out if the remote side is unreachable.
 	endedAt := time.Now()
-	c.cc.CloseWithStatus(ctx, result, end.Headers)
+	if c.cc.established() && !c.state.AllowBye(ctx) {
+		// The dialog continues on another user agent: end this side only.
+		log.Infow("ending the call without BYE")
+		c.cc.Drop()
+	} else {
+		c.cc.CloseWithStatus(ctx, result, end.Headers)
+	}
 	// Emitted after CloseWithStatus so the status includes the final response it may send.
 	c.state.EmitSignalingEvent(callEndedEvent(endedAt, end.Term, c.cc.lastStatusCode()))
 	c.closeMedia()
