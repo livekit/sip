@@ -781,7 +781,11 @@ func TestDialogSessionInviteDialogGone(t *testing.T) {
 	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
 	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusCallTransactionDoesNotExists, "Call Does Not Exist", nil)))
 
-	require.ErrorIs(t, waitSessionInvite(t, res).err, ErrDialogEnded)
+	inviteErr := waitSessionInvite(t, res).err
+	require.ErrorIs(t, inviteErr, ErrDialogEnded)
+	var st *livekit.SIPStatus
+	require.ErrorAs(t, inviteErr, &st, "the caller can tell a 481 from a 408")
+	require.Equal(t, livekit.SIPStatusCode_SIP_STATUS_CALL_TRANSACTION_DOES_NOT_EXISTS, st.Code)
 	select {
 	case <-s.Ended():
 	default:
