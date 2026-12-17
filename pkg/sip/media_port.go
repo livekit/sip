@@ -485,11 +485,11 @@ func NewMediaPortWith(log logger.Logger, mon *stats.CallMonitor, conn UDPConn, o
 	opts.ApplyDefaults()
 	var origin *psdp.Origin
 	if len(opts.LastLocalSDP) != 0 {
-		var last psdp.SessionDescription
-		if err := last.Unmarshal(opts.LastLocalSDP); err != nil {
+		last, err := sdp.ParseOrigin(opts.LastLocalSDP)
+		if err != nil {
 			return nil, fmt.Errorf("last local SDP: %w", err)
 		}
-		origin = &last.Origin
+		origin = &last
 	}
 	if conn == nil {
 		// use an even RTP port (RFC 3550); some gateways misroute media when offered an odd one
@@ -804,26 +804,24 @@ func (p *mediaPort) GenerateOffer() ([]byte, error) {
 		return p.offer.SDP.Marshal()
 	}
 
-	offer, err := sdp.NewOfferWith(p.codecs, p.externalIP, p.Port(), p.encryption, sdp.WithLocalProfiles(p.localCrypto))
+	offer, err := sdp.NewOfferWith(p.codecs, p.externalIP, p.Port(), p.encryption, p.sdpOptionsLocked()...)
 	if err != nil {
 		return nil, err
 	}
-	p.keepOriginLocked(&offer.SDP)
+	p.origin = &offer.SDP.Origin
 	p.offer = offer
 	return offer.SDP.Marshal()
 }
 
-// keepOriginLocked gives a new description of this side the origin of the
-// one before it, with the next session version (RFC 3264 section 8). The
-// first description of a new session sets the origin.
-func (p *mediaPort) keepOriginLocked(desc *psdp.SessionDescription) {
-	if p.origin == nil {
-		origin := desc.Origin
-		p.origin = &origin
-		return
+// sdpOptionsLocked returns the options for a new description of this side.
+// After the first description, each one continues from the origin of the
+// one before it (RFC 3264 section 8).
+func (p *mediaPort) sdpOptionsLocked() []sdp.NegotiationOption {
+	opts := []sdp.NegotiationOption{sdp.WithLocalProfiles(p.localCrypto)}
+	if p.origin != nil {
+		opts = append(opts, sdp.WithPreviousOrigin(*p.origin))
 	}
-	p.origin.SessionVersion++
-	desc.Origin = *p.origin
+	return opts
 }
 
 func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
@@ -839,14 +837,15 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	isReinvite := p.negotiated != nil
 	p.mu.RUnlock()
 	p.reportPeerCodecs(offer.MediaDesc, isReinvite)
-	answer, mc, err := offer.Answer(p.externalIP, p.Port(), p.encryption, sdp.WithLocalProfiles(p.localCrypto))
+	p.mu.Lock()
+	answer, mc, err := offer.Answer(p.externalIP, p.Port(), p.encryption, p.sdpOptionsLocked()...)
+	if err == nil {
+		p.origin = &answer.SDP.Origin
+	}
+	p.mu.Unlock()
 	if err != nil {
 		return nil, SDPError{Err: err}
 	}
-
-	p.mu.Lock()
-	p.keepOriginLocked(&answer.SDP)
-	p.mu.Unlock()
 	answerData, err := answer.SDP.Marshal()
 	if err != nil {
 		return nil, err
@@ -875,7 +874,12 @@ func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 	if err != nil {
 		return SDPError{Err: err}
 	}
-	mc, localSDP, err := answer.ApplyWithLocal(offer, p.encryption)
+	p.mu.Lock()
+	mc, localSDP, err := answer.ApplyWithLocal(offer, p.encryption, p.sdpOptionsLocked()...)
+	if err == nil {
+		p.origin = &localSDP.Origin
+	}
+	p.mu.Unlock()
 	if err != nil {
 		return SDPError{Err: err}
 	}

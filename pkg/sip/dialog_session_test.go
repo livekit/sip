@@ -995,6 +995,22 @@ func TestMediaPortContinuesSession(t *testing.T) {
 	require.NoError(t, err)
 	want.SessionVersion = 4252
 	require.Equal(t, want, testSDPOrigin(t, answer))
+
+	// The local description after an answer of the remote side continues it too.
+	mp2, err := NewMediaPort(logger.NewTestLogger(t), newTestCallMonitor(t), &MediaOptions{
+		IP:           netip.MustParseAddr("203.0.113.5"),
+		LastLocalSDP: last,
+	}, RoomSampleRate)
+	require.NoError(t, err)
+	t.Cleanup(mp2.Close)
+	offer, err = mp2.GenerateOffer()
+	require.NoError(t, err)
+	remoteAnswer, err := newTestMediaPort(t, "").GenerateAnswer(offer)
+	require.NoError(t, err)
+	require.NoError(t, mp2.ProcessAnswer(remoteAnswer))
+	local, err := mp2.GetLocalSDP()
+	require.NoError(t, err)
+	require.Equal(t, want, testSDPOrigin(t, local))
 }
 
 // A port of a new session keeps the origin of its first description.
