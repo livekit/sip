@@ -21,7 +21,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/rtp"
 	"github.com/livekit/protocol/logger"
 )
@@ -30,20 +29,14 @@ import (
 type timestampSkipTester struct {
 	sampleRate int
 	dur        time.Duration
-	audio      *pcmCounter
 	packets    int
 }
 
-func (s *timestampSkipTester) String() string  { return "timestampSkipTester" }
-func (s *timestampSkipTester) SampleRate() int { return s.sampleRate }
-func (s *timestampSkipTester) Close()          {}
-
-func (s *timestampSkipTester) WriteSample(sample msdk.PCM16Sample) error { return nil }
-
+func (s *timestampSkipTester) String() string { return "timestampSkipTester" }
+func (s *timestampSkipTester) Close()         {}
 func (s *timestampSkipTester) HandleRTP(h *rtp.Header, payload []byte) error {
 	s.packets++
-	samples := int(s.dur * time.Duration(s.sampleRate) / time.Second)
-	return s.audio.WriteSample(make(msdk.PCM16Sample, samples))
+	return nil
 }
 
 func TestTimestampSkipper(t *testing.T) {
@@ -299,13 +292,12 @@ func TestTimestampSkipper(t *testing.T) {
 				c.dur = frame
 			}
 			tester := &timestampSkipTester{sampleRate: c.sampleRate, dur: c.dur}
-			tester.audio = &pcmCounter{PCM16Writer: msdk.NopCloser[msdk.PCM16Sample](tester)}
 
 			var (
 				skip  TimestampSkip
 				stats TimestampSkipStats
 			)
-			h := newTimestampSkipper(tester, tester.audio, c.clockRate, &skip, &stats, logger.NewTestLogger(t))
+			h := newTimestampSkipper(tester, c.clockRate, &skip, &stats, logger.NewTestLogger(t))
 			start := time.Now()
 			now := start
 			h.now = func() time.Time { return now }
@@ -327,10 +319,9 @@ func TestTimestampSkipper(t *testing.T) {
 
 func TestTimestampSkipperClearsSkip(t *testing.T) {
 	tester := &timestampSkipTester{sampleRate: 8000, dur: rtp.DefFrameDur}
-	tester.audio = &pcmCounter{PCM16Writer: msdk.NopCloser[msdk.PCM16Sample](tester)}
 
 	var skip TimestampSkip
 	skip.Add(time.Second)
-	newTimestampSkipper(tester, tester.audio, 8000, &skip, nil, logger.NewTestLogger(t))
+	newTimestampSkipper(tester, 8000, &skip, nil, logger.NewTestLogger(t))
 	require.Zero(t, skip.take())
 }
