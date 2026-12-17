@@ -13,7 +13,7 @@ require (
 	github.com/livekit/protocol v1.56.0
 	github.com/livekit/psrpc v0.8.2
 	github.com/livekit/server-sdk-go/v2 v2.20.2-0.20261207180510-6c5eab210086
-	github.com/livekit/sipgo v0.13.2-0.20261130202249-fbb00785cd7b
+	github.com/livekit/sipgo v0.13.2-0.20261217224722-668548fbb065
 	github.com/mjibson/go-dsp v0.0.0-20180508042940-11479a337f12
 	github.com/ory/dockertest/v3 v3.12.0
 	github.com/pion/rtp v1.10.6
@@ -62,7 +62,7 @@ require (
 	github.com/docker/cli v29.2.0+incompatible // indirect
 	github.com/docker/go-connections v0.7.0 // indirect
 	github.com/docker/go-units v0.5.0 // indirect
-	github.com/emiago/sipgo v1.7.4
+	github.com/emiago/sipgo v1.7.5
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/gammazero/deque v1.2.3 // indirect

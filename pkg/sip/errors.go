@@ -13,6 +13,7 @@ import (
 
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
 
@@ -106,6 +107,47 @@ func (e insecureSignalingError) ClassifyInvite() inviteFailure {
 			Term:   stats.ClientError("insecure-signaling"),
 			Reason: livekit.DisconnectReason_SIP_TRUNK_FAILURE,
 			Report: e.Err,
+		},
+		returnErr: e,
+	}
+}
+
+// invalidMessageError is a request sipgo refused to write because its request
+// was invalid.
+type invalidMessageError struct {
+	method sip.RequestMethod
+	err    error
+}
+
+var _ inviteClassifier = invalidMessageError{}
+
+// maybeLogRefusedRequest logs err and returns an invalidMessageError when sipgo refused
+// to write req, and err unchanged otherwise.
+func maybeLogRefusedRequest(log logger.Logger, req *sip.Request, err error) error {
+	if !errors.Is(err, sip.ErrInvalidMessage) {
+		return err
+	}
+	log.Warnw("refused to send invalid SIP request", err, "method", req.Method)
+	return invalidMessageError{method: req.Method, err: err}
+}
+
+func (e invalidMessageError) Error() string {
+	return fmt.Sprintf("invalid %s request", e.method)
+}
+
+func (e invalidMessageError) Unwrap() error { return e.err }
+
+func (e invalidMessageError) GRPCStatus() *status.Status {
+	return status.New(codes.InvalidArgument, e.Error())
+}
+
+func (e invalidMessageError) ClassifyInvite() inviteFailure {
+	return inviteFailure{
+		EndCall: EndCall{
+			Status: callRejected,
+			Term:   stats.ClientError("invalid-message"),
+			Reason: livekit.DisconnectReason_UNKNOWN_REASON,
+			Report: e,
 		},
 		returnErr: e,
 	}

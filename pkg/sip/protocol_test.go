@@ -2,6 +2,7 @@ package sip
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -522,4 +523,38 @@ func TestToSIPUri(t *testing.T) {
 			require.Equal(t, c.Want, ToSIPUri(c.IP, u))
 		})
 	}
+}
+
+// referTransactionSignaling fails the REFER's transaction with err.
+type referTransactionSignaling struct {
+	Signaling
+	err error
+}
+
+func (s *referTransactionSignaling) Transaction(*sip.Request) (sip.ClientTransaction, error) {
+	return nil, s.err
+}
+
+// A REFER sipgo refuses to write is the caller's input being invalid, and the
+// caller gets a fixed message; any other failure to send it keeps its error.
+func TestSendReferRefused(t *testing.T) {
+	req := sip.NewRequest(sip.REFER, sip.Uri{User: "callee", Host: "sip.example.com"})
+	req.AppendHeader(sip.NewHeader("Refer-To", "<sip:target@example.com>\nX-Injected: 1"))
+	verr := sip.ValidateRequest(req)
+	require.ErrorIs(t, verr, sip.ErrInvalidMessage)
+
+	log := logger.NewTestLogger(t)
+	_, err := sendRefer(context.Background(), log, &referTransactionSignaling{err: verr}, req, nil)
+	require.ErrorIs(t, err, sip.ErrInvalidMessage)
+	code, ok := psrpc.GetErrorCode(err)
+	require.True(t, ok)
+	require.Equal(t, psrpc.InvalidArgument, code)
+	const msg = "invalid REFER request"
+	require.EqualError(t, err, msg)
+	// As TransferSIPParticipant returns it.
+	require.EqualError(t, psrpc.NewError(code, err), msg)
+
+	other := errors.New("connection refused")
+	_, err = sendRefer(context.Background(), log, &referTransactionSignaling{err: other}, req, nil)
+	require.Same(t, other, err)
 }
