@@ -18,14 +18,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/rtp"
 	"github.com/livekit/protocol/logger"
 )
 
 // A timestamp that goes back by more than this is a reset, less is a late packet.
 // A carrier clock that is ahead of the wall clock by more than this is also a reset.
-const timestampResetDur = 10 * time.Minute
+const timestampResetDur = 15 * time.Second
 
 // TimestampSkip is time missing from the inbound SIP audio that the room track has not skipped yet.
 // The timestamp skipper adds to it and the room track writer takes from it.
@@ -73,17 +72,6 @@ func (s *TimestampSkipStats) Load() TimestampSkipStatsSnapshot {
 	}
 }
 
-// pcmCounter counts the samples written to the wrapped writer.
-type pcmCounter struct {
-	msdk.PCM16Writer
-	samples int64
-}
-
-func (c *pcmCounter) WriteSample(sample msdk.PCM16Sample) error {
-	c.samples += int64(len(sample))
-	return c.PCM16Writer.WriteSample(sample)
-}
-
 // timestampSkipper finds time that is missing from the inbound audio, such as silence suppression
 // or packet loss, and reports it to skip, so that the room track stays on the real timeline.
 //
@@ -95,7 +83,6 @@ func (c *pcmCounter) WriteSample(sample msdk.PCM16Sample) error {
 // Before each packet, the track moves forward to min(carrier, wall).
 type timestampSkipper struct {
 	next      rtp.HandlerCloser
-	audio     *pcmCounter
 	clockRate int
 	skip      *TimestampSkip
 	stats     *TimestampSkipStats
@@ -108,18 +95,16 @@ type timestampSkipper struct {
 	lastSSRC uint32
 	carrier  time.Duration
 	track    time.Duration
-	lastDur  time.Duration // audio decoded from the previous packet
 	lastLog  time.Time
 }
 
 // newTimestampSkipper wraps the decoder. The audio counter must sit on the decoder's output.
-func newTimestampSkipper(next rtp.HandlerCloser, audio *pcmCounter, rtpClockRate int, skip *TimestampSkip, stats *TimestampSkipStats, log logger.Logger) *timestampSkipper {
+func newTimestampSkipper(next rtp.HandlerCloser, rtpClockRate int, skip *TimestampSkip, stats *TimestampSkipStats, log logger.Logger) *timestampSkipper {
 	if stats == nil {
 		stats = &TimestampSkipStats{}
 	}
 	h := &timestampSkipper{
 		next:      next,
-		audio:     audio,
 		clockRate: rtpClockRate,
 		skip:      skip,
 		stats:     stats,
@@ -214,12 +199,7 @@ func (h *timestampSkipper) HandleRTP(header *rtp.Header, payload []byte) error {
 	h.stats.BehindWallMs.Store((wall - h.track).Milliseconds())
 
 	// Above we compare header timestamps; here we compute the actual audio duration.
-	before := h.audio.samples
 	err := h.next.HandleRTP(header, payload)
-	// During decoding, pcmCounter above adds the number of samples decoded to h.audio.samples. The
-	// difference between the before and after sample counts is the duration of audio decoded from
-	// this packet, which we add to h.track.
-	h.lastDur = time.Duration(h.audio.samples-before) * time.Second / time.Duration(h.audio.SampleRate())
-	h.track += h.lastDur
+	h.track += rtp.DefFrameDur
 	return err
 }

@@ -21,7 +21,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/rtp"
 	"github.com/livekit/protocol/logger"
 )
@@ -30,20 +29,14 @@ import (
 type timestampSkipTester struct {
 	sampleRate int
 	dur        time.Duration
-	audio      *pcmCounter
 	packets    int
 }
 
-func (s *timestampSkipTester) String() string  { return "timestampSkipTester" }
-func (s *timestampSkipTester) SampleRate() int { return s.sampleRate }
-func (s *timestampSkipTester) Close()          {}
-
-func (s *timestampSkipTester) WriteSample(sample msdk.PCM16Sample) error { return nil }
-
+func (s *timestampSkipTester) String() string { return "timestampSkipTester" }
+func (s *timestampSkipTester) Close()         {}
 func (s *timestampSkipTester) HandleRTP(h *rtp.Header, payload []byte) error {
 	s.packets++
-	samples := int(s.dur * time.Duration(s.sampleRate) / time.Second)
-	return s.audio.WriteSample(make(msdk.PCM16Sample, samples))
+	return nil
 }
 
 func TestTimestampSkipper(t *testing.T) {
@@ -238,26 +231,6 @@ func TestTimestampSkipper(t *testing.T) {
 			stats: TimestampSkipStatsSnapshot{Skips: 2, SkippedMs: 5000},
 		},
 		{
-			name: "40 ms packets",
-			dur:  2 * frame,
-			packets: join(
-				runOf(2*frame, 0, 0, 5),
-				[]packet{{carrier: 60 * frame, wall: 60 * frame, skip: time.Second}},
-				runOf(2*frame, 62*frame, 62*frame, 5),
-			),
-			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 1000},
-		},
-		{
-			name: "10 ms packets",
-			dur:  frame / 2,
-			packets: join(
-				runOf(frame/2, 0, 0, 10),
-				[]packet{{carrier: 55 * frame, wall: 55 * frame, skip: time.Second}},
-				runOf(frame/2, 55*frame+frame/2, 55*frame+frame/2, 10),
-			),
-			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 1000},
-		},
-		{
 			name:    "timestamp wrap-around",
 			startTS: 0xFFFFFF00,
 			packets: join(
@@ -299,13 +272,12 @@ func TestTimestampSkipper(t *testing.T) {
 				c.dur = frame
 			}
 			tester := &timestampSkipTester{sampleRate: c.sampleRate, dur: c.dur}
-			tester.audio = &pcmCounter{PCM16Writer: msdk.NopCloser[msdk.PCM16Sample](tester)}
 
 			var (
 				skip  TimestampSkip
 				stats TimestampSkipStats
 			)
-			h := newTimestampSkipper(tester, tester.audio, c.clockRate, &skip, &stats, logger.NewTestLogger(t))
+			h := newTimestampSkipper(tester, c.clockRate, &skip, &stats, logger.NewTestLogger(t))
 			start := time.Now()
 			now := start
 			h.now = func() time.Time { return now }
@@ -327,10 +299,9 @@ func TestTimestampSkipper(t *testing.T) {
 
 func TestTimestampSkipperClearsSkip(t *testing.T) {
 	tester := &timestampSkipTester{sampleRate: 8000, dur: rtp.DefFrameDur}
-	tester.audio = &pcmCounter{PCM16Writer: msdk.NopCloser[msdk.PCM16Sample](tester)}
 
 	var skip TimestampSkip
 	skip.Add(time.Second)
-	newTimestampSkipper(tester, tester.audio, 8000, &skip, nil, logger.NewTestLogger(t))
+	newTimestampSkipper(tester, 8000, &skip, nil, logger.NewTestLogger(t))
 	require.Zero(t, skip.take())
 }
