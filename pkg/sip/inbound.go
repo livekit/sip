@@ -481,12 +481,16 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			}
 		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update inbound call SDP", err)
 			return nil
 		}
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(existing.cc.OwnSDP())
+		if len(answer) == 0 {
+			answer = existing.cc.OwnSDP() // no media yet
+		}
+		existing.cc.SetOwnSDP(answer)
+		cc.AcceptAsKeepAlive(answer)
 		existing.cc.acceptedReinvite(req, cc.InviteCSeq(), sdpBodyFromRequest(req))
 		existing.state.EmitDialog(existing.cc.Dialog())
 		return nil
@@ -514,14 +518,17 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			return nil
 		}
 		oc.log().Infow("accepting reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update outbound call SDP", err)
 			return nil
 		}
+		if len(answer) == 0 {
+			answer = localSDP
+		}
 		oc.cc.RecordInvite(newCSeq)
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(localSDP)
-		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), localSDP)
+		cc.AcceptAsKeepAlive(answer)
+		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), answer)
 		oc.state.EmitDialog(oc.cc.Dialog())
 		return nil
 	}
@@ -1984,7 +1991,9 @@ func (c *inboundCall) Shutdown(ctx context.Context) {
 	c.closeWithTerm(ctx, stats.ServerError("shutdown"))
 }
 
-func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies a re-INVITE's offer and returns the answer, or
+// nil if the call has no media yet.
+func (c *inboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mmu.Lock()
@@ -1992,10 +2001,9 @@ func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mmu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	return mp.GenerateAnswer(body)
 }
 
 func (c *inboundCall) closeMedia() {
@@ -2623,8 +2631,8 @@ func (c *sipInbound) RejectReinvite(log logger.Logger, msg string, err error) {
 	c.RejectAsKeepAlive(sip.StatusNotAcceptableHere, reason)
 }
 
-// TODO(alexfish): Remove this function in favor once re-invites are
-// consistently responded to with the MediaPort's local SDP.
+// OwnSDP is the last SDP we sent: the answer, or the late offer, of the INVITE
+// or of the last accepted re-INVITE.
 func (c *sipInbound) OwnSDP() []byte {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
