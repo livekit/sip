@@ -129,6 +129,13 @@ func TestInboundDialog(t *testing.T) {
 	require.Equal(t, []byte("remote-reoffer"), d.RemoteSDP)
 	require.Equal(t, "sip:+15550100@198.51.100.7:5070", d.RemoteTarget)
 
+	// The next request of this side goes to the new target, by the route set.
+	bye := sip.NewRequest(sip.BYE, c.invite.Recipient)
+	dest, fallback := c.setTarget(bye)
+	require.Equal(t, "sip:+15550100@198.51.100.7:5070", bye.Recipient.String())
+	require.Equal(t, "edge.example.com:5060", dest)
+	require.Empty(t, fallback)
+
 	// A delayed re-INVITE, older than the last one, changes nothing.
 	c.acceptedReinvite(dialogTestReinvite(t, "sip:+15550100@198.51.100.9:5070"), 9, []byte("remote-old-offer"))
 	d = c.Dialog()
@@ -197,6 +204,46 @@ func TestOutboundDialog(t *testing.T) {
 	// A re-INVITE from another server of the remote side moves the target.
 	c.acceptedReinvite(dialogTestReinvite(t, "sip:+15550100@198.51.100.7:5070"), nil, nil)
 	require.Equal(t, "sip:+15550100@198.51.100.7:5070", c.Dialog().RemoteTarget)
+
+	// The next request of this side goes to the new target, by the route set.
+	bye := sip.NewRequest(sip.BYE, dialogTestURI(t, "sip:callee@203.0.113.9:5060"))
+	bye.AppendHeader(&sip.RouteHeader{Address: dialogTestURI(t, "sip:10.0.0.1:5060;lr")})
+	c.useRemoteTarget(bye)
+	require.Equal(t, "sip:+15550100@198.51.100.7:5070", bye.Recipient.String())
+	require.Equal(t, "10.0.0.1:5060", bye.Destination())
+
+	// Without a route set, the new target is also the next hop.
+	bye = sip.NewRequest(sip.BYE, dialogTestURI(t, "sip:callee@203.0.113.9:5060"))
+	c.useRemoteTarget(bye)
+	require.Equal(t, "198.51.100.7:5070", bye.Destination())
+
+	// A re-INVITE that repeats the address of the target keeps the next hop.
+	c.remoteTarget = "sip:callee-2@203.0.113.9"
+	bye = sip.NewRequest(sip.BYE, dialogTestURI(t, "sip:callee@203.0.113.9:5060"))
+	bye.SetDestination("192.0.2.50:5061")
+	c.useRemoteTarget(bye)
+	require.Equal(t, "sip:callee-2@203.0.113.9", bye.Recipient.String())
+	require.Equal(t, "192.0.2.50:5061", bye.Destination())
+}
+
+func TestUseRefreshedTarget(t *testing.T) {
+	for name, tc := range map[string]struct {
+		target string
+		want   string
+		moved  bool
+	}{
+		"no target":      {"", "sip:ua@198.51.100.7:5060", false},
+		"invalid target": {"sip:", "sip:ua@198.51.100.7:5060", false},
+		"same address":   {"sip:ua-2@198.51.100.7", "sip:ua-2@198.51.100.7", false},
+		"another port":   {"sip:ua@198.51.100.7:5070", "sip:ua@198.51.100.7:5070", true},
+		"another host":   {"sip:ua@198.51.100.9:5060", "sip:ua@198.51.100.9:5060", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := sip.NewRequest(sip.BYE, dialogTestURI(t, "sip:ua@198.51.100.7:5060"))
+			require.Equal(t, tc.moved, useRefreshedTarget(req, tc.target))
+			require.Equal(t, tc.want, req.Recipient.String())
+		})
+	}
 }
 
 // dialogTestReinvite is a re-INVITE with the given Contact.
