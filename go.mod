@@ -8,7 +8,7 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/icholy/digest v1.2.1
 	github.com/livekit/mageutil v0.0.0-20250511045019-0f1ff63f7731
-	github.com/livekit/media-sdk v0.1.3-0.20261217224950-eb6974694893
+	github.com/livekit/media-sdk v0.1.3-0.20261217230022-d870fc4a6be5
 	github.com/livekit/mediatransportutil v0.0.0-20261116220501-6af81419a977
 	github.com/livekit/protocol v1.56.0
 	github.com/livekit/psrpc v0.8.2
