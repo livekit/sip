@@ -342,6 +342,7 @@ func TestInboundCallEndsWithoutBye(t *testing.T) {
 
 	require.NoError(t, ic.EndCall(t.Context(), nil))
 	require.Eventually(t, func() bool { return states.asked.Load() != nil }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, livekit.DisconnectReason_CLIENT_INITIATED, states.asked.Load().DisconnectReason)
 	select {
 	case <-byes:
 		t.Fatal("a BYE was sent")
