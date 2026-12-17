@@ -389,11 +389,10 @@ type MediaOptions struct {
 	Encryption           sdp.Encryption
 	DTMFAudio            bool
 	DropAudioDuringDTMF  bool // stop sending audio RTP while DTMF is sent
-	// SessionOrigin makes the port continue an existing session. It is the
-	// origin (the o= line) of the last description this side sent. Each offer
-	// and answer keeps it and adds 1 to its session version (RFC 3264
-	// section 8).
-	SessionOrigin *psdp.Origin
+	// LastLocalSDP makes the port continue an existing session. It is the
+	// last description that this side sent in that session. The port keeps
+	// its origin (the o= line) and continues from its session version.
+	LastLocalSDP []byte
 }
 
 func (o *MediaOptions) ApplyDefaults() {
@@ -484,6 +483,14 @@ func NewMediaPortWith(log logger.Logger, mon *stats.CallMonitor, conn UDPConn, o
 		opts = &MediaOptions{}
 	}
 	opts.ApplyDefaults()
+	var origin *psdp.Origin
+	if len(opts.LastLocalSDP) != 0 {
+		var last psdp.SessionDescription
+		if err := last.Unmarshal(opts.LastLocalSDP); err != nil {
+			return nil, fmt.Errorf("last local SDP: %w", err)
+		}
+		origin = &last.Origin
+	}
 	if conn == nil {
 		// use an even RTP port (RFC 3550); some gateways misroute media when offered an odd one
 		c, err := rtp.ListenUDPEvenPortRange(opts.Ports.Start, opts.Ports.End, netip.AddrFrom4([4]byte{0, 0, 0, 0}))
@@ -511,10 +518,7 @@ func NewMediaPortWith(log logger.Logger, mon *stats.CallMonitor, conn UDPConn, o
 		codecs:      opts.Codecs,
 		encryption:  opts.Encryption,
 		localCrypto: localCrypto,
-	}
-	if opts.SessionOrigin != nil {
-		origin := *opts.SessionOrigin
-		p.origin = &origin
+		origin:      origin,
 	}
 	// Explicitly set sample rate. We manually create resamplers to include in latency
 	p.audioOut = msdk.NewWriteCloserSwitch[msdk.PCM16Sample](targetSampleRate)
@@ -558,7 +562,7 @@ type mediaPort struct {
 	pipeline   *mediaPortPipeline
 	localSDP   []byte
 	offer      *sdp.Offer
-	origin     *psdp.Origin // origin of the last offer, when the port continues a session
+	origin     *psdp.Origin // origin of the last description of this side
 	negotiated *sdp.MediaConfig
 
 	audioIn  *msdk.WriteCloserSwitch[msdk.PCM16Sample] // SIP RTP -> LK PCM
@@ -804,22 +808,22 @@ func (p *mediaPort) GenerateOffer() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.origin != nil {
-		// A new offer in an existing session keeps the origin and raises the version.
-		p.origin.SessionVersion++
-		offer.SDP.Origin = *p.origin
-	}
+	p.keepOriginLocked(&offer.SDP)
 	p.offer = offer
 	return offer.SDP.Marshal()
 }
 
-// ParseSDPOrigin returns the origin (the o= line) of a session description.
-func ParseSDPOrigin(data []byte) (*psdp.Origin, error) {
-	var desc psdp.SessionDescription
-	if err := desc.Unmarshal(data); err != nil {
-		return nil, SDPError{Err: err}
+// keepOriginLocked gives a new description of this side the origin of the
+// one before it, with the next session version (RFC 3264 section 8). The
+// first description of a new session sets the origin.
+func (p *mediaPort) keepOriginLocked(desc *psdp.SessionDescription) {
+	if p.origin == nil {
+		origin := desc.Origin
+		p.origin = &origin
+		return
 	}
-	return &desc.Origin, nil
+	p.origin.SessionVersion++
+	desc.Origin = *p.origin
 }
 
 func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
@@ -841,12 +845,7 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	}
 
 	p.mu.Lock()
-	if p.origin != nil {
-		// An answer in a continued session is also a new description of
-		// this side: it keeps the origin and raises the version.
-		p.origin.SessionVersion++
-		answer.SDP.Origin = *p.origin
-	}
+	p.keepOriginLocked(&answer.SDP)
 	p.mu.Unlock()
 	answerData, err := answer.SDP.Marshal()
 	if err != nil {

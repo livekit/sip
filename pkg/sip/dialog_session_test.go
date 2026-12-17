@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	psdp "github.com/pion/sdp/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/livekit"
@@ -962,32 +963,25 @@ func TestDialogSessionHandleInviteRejects(t *testing.T) {
 }
 
 // A port that continues a session keeps the origin of the session in its
-// offers and raises the version by one.
-func TestMediaPortSessionOrigin(t *testing.T) {
-	prev := []byte("v=0\r\no=- 4242 4250 IN IP4 198.51.100.7\r\ns=LiveKit\r\nc=IN IP4 198.51.100.7\r\nt=0 0\r\nm=audio 10000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
-	origin, err := ParseSDPOrigin(prev)
-	require.NoError(t, err)
-	require.Equal(t, uint64(4242), origin.SessionID)
-	require.Equal(t, uint64(4250), origin.SessionVersion)
+// offers and answers, and raises the version by one for each.
+func TestMediaPortContinuesSession(t *testing.T) {
+	last := []byte("v=0\r\no=- 4242 4250 IN IP4 198.51.100.7\r\ns=LiveKit\r\nc=IN IP4 198.51.100.7\r\nt=0 0\r\nm=audio 10000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
+	want := testSDPOrigin(t, last)
 
-	_, err = ParseSDPOrigin([]byte("not sdp"))
+	_, err := NewMediaPort(logger.NewTestLogger(t), newTestCallMonitor(t), &MediaOptions{LastLocalSDP: []byte("not sdp")}, RoomSampleRate)
 	require.Error(t, err)
 
 	mp, err := NewMediaPort(logger.NewTestLogger(t), newTestCallMonitor(t), &MediaOptions{
-		IP:            netip.MustParseAddr("203.0.113.5"),
-		SessionOrigin: origin,
+		IP:           netip.MustParseAddr("203.0.113.5"),
+		LastLocalSDP: last,
 	}, RoomSampleRate)
 	require.NoError(t, err)
 	t.Cleanup(mp.Close)
 
 	offer, err := mp.GenerateOffer()
 	require.NoError(t, err)
-	got, err := ParseSDPOrigin(offer)
-	require.NoError(t, err)
-	want := *origin
 	want.SessionVersion = 4251
-	require.Equal(t, want, *got)
-	require.Equal(t, uint64(4250), origin.SessionVersion, "the caller's origin is not changed")
+	require.Equal(t, want, testSDPOrigin(t, offer))
 
 	// The same pending offer is returned again without a new version.
 	again, err := mp.GenerateOffer()
@@ -995,13 +989,32 @@ func TestMediaPortSessionOrigin(t *testing.T) {
 	require.Equal(t, offer, again)
 
 	// An answer to the remote side's offer continues the same session.
-	remote := newTestMediaPort(t, "")
-	remoteOffer, err := remote.GenerateOffer()
+	remoteOffer, err := newTestMediaPort(t, "").GenerateOffer()
 	require.NoError(t, err)
 	answer, err := mp.GenerateAnswer(remoteOffer)
 	require.NoError(t, err)
-	got, err = ParseSDPOrigin(answer)
-	require.NoError(t, err)
 	want.SessionVersion = 4252
-	require.Equal(t, want, *got)
+	require.Equal(t, want, testSDPOrigin(t, answer))
+}
+
+// A port of a new session keeps the origin of its first description.
+func TestMediaPortKeepsOrigin(t *testing.T) {
+	mp := newTestMediaPort(t, "")
+	offer, err := mp.GenerateOffer()
+	require.NoError(t, err)
+	want := testSDPOrigin(t, offer)
+
+	remoteOffer, err := newTestMediaPort(t, "").GenerateOffer()
+	require.NoError(t, err)
+	answer, err := mp.GenerateAnswer(remoteOffer)
+	require.NoError(t, err)
+	want.SessionVersion++
+	require.Equal(t, want, testSDPOrigin(t, answer))
+}
+
+func testSDPOrigin(t *testing.T, data []byte) psdp.Origin {
+	t.Helper()
+	var desc psdp.SessionDescription
+	require.NoError(t, desc.Unmarshal(data))
+	return desc.Origin
 }
