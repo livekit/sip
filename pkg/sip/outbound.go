@@ -762,6 +762,12 @@ func (c *outboundCall) stopSIP(ctx context.Context, t stats.Termination, headers
 	}()
 
 	c.mon.CallTerminate(t)
+	if c.cc.established() && !c.state.AllowBye(ctx) {
+		// The dialog continues on another user agent: end this side only.
+		c.log().Infow("ending the call without BYE")
+		c.cc.Drop()
+		return
+	}
 	c.cc.Close(ctx, headers)
 }
 

@@ -15,6 +15,7 @@
 package sip
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -397,7 +398,13 @@ func (p *mediaPortPipeline) rtpReadLoop(log logger.Logger, r rtp.ReadStream) {
 			p.conf.stats.IgnoredPackets.Add(1)
 			continue
 		}
-		err = hnd.HandleRTP(&h, buf[:n])
+		payload := buf[:n]
+		if p.conf.opts.EnableJitterBuffer {
+			// The jitter buffer can hold the packet after HandleRTP returns,
+			// and the next read overwrites buf. Give the packet its own copy.
+			payload = bytes.Clone(payload)
+		}
+		err = hnd.HandleRTP(&h, payload)
 		if err != nil {
 			log := log.WithValues(
 				"payloadSize", n,

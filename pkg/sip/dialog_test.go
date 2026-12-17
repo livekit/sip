@@ -15,12 +15,16 @@
 package sip
 
 import (
+	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	sipgo "github.com/emiago/sipgo/sip"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/rpc"
+	"github.com/livekit/sip/pkg/stats"
 	"github.com/livekit/sipgo/sip"
 	"github.com/stretchr/testify/require"
 )
@@ -286,4 +290,69 @@ func TestDialogJSON(t *testing.T) {
 	var got Dialog
 	require.NoError(t, json.Unmarshal([]byte(want), &got))
 	require.Equal(t, d, got)
+}
+
+// byeDenier is a state handler that refuses the BYE and keeps the call info
+// it was asked with.
+type byeDenier struct {
+	*recordingStateHandler
+	asked atomic.Pointer[livekit.SIPCallInfo]
+}
+
+func (h *byeDenier) AllowBye(_ context.Context, info *livekit.SIPCallInfo) bool {
+	h.asked.Store(info)
+	return false
+}
+
+// An outbound call whose handler refuses the BYE ends on this side only: no
+// request goes to the remote side.
+func TestOutboundCallEndsWithoutBye(t *testing.T) {
+	req := MinimalCreateSIPParticipantRequest()
+	states := &byeDenier{recordingStateHandler: &recordingStateHandler{}}
+	h := NewTestSIP(t, TestSIPConfig{GetIOClient: func(string, *rpc.SIPCallObservability, *livekit.SIPCallInfo) StateHandler { return states }})
+	go func() { _, _ = h.manager.CreateSIPParticipant(t.Context(), req) }()
+	tr := h.WaitTransaction(t, time.Second, req.SipCallId, "")
+	answerOutbound(t, h, tr, req.SipCallId)
+	oc := activeCall(t, states.recordingStateHandler, h, req.SipCallId)
+	require.NotNil(t, oc)
+
+	oc.CloseWith(t.Context(), EndCall{
+		Status: callDropped,
+		Term:   stats.ClientError("duplicate-identity"),
+		Reason: livekit.DisconnectReason_DUPLICATE_IDENTITY,
+	})
+	info := states.asked.Load()
+	require.NotNil(t, info, "the handler was asked")
+	require.Equal(t, livekit.DisconnectReason_DUPLICATE_IDENTITY, info.DisconnectReason)
+	require.Equal(t, req.SipCallId, info.CallId)
+	_, err := h.client.WaitTransactionTimeout(300*time.Millisecond, req.SipCallId, "")
+	require.Error(t, err, "no BYE is sent")
+	require.Nil(t, h.manager.getActiveCall(LocalTag(req.SipCallId)), "the call is closed")
+	require.False(t, oc.cc.established())
+}
+
+// The same for an inbound call.
+func TestInboundCallEndsWithoutBye(t *testing.T) {
+	states := &byeDenier{recordingStateHandler: &recordingStateHandler{}}
+	st := NewServiceTest(t, &serviceTestConfig{GetStateHandler: func(string, *rpc.SIPCallObservability, *livekit.SIPCallInfo) StateHandler { return states }})
+	call, ic := st.CreateInboundCall(t)
+	byes := call.RegisterRequestChannel(string(sip.BYE))
+	t.Cleanup(func() { call.UnregisterRequestChannel(string(sip.BYE)) })
+	require.Eventually(t, ic.started.IsBroken, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, ic.EndCall(t.Context(), nil))
+	require.Eventually(t, func() bool { return states.asked.Load() != nil }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, livekit.DisconnectReason_CLIENT_INITIATED, states.asked.Load().DisconnectReason)
+	select {
+	case <-byes:
+		t.Fatal("a BYE was sent")
+	case <-time.After(500 * time.Millisecond):
+	}
+	require.False(t, ic.cc.established())
+}
+
+// A handler that does not decide, and a nil state, allow the BYE.
+func TestAllowByeDefault(t *testing.T) {
+	require.True(t, NewCallState(NewRPCStateHandler(nil), nil).AllowBye(t.Context()))
+	require.True(t, (*CallState)(nil).AllowBye(t.Context()))
 }

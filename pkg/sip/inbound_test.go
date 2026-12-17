@@ -17,12 +17,15 @@ package sip
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/media-sdk/dtmf"
@@ -32,6 +35,25 @@ import (
 	"github.com/livekit/sip/pkg/stats"
 	"github.com/livekit/sipgo/sip"
 )
+
+// The parser quotes a malformed a=crypto value in its error. The log of a
+// rejected re-INVITE must not have the key.
+func TestRejectReinviteRedactsKey(t *testing.T) {
+	const key = "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"
+	parseErr := fmt.Errorf("cannot parse crypto key %q: invalid lifetime", "inline:"+key+"|2^x")
+	for name, err := range map[string]error{
+		"sdp error":   SDPError{Err: parseErr},
+		"other error": parseErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged strings.Builder
+			log := logger.LogRLogger(funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{}))
+			(&sipInbound{}).RejectReinvite(log, "failed to update call SDP", err)
+			require.Contains(t, logged.String(), "inline:REDACTED")
+			require.NotContains(t, logged.String(), key)
+		})
+	}
+}
 
 func TestProviderLabel(t *testing.T) {
 	cases := []struct {
