@@ -266,26 +266,17 @@ func refreshedTarget(req *sip.Request) string {
 
 // useRefreshedTarget makes target, the Contact of the last accepted re-INVITE,
 // the Request-URI of a request in the dialog (RFC 3261 section 12.2.1.1). It
-// reports if the target is at another address than the Request-URI it
-// replaces. Only then can the next hop of the request change: a re-INVITE
-// that repeats the Contact is not a move.
-func useRefreshedTarget(req *sip.Request, target string) (moved bool) {
+// does not change where the request is sent: that is the first route of the
+// route set, or without one the next hop of the call setup.
+func useRefreshedTarget(req *sip.Request, target string) {
 	if target == "" {
-		return false
+		return
 	}
 	var u sip.Uri
 	if err := esip.ParseUri(target, &u); err != nil || u.Host == "" {
-		return false
+		return
 	}
-	port := func(u *sip.Uri) int {
-		if u.Port == 0 {
-			return 5060
-		}
-		return u.Port
-	}
-	moved = !strings.EqualFold(u.Host, req.Recipient.Host) || port(&u) != port(&req.Recipient)
 	req.Recipient = u
-	return moved
 }
 
 // Dialog returns the dialog of an outbound call, nil before it was answered.

@@ -2759,7 +2759,23 @@ func (c *sipInbound) inviteConnOpen() bool {
 }
 
 func (c *sipInbound) swapSrcDst(req *sip.Request) (fallback string) {
-	dest, fallback := c.setTarget(req)
+	dest := c.inviteOk.Destination()
+	if contact := c.invite.Contact(); contact != nil {
+		req.Recipient = contact.Address
+		contactDest := ConvertURI(&contact.Address).GetDest()
+		if c.inviteConnOpen() {
+			fallback = contactDest
+		} else {
+			dest = contactDest
+		}
+	} else {
+		req.Recipient = c.from.Address
+	}
+	useRefreshedTarget(req, c.remoteTarget)
+	if route := c.invite.RecordRoute(); route != nil {
+		dest = ConvertURI(&route.Address).GetDest()
+		fallback = ""
+	}
 	req.SetSource(c.inviteOk.Source())
 	req.SetDestination(dest)
 	req.RemoveHeader("From")
@@ -2779,34 +2795,6 @@ func (c *sipInbound) swapSrcDst(req *sip.Request) (fallback string) {
 	for req.RemoveHeader("Record-Route") {
 	}
 	return fallback
-}
-
-// setTarget sets the Request-URI of a request in the dialog. It returns the
-// address to send it to, and a second address to try if that one fails.
-func (c *sipInbound) setTarget(req *sip.Request) (dest, fallback string) {
-	dest = c.inviteOk.Destination()
-	if contact := c.invite.Contact(); contact != nil {
-		req.Recipient = contact.Address
-		contactDest := ConvertURI(&contact.Address).GetDest()
-		if c.inviteConnOpen() {
-			fallback = contactDest
-		} else {
-			dest = contactDest
-		}
-	} else {
-		req.Recipient = c.from.Address
-	}
-	if useRefreshedTarget(req, c.remoteTarget) {
-		// The remote side moved: the connection of the INVITE can lead to a
-		// server that does not have the dialog.
-		dest = ConvertURI(&req.Recipient).GetDest()
-		fallback = ""
-	}
-	if route := c.invite.RecordRoute(); route != nil {
-		dest = ConvertURI(&route.Address).GetDest()
-		fallback = ""
-	}
-	return dest, fallback
 }
 
 func (c *sipInbound) generateViaHeader(req *sip.Request) *sip.ViaHeader {

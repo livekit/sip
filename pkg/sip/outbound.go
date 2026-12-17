@@ -1475,15 +1475,6 @@ func (c *sipOutbound) setCSeq(req *sip.Request) {
 	c.nextCSeq++
 }
 
-// useRemoteTarget sends a request of the dialog to the refreshed remote
-// target. The next hop changes only if the target moved and the dialog has no
-// route set.
-func (c *sipOutbound) useRemoteTarget(req *sip.Request) {
-	if useRefreshedTarget(req, c.remoteTarget) && req.Route() == nil {
-		req.SetDestination(ConvertURI(&req.Recipient).GetDest())
-	}
-}
-
 func (c *sipOutbound) sendBye(ctx context.Context, headers map[string]string) {
 	ctx = context.WithoutCancel(ctx)
 	if c.invite == nil || c.inviteOk == nil {
@@ -1492,7 +1483,7 @@ func (c *sipOutbound) sendBye(ctx context.Context, headers map[string]string) {
 	ctx, span := Tracer.Start(ctx, "sip.outbound.sendBye")
 	defer span.End()
 	r := sip.NewByeRequest(c.invite, c.inviteOk, nil)
-	c.useRemoteTarget(r)
+	useRefreshedTarget(r, c.remoteTarget)
 	r.AppendHeader(sip.NewHeader("User-Agent", "LiveKit"))
 	if c.getHeaders != nil {
 		for k, v := range c.getHeaders(nil) {
@@ -1573,7 +1564,7 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 	}
 
 	req := NewReferRequest(c.invite, c.inviteOk, c.contact, transferTo, headers)
-	c.useRemoteTarget(req)
+	useRefreshedTarget(req, c.remoteTarget)
 	c.setCSeq(req)
 	cseq := req.CSeq()
 
