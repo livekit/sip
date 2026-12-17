@@ -77,7 +77,7 @@ func newMediaConfig(m *livekit.SIPMediaConfig, defaultTimeout time.Duration, fea
 	if err != nil {
 		return nil, err
 	}
-	s, err := codecSet(m, featureFlagEnabled(featureFlags, enableAmrWb))
+	s, err := codecSet(m, featureFlagEnabled(featureFlags, enableAmrWbFeatureFlag))
 	if err != nil {
 		return nil, err
 	}
