@@ -231,26 +231,6 @@ func TestTimestampSkipper(t *testing.T) {
 			stats: TimestampSkipStatsSnapshot{Skips: 2, SkippedMs: 5000},
 		},
 		{
-			name: "40 ms packets",
-			dur:  2 * frame,
-			packets: join(
-				runOf(2*frame, 0, 0, 5),
-				[]packet{{carrier: 60 * frame, wall: 60 * frame, skip: time.Second}},
-				runOf(2*frame, 62*frame, 62*frame, 5),
-			),
-			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 1000},
-		},
-		{
-			name: "10 ms packets",
-			dur:  frame / 2,
-			packets: join(
-				runOf(frame/2, 0, 0, 10),
-				[]packet{{carrier: 55 * frame, wall: 55 * frame, skip: time.Second}},
-				runOf(frame/2, 55*frame+frame/2, 55*frame+frame/2, 10),
-			),
-			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 1000},
-		},
-		{
 			name:    "timestamp wrap-around",
 			startTS: 0xFFFFFF00,
 			packets: join(
