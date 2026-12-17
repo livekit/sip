@@ -1759,6 +1759,7 @@ func (c *inboundCall) EndCall(ctx context.Context, headers map[string]string) er
 	case c.endCall <- EndCall{
 		Status:  CallHangup,
 		Term:    stats.Success("rpc"),
+		Reason:  livekit.DisconnectReason_CLIENT_INITIATED,
 		Headers: headers,
 	}:
 	}
@@ -1848,6 +1849,11 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	// BYE and blocks until the remote side responds to it, or until the BYE
 	// transaction times out if the remote side is unreachable.
 	endedAt := time.Now()
+	if end.Reason != livekit.DisconnectReason_UNKNOWN_REASON {
+		c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
+			info.DisconnectReason = end.Reason
+		})
+	}
 	if c.cc.established() && !c.state.AllowBye(ctx) {
 		// The dialog continues on another user agent: end this side only.
 		log.Infow("ending the call without BYE")
