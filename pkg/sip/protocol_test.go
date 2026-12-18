@@ -2,6 +2,8 @@ package sip
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -522,4 +524,29 @@ func TestToSIPUri(t *testing.T) {
 			require.Equal(t, c.Want, ToSIPUri(c.IP, u))
 		})
 	}
+}
+
+// transactionErrSignaling fails every client transaction with err.
+type transactionErrSignaling struct {
+	Signaling
+	err error
+}
+
+func (s *transactionErrSignaling) Transaction(*sip.Request) (sip.ClientTransaction, error) {
+	return nil, s.err
+}
+
+// A REFER that can't reach the remote doesn't tell the caller which address
+// we dialed; any other failure keeps its error.
+func TestSendReferMasksDestination(t *testing.T) {
+	req := sip.NewRequest(sip.REFER, sip.Uri{User: "callee", Host: "sip.example.com"})
+	dial := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 1, 2, 3), Port: 5060}, Err: errors.New("connection refused")}
+
+	_, err := sendRefer(context.Background(), &transactionErrSignaling{err: dial}, req, nil)
+	require.EqualError(t, err, "cannot connect to the SIP destination")
+	require.ErrorIs(t, err, dial)
+
+	other := errors.New("something else")
+	_, err = sendRefer(context.Background(), &transactionErrSignaling{err: other}, req, nil)
+	require.Same(t, other, err)
 }
