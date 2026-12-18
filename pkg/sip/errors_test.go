@@ -2,6 +2,7 @@ package sip
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
+	"github.com/livekit/sipgo/transaction"
 
 	"github.com/livekit/sip/pkg/stats"
 )
@@ -277,6 +279,53 @@ func TestClassifyInviteError_ReturnErrWrap(t *testing.T) {
 			require.Equal(t, tc.wantCode, psErr.Code())
 		})
 	}
+}
+
+func tlsWriteError() error {
+	verify := &tls.CertificateVerificationError{Err: errors.New("x509: certificate signed by unknown authority")}
+	return fmt.Errorf("%w. %w", fmt.Errorf("conn 10.1.2.3:5061 write err=%w", verify), transaction.ErrTransport)
+}
+
+// Network errors name the address we dialed or our DNS resolver, so neither the
+// API caller nor the call info gets their text. The code and classification
+// still come from the original error.
+func TestClassifyInviteError_HidesDestination(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.IPv4(10, 1, 2, 3), Port: 5060}
+	cases := []struct {
+		name     string
+		err      error
+		wantMsg  string
+		wantCode psrpc.ErrorCode
+	}{
+		{"dial refused", fmt.Errorf("transport: %w", &net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: errors.New("connection refused")}),
+			"cannot connect to the SIP destination", psrpc.Unavailable},
+		{"dial timeout", &net.OpError{Op: "dial", Net: "tcp", Addr: addr, Err: context.DeadlineExceeded},
+			"cannot connect to the SIP destination", psrpc.DeadlineExceeded},
+		{"dns", &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "voip.example.com", Server: "10.96.0.10:53", IsNotFound: true}},
+			"cannot resolve the SIP destination", psrpc.InvalidArgument},
+		{"address", &net.AddrError{Err: "missing port", Addr: "10.1.2.3"},
+			"invalid SIP destination address", psrpc.InvalidArgument},
+		{"tls handshake", tlsWriteError(),
+			"cannot send to the SIP destination", ""}, // unclassified: no code
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorContains(t, tc.err, "10.")
+			res := classifyInviteError(tc.err)
+			require.EqualError(t, res.returnErr, tc.wantMsg)
+			code, ok := psrpc.GetErrorCode(res.returnErr)
+			require.Equal(t, tc.wantCode != "", ok)
+			if ok {
+				require.Equal(t, tc.wantCode, code)
+			}
+			require.EqualError(t, res.Report, tc.wantMsg)
+			require.ErrorIs(t, res.returnErr, tc.err, "original error still reachable")
+		})
+	}
+
+	// Anything else keeps its text.
+	other := errors.New("something else")
+	require.Same(t, other, maskDestinationError(other))
 }
 
 // The post-ACK abort check in sipSignal returns the context cause. A ringing
