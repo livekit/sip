@@ -16,6 +16,7 @@ package sip
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/sipgo"
 	"github.com/livekit/sipgo/sip"
 )
 
@@ -53,6 +55,48 @@ func newTestDialogSession(t *testing.T, d *Dialog, opts DialogSessionOptions) (*
 	s, err := NewDialogSession(h.Client, d, opts)
 	require.NoError(t, err)
 	return h, s
+}
+
+type sessionDialogs struct {
+	mu  sync.Mutex
+	got []*Dialog
+}
+
+func (r *sessionDialogs) HandleDialog(d *Dialog) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, d)
+}
+
+func (r *sessionDialogs) all() []*Dialog {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*Dialog(nil), r.got...)
+}
+
+type inviteResult struct {
+	answer []byte
+	err    error
+}
+
+func startSessionInvite(s *DialogSession, offer string) <-chan inviteResult {
+	out := make(chan inviteResult, 1)
+	go func() {
+		answer, err := s.Invite(context.Background(), []byte(offer))
+		out <- inviteResult{answer, err}
+	}()
+	return out
+}
+
+func waitSessionInvite(t *testing.T, ch <-chan inviteResult) inviteResult {
+	t.Helper()
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(dialogTestTimeout):
+		t.Fatal("Invite did not return")
+		return inviteResult{}
+	}
 }
 
 // sessionRequest makes the session send a BYE and returns the request.
@@ -227,6 +271,11 @@ func TestDialogSessionByeResults(t *testing.T) {
 func TestDialogSessionClientNotStarted(t *testing.T) {
 	s, err := NewDialogSession(&Client{log: logger.NewTestLogger(t)}, testDialog(), DialogSessionOptions{})
 	require.NoError(t, err)
+	// Invite fails before it takes a sequence number, and the session stays.
+	_, err = s.Invite(context.Background(), []byte("offer"))
+	require.ErrorContains(t, err, "not started")
+	require.NotErrorIs(t, err, ErrDialogEnded)
+	require.Equal(t, uint32(3), s.Dialog().NextLocalCSeq)
 	require.ErrorContains(t, s.Bye(context.Background(), nil), "not started")
 }
 
@@ -351,4 +400,380 @@ func TestDialogSessionHandleBye(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 16, reason.Cause)
 	require.True(t, reason.IsNormal())
+}
+
+// A re-INVITE is built from the dialog, its 2xx is acknowledged, and the
+// dialog takes the new descriptions and the new remote target.
+func TestDialogSessionInvite(t *testing.T) {
+	rec := &sessionDialogs{}
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{Handler: rec})
+	res := startSessionInvite(s, "new-offer")
+
+	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	req := tr.req
+	require.Equal(t, sip.INVITE, req.Method)
+	require.Equal(t, "sip:callee@203.0.113.9:5070", req.Recipient.String())
+	routes := req.GetHeaders("Route")
+	require.Len(t, routes, 2)
+	require.Equal(t, "<sip:10.0.0.1:5060;lr>", routes[0].Value())
+	require.Equal(t, "<sip:far-proxy.example.com;lr>", routes[1].Value())
+	require.Equal(t, "10.0.0.1:5060", req.Destination(), "the request goes to the first route")
+	require.Equal(t, "call-1", req.CallID().Value())
+	require.Equal(t, "sip:+15550111@sip.example.com", req.From().Address.String())
+	require.Equal(t, "local-tag", req.From().Params.GetOr("tag", ""))
+	require.Equal(t, "sip:+15550100@carrier.example.com", req.To().Address.String())
+	require.Equal(t, "remote-tag", req.To().Params.GetOr("tag", ""))
+	require.Equal(t, uint32(3), req.CSeq().SeqNo)
+	require.NotNil(t, req.Contact())
+	require.Equal(t, contentTypeSDP, req.ContentType().Value())
+	require.Equal(t, "new-offer", string(req.Body()))
+
+	ok := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", []byte("new-answer"))
+	ok.AppendHeader(&sip.ContactHeader{Address: sip.Uri{User: "callee", Host: "203.0.113.20", Port: 5080}})
+	require.NoError(t, tr.transaction.SendResponse(ok))
+
+	got := waitSessionInvite(t, res)
+	require.NoError(t, got.err)
+	require.Equal(t, "new-answer", string(got.answer))
+
+	ack := h.WaitRequest(t, dialogTestTimeout, "local-tag", "").req
+	require.Equal(t, sip.ACK, ack.Method)
+	require.Equal(t, uint32(3), ack.CSeq().SeqNo, "the ACK has the INVITE's sequence number")
+	require.Equal(t, sip.ACK, ack.CSeq().MethodName)
+	require.Equal(t, "sip:callee@203.0.113.20:5080", ack.Recipient.String(), "the ACK goes to the refreshed target")
+	require.Len(t, ack.GetHeaders("Route"), 2)
+
+	d := s.Dialog()
+	require.Greater(t, d.Version, uint64(7))
+	require.Equal(t, uint32(4), d.NextLocalCSeq)
+	require.Equal(t, "sip:callee@203.0.113.20:5080", d.RemoteTarget)
+	require.Equal(t, "new-offer", string(d.LocalSDP))
+	require.Equal(t, "new-answer", string(d.RemoteSDP))
+	require.Equal(t, []*Dialog{d}, rec.all())
+}
+
+// This side's Contact has the transport of the request.
+func TestDialogSessionInviteContact(t *testing.T) {
+	route := testDialog()
+	route.RouteSet = []string{"sip:10.0.0.1:5060;transport=tcp;lr"}
+	for name, c := range map[string]struct {
+		d    *Dialog
+		opts DialogSessionOptions
+	}{
+		"route":  {route, DialogSessionOptions{}},
+		"option": {testDialog(), DialogSessionOptions{Transport: TransportTCP}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, s := newTestDialogSession(t, c.d, c.opts)
+			startSessionInvite(s, "offer")
+			req := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "").req
+			require.Equal(t, "TCP", req.Transport())
+			tr, _ := req.Contact().Address.UriParams.Get("transport")
+			require.Equal(t, "tcp", tr)
+		})
+	}
+}
+
+// deadTx is a client transaction that ends without a response.
+type deadTx struct {
+	sip.ClientTransaction
+	done chan struct{}
+}
+
+func (t *deadTx) Responses() <-chan *sip.Response { return nil }
+func (t *deadTx) Done() <-chan struct{}           { return t.done }
+func (t *deadTx) Err() error                      { return nil }
+func (t *deadTx) Terminate()                      {}
+func (t *deadTx) Cancel() error                   { return nil }
+
+type deadTxClient struct{ SIPClient }
+
+func (deadTxClient) TransactionRequest(*sip.Request, ...sipgo.ClientRequestOption) (sip.ClientTransaction, error) {
+	done := make(chan struct{})
+	close(done)
+	return &deadTx{done: done}, nil
+}
+
+// A re-INVITE that gets no final response ends the dialog, as a 408 does.
+func TestDialogSessionInviteNoResponse(t *testing.T) {
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+	h.Client.sipCli = deadTxClient{h.Client.sipCli}
+
+	_, err := s.Invite(context.Background(), []byte("offer"))
+	require.ErrorIs(t, err, ErrDialogEnded)
+	select {
+	case <-s.Ended():
+	default:
+		t.Fatal("the session did not end")
+	}
+	// A BYE went out: the INVITE and the BYE each took a sequence number.
+	require.Equal(t, uint32(5), s.Dialog().NextLocalCSeq)
+}
+
+// A 408 comes from a proxy when the remote side did not answer in time. The
+// session ends, and the remote side gets a BYE unless the option stops it.
+func TestDialogSessionInviteRequestTimeout(t *testing.T) {
+	for name, noBye := range map[string]bool{"bye": false, "no bye": true} {
+		t.Run(name, func(t *testing.T) {
+			h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{NoByeOnTimeout: noBye})
+			res := startSessionInvite(s, "offer")
+			tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+			require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusRequestTimeout, "Request Timeout", nil)))
+
+			if !noBye {
+				bye := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+				require.Equal(t, sip.BYE, bye.req.Method)
+				require.Equal(t, uint32(4), bye.req.CSeq().SeqNo)
+				require.NoError(t, bye.transaction.SendResponse(sip.NewResponseFromRequest(bye.req, sip.StatusOK, "OK", nil)))
+			}
+			require.ErrorIs(t, waitSessionInvite(t, res).err, ErrDialogEnded)
+			<-s.Ended()
+			_, sent := s.RemoteBye()
+			require.False(t, sent)
+			// With the option, only the INVITE took a sequence number.
+			require.Equal(t, noBye, s.Dialog().NextLocalCSeq == 4)
+		})
+	}
+}
+
+// cancelWatchClient closes cancelled when the transaction it started is
+// cancelled.
+type cancelWatchClient struct {
+	SIPClient
+	cancelled chan struct{}
+}
+
+func (c cancelWatchClient) TransactionRequest(req *sip.Request, opts ...sipgo.ClientRequestOption) (sip.ClientTransaction, error) {
+	tx, err := c.SIPClient.TransactionRequest(req, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &cancelWatchTx{ClientTransaction: tx, cancelled: c.cancelled}, nil
+}
+
+type cancelWatchTx struct {
+	sip.ClientTransaction
+	cancelled chan struct{}
+}
+
+func (t *cancelWatchTx) Cancel() error {
+	close(t.cancelled)
+	return nil
+}
+
+// The remote side can accept a re-INVITE before it sees the CANCEL. The
+// session then sends the ACK and Invite returns the answer.
+func TestDialogSessionInviteCancelled(t *testing.T) {
+	prev := cancelResponseGrace
+	t.Cleanup(func() { cancelResponseGrace = prev })
+
+	// start calls Invite and cancels it when the request is out. It returns
+	// the INVITE's transaction after the CANCEL.
+	start := func(t *testing.T, h *testSIPHarness, s *DialogSession) (*transactionRequest, <-chan inviteResult) {
+		t.Helper()
+		cancelled := make(chan struct{})
+		h.Client.sipCli = cancelWatchClient{h.Client.sipCli, cancelled}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		out := make(chan inviteResult, 1)
+		go func() {
+			answer, err := s.Invite(ctx, []byte("offer"))
+			out <- inviteResult{answer, err}
+		}()
+		tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+		cancel()
+		select {
+		case <-cancelled:
+		case <-time.After(dialogTestTimeout):
+			t.Fatal("no CANCEL was sent")
+		}
+		return tr, out
+	}
+
+	t.Run("accepted", func(t *testing.T) {
+		cancelResponseGrace = dialogTestTimeout
+		rec := &sessionDialogs{}
+		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{Handler: rec})
+		tr, res := start(t, h, s)
+		require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusOK, "OK", []byte("answer"))))
+
+		got := waitSessionInvite(t, res)
+		require.NoError(t, got.err)
+		require.Equal(t, "answer", string(got.answer))
+		ack := h.WaitRequest(t, dialogTestTimeout, "local-tag", "").req
+		require.Equal(t, sip.ACK, ack.Method)
+		require.Equal(t, uint32(3), ack.CSeq().SeqNo)
+		d := s.Dialog()
+		require.Equal(t, "offer", string(d.LocalSDP))
+		require.Equal(t, "answer", string(d.RemoteSDP))
+		require.Len(t, rec.all(), 1)
+	})
+	for name, final := range map[string]sip.StatusCode{
+		"terminated":  sip.StatusRequestTerminated,
+		"no response": 0,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cancelResponseGrace = 20 * time.Millisecond
+			rec := &sessionDialogs{}
+			h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{Handler: rec})
+			tr, res := start(t, h, s)
+			if final != 0 {
+				require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, final, "", nil)))
+			}
+
+			got := waitSessionInvite(t, res)
+			require.Error(t, got.err)
+			require.NotErrorIs(t, got.err, ErrDialogEnded)
+			select {
+			case <-s.Ended():
+				t.Fatal("the session ended")
+			default:
+			}
+			require.Equal(t, "local-sdp", string(s.Dialog().LocalSDP))
+			require.Empty(t, rec.all())
+		})
+	}
+}
+
+// After a 491 the session waits and sends the INVITE again with the next
+// sequence number.
+// A remote side that sends only a provisional response does not block Invite:
+// the request is cancelled after dialogInviteTimeout, and the session ends
+// with a BYE. This is also so when the caller's context ends during the wait
+// for a late answer.
+func TestDialogSessionInviteTimeout(t *testing.T) {
+	prevTimeout, prevGrace := dialogInviteTimeout, cancelResponseGrace
+	t.Cleanup(func() { dialogInviteTimeout, cancelResponseGrace = prevTimeout, prevGrace })
+	dialogInviteTimeout = 50 * time.Millisecond
+
+	for name, callerEnds := range map[string]bool{"timeout": false, "caller ends after it": true} {
+		t.Run(name, func(t *testing.T) {
+			cancelResponseGrace = 20 * time.Millisecond
+			if callerEnds {
+				cancelResponseGrace = 200 * time.Millisecond
+			}
+			h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+			cancelled := make(chan struct{})
+			h.Client.sipCli = cancelWatchClient{h.Client.sipCli, cancelled}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			res := make(chan inviteResult, 1)
+			go func() {
+				answer, err := s.Invite(ctx, []byte("offer"))
+				res <- inviteResult{answer, err}
+			}()
+			tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+			require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusTrying, "Trying", nil)))
+
+			select {
+			case <-cancelled:
+			case <-time.After(dialogTestTimeout):
+				t.Fatal("no CANCEL was sent")
+			}
+			if callerEnds {
+				cancel()
+			}
+			bye := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+			require.Equal(t, sip.BYE, bye.req.Method)
+			require.NoError(t, bye.transaction.SendResponse(sip.NewResponseFromRequest(bye.req, sip.StatusOK, "OK", nil)))
+
+			require.ErrorIs(t, waitSessionInvite(t, res).err, ErrDialogEnded)
+			<-s.Ended()
+		})
+	}
+}
+
+func TestDialogSessionInviteGlare(t *testing.T) {
+	prev := glareRetryDelay
+	var owner bool
+	glareRetryDelay = func(ownsCallID bool) time.Duration { owner = ownsCallID; return 0 }
+	t.Cleanup(func() { glareRetryDelay = prev })
+
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+	res := startSessionInvite(s, "offer")
+
+	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, statusRequestPending, "Request Pending", nil)))
+	tr = h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.Equal(t, uint32(4), tr.req.CSeq().SeqNo)
+	require.True(t, owner, "the caller owns the Call-ID")
+	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusOK, "OK", []byte("answer"))))
+
+	got := waitSessionInvite(t, res)
+	require.NoError(t, got.err)
+	require.Equal(t, "answer", string(got.answer))
+	require.Equal(t, uint32(4), h.WaitRequest(t, dialogTestTimeout, "local-tag", "").req.CSeq().SeqNo)
+}
+
+func TestDialogSessionGlareDelay(t *testing.T) {
+	for range 100 {
+		d := glareRetryDelay(true)
+		require.GreaterOrEqual(t, d, 2100*time.Millisecond)
+		require.LessOrEqual(t, d, 4*time.Second)
+		d = glareRetryDelay(false)
+		require.GreaterOrEqual(t, d, time.Duration(0))
+		require.LessOrEqual(t, d, 2*time.Second)
+	}
+}
+
+// A digest challenge is answered when the session has credentials, and the
+// ACK carries the same credentials.
+func TestDialogSessionInviteDigest(t *testing.T) {
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{Username: "user", Password: "pass"})
+	res := startSessionInvite(s, "offer")
+
+	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.Nil(t, tr.req.GetHeader("Proxy-Authorization"))
+	challenge := sip.NewResponseFromRequest(tr.req, sip.StatusProxyAuthRequired, "Proxy Authentication Required", nil)
+	challenge.AppendHeader(sip.NewHeader("Proxy-Authenticate", `Digest realm="example.com", nonce="abc123", algorithm=MD5`))
+	require.NoError(t, tr.transaction.SendResponse(challenge))
+
+	tr = h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	auth := tr.req.GetHeader("Proxy-Authorization")
+	require.NotNil(t, auth)
+	require.Contains(t, auth.Value(), `username="user"`)
+	require.Contains(t, auth.Value(), `uri="sip:callee@203.0.113.9:5070"`)
+	require.Equal(t, uint32(4), tr.req.CSeq().SeqNo)
+	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusOK, "OK", []byte("answer"))))
+
+	require.NoError(t, waitSessionInvite(t, res).err)
+	ack := h.WaitRequest(t, dialogTestTimeout, "local-tag", "").req
+	require.Equal(t, auth.Value(), ack.GetHeader("Proxy-Authorization").Value())
+}
+
+func TestDialogSessionInviteNoCredentials(t *testing.T) {
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+	res := startSessionInvite(s, "offer")
+	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusUnauthorized, "Unauthorized", nil)))
+
+	err := waitSessionInvite(t, res).err
+	var st *livekit.SIPStatus
+	require.ErrorAs(t, err, &st)
+	require.Equal(t, livekit.SIPStatusCode(401), st.Code)
+	require.Equal(t, []byte("local-sdp"), s.Dialog().LocalSDP, "a rejected offer changes nothing")
+}
+
+// A 481 means that the remote side no longer has the dialog.
+func TestDialogSessionInviteDialogGone(t *testing.T) {
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+	res := startSessionInvite(s, "offer")
+	tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+	require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusCallTransactionDoesNotExists, "Call Does Not Exist", nil)))
+
+	inviteErr := waitSessionInvite(t, res).err
+	require.ErrorIs(t, inviteErr, ErrDialogEnded)
+	var st *livekit.SIPStatus
+	require.ErrorAs(t, inviteErr, &st, "the caller can tell a 481 from a 408")
+	require.Equal(t, livekit.SIPStatusCode_SIP_STATUS_CALL_TRANSACTION_DOES_NOT_EXISTS, st.Code)
+	select {
+	case <-s.Ended():
+	default:
+		t.Fatal("the session did not end")
+	}
+	_, err := s.Invite(context.Background(), []byte("offer"))
+	require.ErrorIs(t, err, ErrDialogEnded)
+	require.ErrorIs(t, s.Bye(context.Background(), nil), ErrDialogEnded)
+	// No BYE went out: only the INVITE took a sequence number.
+	require.Equal(t, uint32(4), s.Dialog().NextLocalCSeq)
 }
