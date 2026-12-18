@@ -168,9 +168,13 @@ func (s *CallState) SetDispatchThreadID(id string) {
 }
 
 // SetRoomThreadID records the thread ID in the attributes of the SIP
-// participant in the room, and sends an update if the ID changed. It replaces an ID
-// from the dispatch response or an older ID from the room. An empty ID keeps
-// the last known ID. An ID for an ended call is ignored.
+// participant in the room. It replaces an ID from the dispatch response or an
+// older ID from the room. An empty ID keeps the last known ID. An ID for an
+// ended call is ignored.
+//
+// The room calls this from the goroutine that reads its signal messages, so
+// a changed ID is sent from another goroutine. That update carries the state
+// at the time it is sent, and it is skipped if another update went first.
 func (s *CallState) SetRoomThreadID(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -183,7 +187,7 @@ func (s *CallState) SetRoomThreadID(id string) {
 	}
 	s.callInfo.ThreadId = id
 	s.dirty = true
-	s.flushLocked()
+	go s.Flush()
 }
 
 // callEnded reports whether the call reached a final status.

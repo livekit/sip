@@ -230,6 +230,21 @@ type testRoom struct {
 	inboundAudio *audioCapture
 	// inboundDTMFOpts is the opts the call passed to GetInboundDTMFWriter.
 	inboundDTMFOpts func() []lksdk.DataPublishOption
+	// onThreadID is the RoomConfig.OnThreadID the call passed to Connect.
+	onThreadID func(threadID string)
+}
+
+// reportThreadID calls the RoomConfig.OnThreadID of the call, as the room does
+// for a thread ID attribute. It reports whether the call set one.
+func (r *testRoom) reportThreadID(id string) bool {
+	r.mu.Lock()
+	fn := r.onThreadID
+	r.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	fn(id)
+	return true
 }
 
 var _ RoomInterface = (*testRoom)(nil)
@@ -315,6 +330,9 @@ func newTestRoomWithConfig(log logger.Logger, st *RoomStats, cfg *testRoomConfig
 
 // Connect overrides Room.Connect to skip actual LiveKit connection
 func (r *testRoom) Connect(_ context.Context, conf *config.Config, rconf RoomConfig) error {
+	r.mu.Lock()
+	r.onThreadID = rconf.OnThreadID
+	r.mu.Unlock()
 	// Update participant info from config
 	partConf := rconf.Participant
 	r.room.p.Store(&ParticipantInfo{

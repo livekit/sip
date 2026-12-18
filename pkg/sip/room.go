@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -257,6 +258,9 @@ type Room struct {
 	stats          *RoomStats
 	// onThreadID is RoomConfig.OnThreadID. It is set before the SDK room exists.
 	onThreadID func(threadID string)
+	// threadMu makes reading the thread ID attribute and reporting it one
+	// step, so an older value cannot be reported after a newer one.
+	threadMu sync.Mutex
 }
 
 type ParticipantConfig struct {
@@ -279,11 +283,12 @@ type RoomConfig struct {
 	// frame that goes to the SIP side.
 	OnRoomAudio RoomAudioFunc
 	// OnThreadID, if set, is called with the thread ID attribute of the SIP
-	// participant: after a join or a reconnect, and when the attribute changes.
-	// The room server sets the attribute. The project can also set it in the
-	// participant attributes of the request, and the room cannot tell the two
-	// apart. It is not called for an empty ID. It can be called with the same
-	// ID more than once.
+	// participant: when its attributes change, which includes the join, and
+	// after a reconnect. The room server sets the attribute. The project can
+	// also set it in the participant attributes of the request, and the room
+	// cannot tell the two apart. It is not called for an empty ID. It can be
+	// called with the same ID more than once. It runs on the goroutine that
+	// reads the room's signal messages, so it must not block.
 	OnThreadID      func(threadID string)
 	PreferredRegion *livekit.RegionInfo
 }
@@ -454,8 +459,7 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 	p := r.Participant()
 	r.log = r.log.WithValues("room", room.Name(), "roomID", room.SID(), "participant", p.Identity, "participantID", p.ID)
 	r.log.Infow("SIP participant joined room")
-	room.LocalParticipant.SetAttributes(partConf.Attributes)
-	r.reportThreadID(room.LocalParticipant.Attributes())
+	room.LocalParticipant.SetAttributes(attrsAfterJoin(partConf.Attributes))
 	r.ready.Break()
 	r.subscribe.Store(false) // already false, but keep for visibility
 
@@ -482,14 +486,29 @@ func (r *Room) setParticipantFromRoom() {
 	r.p.Store(&p)
 }
 
-// reportThreadID passes the thread ID in the local participant's attributes to
-// RoomConfig.OnThreadID. A missing or empty attribute is not reported, so the
-// call keeps its last known thread ID.
-func (r *Room) reportThreadID(attrs map[string]string) {
+// attrsAfterJoin returns the attributes to send again after the join. The
+// join already carried all of them. The thread ID is left out, because the
+// room server can set its own value at the join, and a second write would
+// replace it.
+func attrsAfterJoin(attrs map[string]string) map[string]string {
+	if _, ok := attrs[livekit.AttrSIPThreadID]; !ok {
+		return attrs
+	}
+	attrs = maps.Clone(attrs)
+	delete(attrs, livekit.AttrSIPThreadID)
+	return attrs
+}
+
+// reportThreadID passes the current thread ID attribute of the local
+// participant to RoomConfig.OnThreadID. A missing or empty attribute is not
+// reported, so the call keeps its last known thread ID.
+func (r *Room) reportThreadID(p *lksdk.LocalParticipant) {
 	if r.onThreadID == nil {
 		return
 	}
-	if id := attrs[livekit.AttrSIPThreadID]; id != "" {
+	r.threadMu.Lock()
+	defer r.threadMu.Unlock()
+	if id := p.Attributes()[livekit.AttrSIPThreadID]; id != "" {
 		r.onThreadID(id)
 	}
 }
@@ -517,10 +536,10 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 			r.participantLeft(rp)
 		},
 		ParticipantCallback: lksdk.ParticipantCallback{
-			OnAttributesChanged: func(changed map[string]string, p lksdk.Participant) {
+			OnAttributesChanged: func(_ map[string]string, p lksdk.Participant) {
 				// The thread ID is an attribute of the SIP participant itself.
-				if _, ok := p.(*lksdk.LocalParticipant); ok {
-					r.reportThreadID(changed)
+				if lp, ok := p.(*lksdk.LocalParticipant); ok {
+					r.reportThreadID(lp)
 				}
 			},
 			OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
@@ -733,7 +752,7 @@ func (r *Room) onReconnected() {
 
 	r.setParticipantFromRoom()
 	// The thread can change while the connection is down.
-	r.reportThreadID(room.LocalParticipant.Attributes())
+	r.reportThreadID(room.LocalParticipant)
 	r.roomLog.Infow("recovered connection to room",
 		"kind", recoveryKind(resumed),
 		"gap", gap,

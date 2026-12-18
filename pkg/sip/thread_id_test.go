@@ -16,11 +16,13 @@ package sip
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/media-sdk/dtmf"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	lksdk "github.com/livekit/server-sdk-go/v2"
@@ -38,6 +40,49 @@ func reportedThreadIDs(h *recordingStateHandler) []string {
 	return ids
 }
 
+// setRoomThreadID sets the room thread ID and sends the update now. The call
+// state sends it from another goroutine, and Flush sends it only once, so the
+// number of updates is exact.
+func setRoomThreadID(state *CallState, id string) {
+	state.SetRoomThreadID(id)
+	state.Flush()
+}
+
+// blockingStateHandler blocks every update until release is closed.
+type blockingStateHandler struct {
+	recordingStateHandler
+	release chan struct{}
+}
+
+func (h *blockingStateHandler) HandleUpdate(info *livekit.SIPCallInfo) {
+	<-h.release
+	h.recordingStateHandler.HandleUpdate(info)
+}
+
+// The room reports the thread ID from the goroutine that reads its signal
+// messages, so a slow state update must not block the report.
+func TestCallStateThreadIDDoesNotBlock(t *testing.T) {
+	h := &blockingStateHandler{release: make(chan struct{})}
+	state := NewCallState(h, &livekit.SIPCallInfo{CallId: "SCL_test"})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		state.SetRoomThreadID("AT_1")
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetRoomThreadID waited for the state update")
+	}
+	require.Empty(t, h.Updates())
+
+	close(h.release)
+	require.Eventually(t, func() bool {
+		return slices.Equal(reportedThreadIDs(&h.recordingStateHandler), []string{"AT_1"})
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
 func TestCallStateThreadID(t *testing.T) {
 	newState := func() (*CallState, *recordingStateHandler) {
 		h := &recordingStateHandler{}
@@ -46,28 +91,28 @@ func TestCallStateThreadID(t *testing.T) {
 
 	t.Run("first room ID is reported", func(t *testing.T) {
 		state, h := newState()
-		state.SetRoomThreadID("AT_1")
+		setRoomThreadID(state, "AT_1")
 		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(h))
 	})
 
 	t.Run("duplicate room ID sends no update", func(t *testing.T) {
 		state, h := newState()
-		state.SetRoomThreadID("AT_1")
-		state.SetRoomThreadID("AT_1")
+		setRoomThreadID(state, "AT_1")
+		setRoomThreadID(state, "AT_1")
 		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(h))
 	})
 
 	t.Run("different room ID replaces the previous ID", func(t *testing.T) {
 		state, h := newState()
-		state.SetRoomThreadID("AT_1")
-		state.SetRoomThreadID("AT_2")
+		setRoomThreadID(state, "AT_1")
+		setRoomThreadID(state, "AT_2")
 		require.Equal(t, []string{"AT_1", "AT_2"}, reportedThreadIDs(h))
 	})
 
 	t.Run("empty room ID keeps the last ID", func(t *testing.T) {
 		state, h := newState()
-		state.SetRoomThreadID("AT_1")
-		state.SetRoomThreadID("")
+		setRoomThreadID(state, "AT_1")
+		setRoomThreadID(state, "")
 		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(h))
 		require.Equal(t, "AT_1", state.Info().ThreadId)
 	})
@@ -79,9 +124,9 @@ func TestCallStateThreadID(t *testing.T) {
 	} {
 		t.Run("ID after the call ended is ignored: "+name, func(t *testing.T) {
 			state, h := newState()
-			state.SetRoomThreadID("AT_1")
+			setRoomThreadID(state, "AT_1")
 			state.Update(end)
-			state.SetRoomThreadID("AT_2")
+			setRoomThreadID(state, "AT_2")
 			state.SetDispatchThreadID("AT_3")
 			state.Flush()
 			require.Equal(t, []string{"AT_1", "AT_1"}, reportedThreadIDs(h))
@@ -100,13 +145,13 @@ func TestCallStateThreadID(t *testing.T) {
 		state, h := newState()
 		state.SetDispatchThreadID("AT_1")
 		state.Flush()
-		state.SetRoomThreadID("AT_2")
+		setRoomThreadID(state, "AT_2")
 		require.Equal(t, []string{"AT_1", "AT_2"}, reportedThreadIDs(h))
 	})
 
 	t.Run("late dispatch ID does not replace the room ID", func(t *testing.T) {
 		state, h := newState()
-		state.SetRoomThreadID("AT_2")
+		setRoomThreadID(state, "AT_2")
 		state.SetDispatchThreadID("AT_1")
 		state.ForceFlush()
 		require.Equal(t, []string{"AT_2", "AT_2"}, reportedThreadIDs(h))
@@ -117,7 +162,7 @@ func TestCallStateThreadID(t *testing.T) {
 		state.SetDispatchThreadID("AT_1")
 		state.Flush()
 		// The room confirms the ID: no update, but the room now owns the value.
-		state.SetRoomThreadID("AT_1")
+		setRoomThreadID(state, "AT_1")
 		state.SetDispatchThreadID("AT_3")
 		state.ForceFlush()
 		require.Equal(t, []string{"AT_1", "AT_1"}, reportedThreadIDs(h))
@@ -156,7 +201,7 @@ func newThreadIDFixture(t *testing.T) *threadIDFixture {
 	t.Cleanup(func() { _ = r.Close() })
 	cb := r.newRoomCallback(&config.Config{}, RoomConfig{OnThreadID: func(id string) {
 		f.calls++
-		f.state.SetRoomThreadID(id)
+		setRoomThreadID(f.state, id)
 	}})
 	f.sdk = lksdk.NewRoom(cb)
 	f.sdk.SetLogger(newRoomOverrideLogger(r.log))
@@ -254,6 +299,15 @@ func TestRoomThreadID(t *testing.T) {
 		require.Equal(t, []string{"AT_project", "AT_room"}, reportedThreadIDs(f.handler))
 	})
 
+	t.Run("change of another attribute sends no update", func(t *testing.T) {
+		f := newThreadIDFixture(t)
+		f.join(localInfo("PA_sip_1", 1, "AT_1"))
+		info := localInfo("PA_sip_1", 2, "AT_1")
+		info.Attributes["other"] = "1"
+		f.sdk.OnParticipantUpdate([]*livekit.ParticipantInfo{info})
+		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(f.handler))
+	})
+
 	t.Run("reconnect reports an ID that changed while the connection was down", func(t *testing.T) {
 		f := newThreadIDFixture(t)
 		f.join(localInfo("PA_sip_1", 1, "AT_1"))
@@ -276,6 +330,23 @@ func TestRoomThreadID(t *testing.T) {
 		f.reconnect(localInfo("PA_sip_2", 1, ""))
 		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(f.handler))
 		require.Equal(t, "AT_1", f.state.Info().ThreadId)
+	})
+}
+
+// The join carries every request attribute. The room server can set its own
+// thread ID at the join, so the write after the join must not send the
+// request's thread ID again.
+func TestAttrsAfterJoin(t *testing.T) {
+	t.Run("thread ID is left out, other attributes stay", func(t *testing.T) {
+		attrs := map[string]string{livekit.AttrSIPThreadID: "AT_project", "other": "1"}
+		require.Equal(t, map[string]string{"other": "1"}, attrsAfterJoin(attrs))
+		require.Equal(t, "AT_project", attrs[livekit.AttrSIPThreadID], "the request attributes must not change")
+	})
+
+	t.Run("attributes without a thread ID are sent as they are", func(t *testing.T) {
+		attrs := map[string]string{"other": "1"}
+		require.Equal(t, attrs, attrsAfterJoin(attrs))
+		require.Nil(t, attrsAfterJoin(nil))
 	})
 }
 
@@ -340,4 +411,58 @@ func TestInboundDispatchThreadID(t *testing.T) {
 	require.NotNil(t, first, "the dispatch thread ID was not reported")
 	require.Equal(t, "AT_dispatch", first.ThreadId)
 	require.Empty(t, first.RoomId, "the thread ID must be set before the call joins the room")
+}
+
+// A PIN call takes its thread ID from the dispatch that accepts the PIN.
+func TestInboundPINDispatchThreadID(t *testing.T) {
+	states := &recordingStateHandler{}
+	st := NewServiceTest(t, &serviceTestConfig{GetStateHandler: states.GetStateHandler()})
+	st.Handler.(*TestHandler).DispatchCallFunc = func(_ context.Context, info *CallInfo) CallDispatch {
+		if info.Pin == "" {
+			return CallDispatch{Result: DispatchRequestPin}
+		}
+		identity := "test-participant-" + info.Call.SipCallId
+		return CallDispatch{
+			Result:    DispatchAccept,
+			ProjectID: testCallProjectID,
+			Room: RoomConfig{
+				RoomName:    "test-room",
+				Participant: ParticipantConfig{Identity: identity, Name: identity},
+				RoomConfig: &livekit.RoomConfiguration{
+					Agents: []*livekit.RoomAgentDispatch{{AgentName: "agent", ThreadId: "AT_dispatch"}},
+				},
+			},
+		}
+	}
+	_, ic := st.CreateInboundCall(t) // the 200 OK comes before the PIN prompt
+	for _, d := range []byte{'1', '2', '#'} {
+		ic.dtmf <- dtmf.Event{Digit: d}
+	}
+	require.Eventually(t, ic.started.IsBroken, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, "AT_dispatch", states.Last().ThreadId)
+}
+
+// requireRoomThreadID reports a thread ID as the call's room does, and checks
+// that the call state gets it.
+func requireRoomThreadID(t *testing.T, room RoomInterface, states *recordingStateHandler) {
+	t.Helper()
+	require.True(t, room.(*testRoom).reportThreadID("AT_room"), "the call did not set RoomConfig.OnThreadID")
+	require.Eventually(t, func() bool {
+		return states.Last().GetThreadId() == "AT_room"
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+func TestInboundRoomThreadID(t *testing.T) {
+	states := &recordingStateHandler{}
+	st := NewServiceTest(t, &serviceTestConfig{GetStateHandler: states.GetStateHandler()})
+	_, ic := st.CreateInboundCall(t)
+	require.Eventually(t, ic.started.IsBroken, 10*time.Second, 10*time.Millisecond)
+	requireRoomThreadID(t, ic.lkRoom, states)
+}
+
+func TestOutboundRoomThreadID(t *testing.T) {
+	states := &recordingStateHandler{}
+	st := NewServiceTest(t, &serviceTestConfig{GetStateHandler: states.GetStateHandler()})
+	_, oc, _ := st.CreateOutboundCall(t)
+	requireRoomThreadID(t, oc.lkRoom, states)
 }

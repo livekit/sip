@@ -1184,9 +1184,12 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		if !ok {
 			return err // already sent a response. Could be success if user hung up
 		}
+		// The dispatch that accepts the PIN names the thread.
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
 	}
 
 	p := &disp.Room.Participant
+	warnThreadIDHeaders(c.log(), disp.HeadersToAttributes)
 	p.Attributes = HeadersToAttrs(p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
 	if disp.MaxCallDuration <= 0 || disp.MaxCallDuration > maxCallDuration {
 		disp.MaxCallDuration = maxCallDuration

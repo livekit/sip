@@ -286,6 +286,16 @@ func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOp
 	return attrs
 }
 
+// warnThreadIDHeaders logs each header that hdrToAttr maps to the thread ID
+// attribute. HeadersToAttrs ignores such a mapping.
+func warnThreadIDHeaders(log logger.Logger, hdrToAttr map[string]string) {
+	for hdr, name := range hdrToAttr {
+		if name == livekit.AttrSIPThreadID {
+			log.Warnw("ignoring SIP header mapped to the thread ID attribute", nil, "header", hdr)
+		}
+	}
+}
+
 func AttrsToHeaders(attrs, attrToHdr, headers map[string]string) map[string]string {
 	if len(attrToHdr) == 0 {
 		return headers

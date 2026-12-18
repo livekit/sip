@@ -797,6 +797,7 @@ func (c *outboundCall) setStatusWith(v CallStatus, extra map[string]string) {
 }
 
 func (c *outboundCall) setExtraAttrs(hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, cc Signaling, hdrs Headers) {
+	warnThreadIDHeaders(c.log(), hdrToAttr)
 	extra := HeadersToAttrs(nil, hdrToAttr, opts, cc, hdrs)
 	if c.lkRoom != nil && len(extra) != 0 {
 		room := c.lkRoom.Room()
