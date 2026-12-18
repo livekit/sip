@@ -215,6 +215,9 @@ type Signaling interface {
 	Drop()
 }
 
+// transactFunc starts the client transaction of a request.
+type transactFunc func(req *sip.Request) (sip.ClientTransaction, error)
+
 func transportFromURI(u *sip.Uri) Transport {
 	if tr, _ := u.UriParams.Get("transport"); tr != "" {
 		return Transport(strings.ToLower(tr))
@@ -284,8 +287,8 @@ func getContactURI(c *config.Config, ip netip.Addr, t Transport) URI {
 // transaction (RFC 3261 §17.1.2): the response ends it, no ACK is sent.
 // It returns the response, or the error if the BYE could not be sent or got
 // no response. byeSucceeded tells whether the BYE was accepted.
-func sendBye(ctx context.Context, log logger.Logger, c Signaling, req *sip.Request) (*sip.Response, error) {
-	tx, err := c.Transaction(req)
+func sendBye(ctx context.Context, log logger.Logger, transact transactFunc, req *sip.Request) (*sip.Response, error) {
+	tx, err := transact(req)
 	if err != nil {
 		log.Infow("cannot send BYE", "error", err)
 		return nil, err
