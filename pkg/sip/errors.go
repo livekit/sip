@@ -16,6 +16,7 @@ import (
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
 	"github.com/livekit/sipgo/transaction"
+	"github.com/livekit/sipgo/transport"
 
 	"github.com/livekit/sip/pkg/stats"
 )
@@ -372,6 +373,12 @@ func classifyInviteError(err error) inviteFailure {
 		res.Status, res.Term, res.Reason = callRejected, stats.ClientError("canceled"), livekit.DisconnectReason_USER_UNAVAILABLE
 		res.Report = nil
 		res.returnErr = psrpc.NewError(psrpc.Canceled, err)
+		return res
+	}
+
+	if errors.Is(err, transport.ErrDestinationRefused) {
+		res.Status, res.Term, res.Reason = callRejected, stats.ClientError("destination-refused"), livekit.DisconnectReason_SIP_TRUNK_FAILURE
+		res.returnErr = psrpc.NewError(psrpc.InvalidArgument, err)
 		return res
 	}
 
