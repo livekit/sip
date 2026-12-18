@@ -265,6 +265,11 @@ func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOp
 	}
 	// Request mapping
 	for hdr, name := range hdrToAttr {
+		if name == livekit.AttrSIPThreadID {
+			// The remote SIP peer controls header values, so a header must not
+			// set the thread ID. A value that the project set in attrs stays.
+			continue
+		}
 		if h := headers.GetHeader(hdr); h != nil {
 			attrs[name] = h.Value()
 		}
@@ -278,9 +283,6 @@ func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOp
 			attrs[AttrSIPCallIDFull] = cid
 		}
 	}
-	// Only the room server sets the thread ID. A mapped SIP header must not
-	// pass as that value.
-	delete(attrs, livekit.AttrSIPThreadID)
 	return attrs
 }
 

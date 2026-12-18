@@ -278,10 +278,12 @@ type RoomConfig struct {
 	// OnRoomAudio, if set, is called once per room track, for its first audio
 	// frame that goes to the SIP side.
 	OnRoomAudio RoomAudioFunc
-	// OnThreadID, if set, is called with the thread ID that the room server
-	// sets on the SIP participant: after a join or a reconnect, and when the
-	// attribute changes. It is not called for an empty ID. It can be called
-	// with the same ID more than once.
+	// OnThreadID, if set, is called with the thread ID attribute of the SIP
+	// participant: after a join or a reconnect, and when the attribute changes.
+	// The room server sets the attribute. The project can also set it in the
+	// participant attributes of the request, and the room cannot tell the two
+	// apart. It is not called for an empty ID. It can be called with the same
+	// ID more than once.
 	OnThreadID      func(threadID string)
 	PreferredRegion *livekit.RegionInfo
 }
@@ -399,9 +401,6 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 		rconf.WsUrl = conf.WsUrl
 	}
 	partConf := rconf.Participant
-	// Only the room server sets the thread ID. An attribute from the request or
-	// from a SIP header must not pass as that value.
-	delete(partConf.Attributes, livekit.AttrSIPThreadID)
 	r.p.Store(&ParticipantInfo{
 		RoomName: rconf.RoomName,
 		Identity: partConf.Identity,
@@ -519,7 +518,7 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 		},
 		ParticipantCallback: lksdk.ParticipantCallback{
 			OnAttributesChanged: func(changed map[string]string, p lksdk.Participant) {
-				// The room server sets the thread ID on the SIP participant itself.
+				// The thread ID is an attribute of the SIP participant itself.
 				if _, ok := p.(*lksdk.LocalParticipant); ok {
 					r.reportThreadID(changed)
 				}

@@ -167,8 +167,8 @@ func (s *CallState) SetDispatchThreadID(id string) {
 	s.dirty = true
 }
 
-// SetRoomThreadID records the thread ID that the room server reports for the
-// SIP participant, and sends an update if the ID changed. It replaces an ID
+// SetRoomThreadID records the thread ID in the attributes of the SIP
+// participant in the room, and sends an update if the ID changed. It replaces an ID
 // from the dispatch response or an older ID from the room. An empty ID keeps
 // the last known ID. An ID for an ended call is ignored.
 func (s *CallState) SetRoomThreadID(id string) {

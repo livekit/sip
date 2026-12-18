@@ -231,6 +231,29 @@ func TestRoomThreadID(t *testing.T) {
 		require.Equal(t, []string{"AT_dispatch", "AT_room", "AT_room"}, reportedThreadIDs(f.handler))
 	})
 
+	// The SIP side cannot tell a project-set attribute from a room server write:
+	// both arrive as the attribute of the local participant.
+	t.Run("project-set attribute on the participant is reported", func(t *testing.T) {
+		f := newThreadIDFixture(t)
+		f.join(localInfo("PA_sip_1", 1, "AT_project"))
+		require.Equal(t, []string{"AT_project"}, reportedThreadIDs(f.handler))
+	})
+
+	t.Run("project-set attribute replaces the dispatch ID", func(t *testing.T) {
+		f := newThreadIDFixture(t)
+		f.state.SetDispatchThreadID("AT_dispatch")
+		f.state.Flush()
+		f.join(localInfo("PA_sip_1", 1, "AT_project"))
+		require.Equal(t, []string{"AT_dispatch", "AT_project"}, reportedThreadIDs(f.handler))
+	})
+
+	t.Run("room value replaces a project-set attribute", func(t *testing.T) {
+		f := newThreadIDFixture(t)
+		f.join(localInfo("PA_sip_1", 1, "AT_project"))
+		f.sdk.OnParticipantUpdate([]*livekit.ParticipantInfo{localInfo("PA_sip_1", 2, "AT_room")})
+		require.Equal(t, []string{"AT_project", "AT_room"}, reportedThreadIDs(f.handler))
+	})
+
 	t.Run("reconnect reports an ID that changed while the connection was down", func(t *testing.T) {
 		f := newThreadIDFixture(t)
 		f.join(localInfo("PA_sip_1", 1, "AT_1"))
@@ -256,17 +279,34 @@ func TestRoomThreadID(t *testing.T) {
 	})
 }
 
-// A SIP header mapped to the thread ID attribute must not pass as the value
-// that the room server sets.
-func TestHeadersToAttrsDropsThreadID(t *testing.T) {
-	attrs := HeadersToAttrs(
-		map[string]string{livekit.AttrSIPThreadID: "AT_from_rule", "keep": "1"},
-		map[string]string{"X-Thread": livekit.AttrSIPThreadID},
-		livekit.SIPHeaderOptions_SIP_NO_HEADERS,
-		nil,
-		Headers{sip.NewHeader("X-Thread", "AT_from_header")},
-	)
-	require.Equal(t, map[string]string{"keep": "1"}, attrs)
+// The remote SIP peer controls header values, so a header never sets the
+// thread ID attribute. A value that the project set on the request stays.
+func TestHeadersToAttrsThreadID(t *testing.T) {
+	hdrToAttr := map[string]string{"X-Thread": livekit.AttrSIPThreadID, "X-Other": "other"}
+	headers := Headers{
+		sip.NewHeader("X-Thread", "AT_from_header"),
+		sip.NewHeader("X-Other", "1"),
+		sip.NewHeader("threadID", "AT_plain_header"),
+	}
+
+	t.Run("header-derived value is removed", func(t *testing.T) {
+		attrs := HeadersToAttrs(nil, hdrToAttr, livekit.SIPHeaderOptions_SIP_NO_HEADERS, nil, headers)
+		require.Equal(t, map[string]string{"other": "1"}, attrs)
+	})
+
+	t.Run("project-set value is kept, and a header cannot replace it", func(t *testing.T) {
+		attrs := HeadersToAttrs(
+			map[string]string{livekit.AttrSIPThreadID: "AT_project"},
+			hdrToAttr, livekit.SIPHeaderOptions_SIP_NO_HEADERS, nil, headers,
+		)
+		require.Equal(t, map[string]string{livekit.AttrSIPThreadID: "AT_project", "other": "1"}, attrs)
+	})
+
+	t.Run("all-headers mapping cannot produce the attribute", func(t *testing.T) {
+		attrs := HeadersToAttrs(nil, nil, livekit.SIPHeaderOptions_SIP_ALL_HEADERS, nil, headers)
+		require.NotContains(t, attrs, livekit.AttrSIPThreadID)
+		require.Equal(t, "AT_plain_header", attrs[livekit.AttrSIPHeaderPrefix+"threadid"])
+	})
 }
 
 // An accepted dispatch that names a thread sets the thread ID on the call
