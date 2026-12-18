@@ -283,12 +283,12 @@ type RoomConfig struct {
 	// frame that goes to the SIP side.
 	OnRoomAudio RoomAudioFunc
 	// OnThreadID, if set, is called with the thread ID attribute of the SIP
-	// participant: when its attributes change, which includes the join, and
-	// after a reconnect. The room server sets the attribute. The project can
-	// also set it in the participant attributes of the request, and the room
-	// cannot tell the two apart. It is not called for an empty ID. It can be
-	// called with the same ID more than once. It runs on the goroutine that
-	// reads the room's signal messages, so it must not block.
+	// participant when its attributes change. This includes the join and a
+	// new join after a reconnect. The room server sets the attribute. The
+	// project can also set it in the participant attributes of the request,
+	// and the room cannot tell the two apart. It is not called for an empty
+	// ID. It can be called with the same ID more than once. It runs on the
+	// goroutine that reads the room's signal messages, so it must not block.
 	OnThreadID      func(threadID string)
 	PreferredRegion *livekit.RegionInfo
 }
@@ -751,8 +751,6 @@ func (r *Room) onReconnected() {
 	}
 
 	r.setParticipantFromRoom()
-	// The thread can change while the connection is down.
-	r.reportThreadID(room.LocalParticipant)
 	r.roomLog.Infow("recovered connection to room",
 		"kind", recoveryKind(resumed),
 		"gap", gap,

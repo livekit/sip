@@ -119,9 +119,14 @@ type CallState struct {
 	// that transfer ends, so a NOTIFY that arrives late still gets it.
 	lastTransferID string
 	dirty          bool
-	// threadFromRoom is set once the room reports a thread ID. After that, the
-	// dispatch response can no longer change the thread ID.
-	threadFromRoom bool
+
+	// roomThreadMu guards roomThreadID. It is never held across a call to the
+	// handler, so the room can report a thread ID while an update is sent.
+	// Lock order: mu, then roomThreadMu.
+	roomThreadMu sync.Mutex
+	// roomThreadID is the newest thread ID that the room reported. Once it is
+	// set, the SIP dispatch response can no longer change the thread ID.
+	roomThreadID string
 }
 
 func (s *CallState) Info() *livekit.SIPCallInfo {
@@ -153,18 +158,26 @@ func (s *CallState) Update(update func(info *livekit.SIPCallInfo)) {
 	s.flushLocked()
 }
 
-// SetDispatchThreadID records the thread ID named by the dispatch response.
+// SetDispatchThreadID records the thread ID named by the SIP dispatch response
+// (CallDispatch), in the agents of its room configuration.
 // The ID is provisional: the room can already belong to another thread, so it
 // never replaces an ID reported by the room. It is sent with the next update.
 // An empty ID and an ID for an ended call are ignored.
 func (s *CallState) SetDispatchThreadID(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id == "" || id == s.callInfo.ThreadId || s.threadFromRoom || callEnded(s.callInfo) {
+	if id == "" || id == s.callInfo.ThreadId || s.roomThread() != "" || callEnded(s.callInfo) {
 		return
 	}
 	s.callInfo.ThreadId = id
 	s.dirty = true
+}
+
+// roomThread returns the newest thread ID that the room reported.
+func (s *CallState) roomThread() string {
+	s.roomThreadMu.Lock()
+	defer s.roomThreadMu.Unlock()
+	return s.roomThreadID
 }
 
 // SetRoomThreadID records the thread ID in the attributes of the SIP
@@ -173,21 +186,32 @@ func (s *CallState) SetDispatchThreadID(id string) {
 // ended call is ignored.
 //
 // The room calls this from the goroutine that reads its signal messages, so
-// a changed ID is sent from another goroutine. That update carries the state
-// at the time it is sent, and it is skipped if another update went first.
+// it does not wait for an update that is being sent. A changed ID is applied
+// and sent from another goroutine.
 func (s *CallState) SetRoomThreadID(id string) {
+	s.roomThreadMu.Lock()
+	changed := id != "" && id != s.roomThreadID
+	if changed {
+		s.roomThreadID = id
+	}
+	s.roomThreadMu.Unlock()
+	if changed {
+		go s.applyRoomThreadID()
+	}
+}
+
+// applyRoomThreadID makes the newest thread ID from the room the thread ID of
+// the call and sends it. It reads the ID after it has s.mu, so two calls
+// that run in any order both leave the newest ID.
+func (s *CallState) applyRoomThreadID() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id == "" || callEnded(s.callInfo) {
-		return
-	}
-	s.threadFromRoom = true
-	if s.callInfo.ThreadId == id {
+	id := s.roomThread()
+	if id == s.callInfo.ThreadId || callEnded(s.callInfo) {
 		return
 	}
 	s.callInfo.ThreadId = id
-	s.dirty = true
-	go s.Flush()
+	s.flushLocked()
 }
 
 // callEnded reports whether the call reached a final status.

@@ -232,6 +232,12 @@ func LoggerWithHeaders(log logger.Logger, c Signaling) logger.Logger {
 }
 
 func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, c Signaling, headers Headers) map[string]string {
+	return headersToAttrs(nil, attrs, hdrToAttr, opts, c, headers)
+}
+
+// headersToAttrs is HeadersToAttrs with a logger. If log is set, it warns
+// about each header that hdrToAttr maps to the thread ID attribute.
+func headersToAttrs(log logger.Logger, attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, c Signaling, headers Headers) map[string]string {
 	if attrs == nil {
 		attrs = make(map[string]string)
 	}
@@ -268,6 +274,9 @@ func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOp
 		if name == livekit.AttrSIPThreadID {
 			// The remote SIP peer controls header values, so a header must not
 			// set the thread ID. A value that the project set in attrs stays.
+			if log != nil {
+				log.Warnw("ignoring SIP header mapped to the thread ID attribute", nil, "header", hdr)
+			}
 			continue
 		}
 		if h := headers.GetHeader(hdr); h != nil {
@@ -284,16 +293,6 @@ func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOp
 		}
 	}
 	return attrs
-}
-
-// warnThreadIDHeaders logs each header that hdrToAttr maps to the thread ID
-// attribute. HeadersToAttrs ignores such a mapping.
-func warnThreadIDHeaders(log logger.Logger, hdrToAttr map[string]string) {
-	for hdr, name := range hdrToAttr {
-		if name == livekit.AttrSIPThreadID {
-			log.Warnw("ignoring SIP header mapped to the thread ID attribute", nil, "header", hdr)
-		}
-	}
 }
 
 func AttrsToHeaders(attrs, attrToHdr, headers map[string]string) map[string]string {

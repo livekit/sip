@@ -40,47 +40,79 @@ func reportedThreadIDs(h *recordingStateHandler) []string {
 	return ids
 }
 
-// setRoomThreadID sets the room thread ID and sends the update now. The call
-// state sends it from another goroutine, and Flush sends it only once, so the
-// number of updates is exact.
+// setRoomThreadID sets the room thread ID and applies it now. The call state
+// also applies it from another goroutine, and only the first of the two sends
+// an update, so the number of updates is exact.
 func setRoomThreadID(state *CallState, id string) {
 	state.SetRoomThreadID(id)
-	state.Flush()
+	state.applyRoomThreadID()
 }
 
-// blockingStateHandler blocks every update until release is closed.
+// blockingStateHandler blocks every update until release is closed. It
+// signals entered when an update starts to wait.
 type blockingStateHandler struct {
 	recordingStateHandler
+	entered chan struct{}
 	release chan struct{}
 }
 
 func (h *blockingStateHandler) HandleUpdate(info *livekit.SIPCallInfo) {
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
 	<-h.release
 	h.recordingStateHandler.HandleUpdate(info)
 }
 
 // The room reports the thread ID from the goroutine that reads its signal
-// messages, so a slow state update must not block the report.
+// messages, so the report must not wait for a state update: not for its own
+// update, and not for an update that another goroutine is sending.
 func TestCallStateThreadIDDoesNotBlock(t *testing.T) {
-	h := &blockingStateHandler{release: make(chan struct{})}
-	state := NewCallState(h, &livekit.SIPCallInfo{CallId: "SCL_test"})
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		state.SetRoomThreadID("AT_1")
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("SetRoomThreadID waited for the state update")
+	requireReturns := func(t *testing.T, state *CallState, id string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			state.SetRoomThreadID(id)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("SetRoomThreadID waited for the state update")
+		}
 	}
-	require.Empty(t, h.Updates())
+	newState := func() (*CallState, *blockingStateHandler) {
+		h := &blockingStateHandler{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		return NewCallState(h, &livekit.SIPCallInfo{CallId: "SCL_test"}), h
+	}
 
-	close(h.release)
-	require.Eventually(t, func() bool {
-		return slices.Equal(reportedThreadIDs(&h.recordingStateHandler), []string{"AT_1"})
-	}, 5*time.Second, 5*time.Millisecond)
+	t.Run("its own update", func(t *testing.T) {
+		state, h := newState()
+		requireReturns(t, state, "AT_1")
+		require.Empty(t, h.Updates())
+
+		close(h.release)
+		require.Eventually(t, func() bool {
+			return slices.Equal(reportedThreadIDs(&h.recordingStateHandler), []string{"AT_1"})
+		}, 5*time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("an update that is being sent", func(t *testing.T) {
+		state, h := newState()
+		go state.Update(func(info *livekit.SIPCallInfo) { info.RoomName = "room" })
+		<-h.entered // the update holds the state lock from here on
+
+		requireReturns(t, state, "AT_1")
+		requireReturns(t, state, "AT_2")
+		require.Empty(t, h.Updates())
+
+		// Both reports apply the newest ID, so the older one is never sent.
+		close(h.release)
+		require.Eventually(t, func() bool {
+			return slices.Equal(reportedThreadIDs(&h.recordingStateHandler), []string{"", "AT_2"})
+		}, 5*time.Second, 5*time.Millisecond)
+	})
 }
 
 func TestCallStateThreadID(t *testing.T) {
@@ -189,7 +221,6 @@ type threadIDFixture struct {
 	sdk     *lksdk.Room
 	state   *CallState
 	handler *recordingStateHandler
-	calls   int // times the room called OnThreadID
 }
 
 func newThreadIDFixture(t *testing.T) *threadIDFixture {
@@ -200,7 +231,6 @@ func newThreadIDFixture(t *testing.T) *threadIDFixture {
 	r := NewRoom(logger.NewTestLogger(t), &RoomStats{})
 	t.Cleanup(func() { _ = r.Close() })
 	cb := r.newRoomCallback(&config.Config{}, RoomConfig{OnThreadID: func(id string) {
-		f.calls++
 		setRoomThreadID(f.state, id)
 	}})
 	f.sdk = lksdk.NewRoom(cb)
@@ -313,15 +343,6 @@ func TestRoomThreadID(t *testing.T) {
 		f.join(localInfo("PA_sip_1", 1, "AT_1"))
 		f.reconnect(localInfo("PA_sip_2", 1, "AT_2"))
 		require.Equal(t, []string{"AT_1", "AT_2"}, reportedThreadIDs(f.handler))
-	})
-
-	t.Run("reconnect reads the current ID again", func(t *testing.T) {
-		f := newThreadIDFixture(t)
-		f.join(localInfo("PA_sip_1", 1, "AT_1"))
-		before := f.calls
-		f.reconnect(localInfo("PA_sip_2", 1, "AT_1"))
-		require.Greater(t, f.calls, before, "the room must read the attribute again after a reconnect")
-		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(f.handler), "an unchanged ID must not send an update")
 	})
 
 	t.Run("reconnect without the attribute keeps the last ID", func(t *testing.T) {
