@@ -1407,7 +1407,7 @@ func (c *sipOutbound) attemptInvite(ctx context.Context, callID sip.CallIDHeader
 	cseq := requestCSeq(req)
 	tx, err := c.cli.sipCli.TransactionRequest(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, maybeLogRefusedRequest(c.log, req, err)
 	}
 	// Timed after TransactionRequest, which may first connect over TCP/TLS.
 	c.emitEvent(SignalingEvent{Type: EventInviteSent, Time: time.Now(), SIPMethod: string(sip.INVITE), CSeq: cseq, Transport: Transport(strings.ToLower(req.Transport()))})
@@ -1574,7 +1574,7 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 	c.mu.Unlock()
 
 	sentAt := time.Now()
-	res, err := sendRefer(ctx, c, req, c.closing.Watch())
+	res, err := sendRefer(ctx, c.log, c, req, c.closing.Watch())
 	c.emitEvent(referSentEvent(req, sentAt, res, err))
 	if err != nil {
 		return err

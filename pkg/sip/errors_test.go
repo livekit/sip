@@ -12,6 +12,7 @@ import (
 
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
 
@@ -120,6 +121,25 @@ func TestClassifyInviteError_SDPGRPCStatus(t *testing.T) {
 	code, ok := psrpc.GetErrorCode(res.returnErr)
 	require.True(t, ok)
 	require.Equal(t, psrpc.FailedPrecondition, code)
+}
+
+// sipgo refusing to write the INVITE is the caller's input being invalid, whether
+// or not the INVITE counts as sent.
+func TestClassifyInviteError_InvalidMessage(t *testing.T) {
+	req := sip.NewRequest(sip.INVITE, sip.Uri{User: "+15550100\r\nX-Injected: 1", Host: "sip.example.com"})
+	verr := sip.ValidateRequest(req)
+	require.ErrorIs(t, verr, sip.ErrInvalidMessage)
+	in := fmt.Errorf("attempt: %w", maybeLogRefusedRequest(logger.NewTestLogger(t), req, verr))
+
+	for _, res := range []inviteFailure{classifyInviteError(in), classifyInviteError(in).afterInvite()} {
+		require.Equal(t, callRejected, res.Status)
+		require.Equal(t, stats.ClientError("invalid-message"), res.Term)
+		require.ErrorIs(t, res.returnErr, sip.ErrInvalidMessage)
+		require.EqualError(t, res.returnErr, "invalid INVITE request")
+		code, ok := psrpc.GetErrorCode(res.returnErr)
+		require.True(t, ok)
+		require.Equal(t, psrpc.InvalidArgument, code)
+	}
 }
 
 func TestParseLeadingProviderCode(t *testing.T) {

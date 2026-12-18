@@ -2945,7 +2945,7 @@ func (c *sipInbound) TransferCall(ctx context.Context, transferTo string, header
 	}
 
 	sentAt := time.Now()
-	res, err := sendRefer(ctx, c, req, c.cm.closing.Watch())
+	res, err := sendRefer(ctx, c.log, c, req, c.cm.closing.Watch())
 	c.emit(referSentEvent(req, sentAt, res, err))
 	if err != nil {
 		return err
