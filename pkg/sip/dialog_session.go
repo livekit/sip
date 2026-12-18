@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ import (
 	esip "github.com/emiago/sipgo/sip"
 	"github.com/frostbyte73/core"
 
+	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/sipgo/sip"
@@ -36,8 +38,8 @@ var (
 	// ErrDialogEnded is returned for a request on a dialog that a BYE, or a
 	// response that says the dialog is gone, has ended.
 	ErrDialogEnded = errors.New("dialog ended")
-	// ErrRequestPending is returned for an INVITE while another INVITE is in
-	// progress on the dialog (RFC 3261 section 14.1).
+	// ErrRequestPending is returned for an INVITE while another INVITE of
+	// either side is in progress on the dialog (RFC 3261 section 14.1).
 	ErrRequestPending = errors.New("an INVITE is in progress on the dialog")
 
 	errClientNotStarted = errors.New("SIP client is not started")
@@ -69,7 +71,8 @@ var glareRetryDelay = func(ownsCallID bool) time.Duration {
 	return time.Duration(rand.IntN(201)) * 10 * time.Millisecond
 }
 
-// DialogSessionOptions configures a DialogSession. All fields are optional.
+// DialogSessionOptions configures a DialogSession. OnOffer is required; the
+// other fields are optional.
 type DialogSessionOptions struct {
 	Log logger.Logger
 	// Username and Password answer a digest challenge (401 or 407) to a
@@ -79,8 +82,12 @@ type DialogSessionOptions struct {
 	// Transport sends this side's requests over this transport, whatever the
 	// URI of the next hop says. By default that URI selects it.
 	Transport Transport
+	// OnOffer applies the offer of a re-INVITE from the remote side to the
+	// owner's media and returns the answer. An error rejects the re-INVITE.
+	OnOffer func(offer []byte) (answer []byte, err error)
 	// Handler receives a snapshot of the dialog after each change: a
-	// re-INVITE that was accepted. It is called without a lock held.
+	// re-INVITE of either side that was accepted. It is called without a
+	// lock held.
 	Handler DialogHandler
 	// NoByeOnTimeout stops the BYE that Invite sends after a 408 or no
 	// response. Set it when another user agent can still own the dialog.
@@ -105,8 +112,10 @@ type DialogSession struct {
 	d      Dialog
 	target sip.Uri
 	routes []sip.Uri
-	// inviting is set while an INVITE of this side is in progress.
+	// inviting is set while an INVITE of this side is in progress, answering
+	// while this side answers an INVITE of the remote side.
 	inviting  bool
+	answering bool
 	remoteBye *ReasonHeader
 	ended     core.Fuse
 }
@@ -126,6 +135,9 @@ func NewDialogSession(cli *Client, d *Dialog, opts DialogSessionOptions) (*Dialo
 	}
 	if d.CallID == "" || d.LocalTag == "" || d.RemoteTag == "" {
 		return nil, errors.New("dialog has no Call-ID or tags")
+	}
+	if opts.OnOffer == nil {
+		return nil, errors.New("no OnOffer in the options")
 	}
 	s := &DialogSession{
 		log:  opts.Log,
@@ -371,7 +383,7 @@ func (s *DialogSession) Invite(ctx context.Context, offer []byte) ([]byte, error
 		s.mu.Unlock()
 		return nil, ErrDialogEnded
 	}
-	if s.inviting {
+	if s.inviting || s.answering {
 		s.mu.Unlock()
 		return nil, ErrRequestPending
 	}
@@ -526,6 +538,91 @@ func (s *DialogSession) Bye(ctx context.Context, headers map[string]string) erro
 	return nil
 }
 
+// HandleInvite answers a re-INVITE of the remote side (RFC 3261 sections
+// 12.2.2 and 14.2). It rejects an INVITE that is out of order, or that
+// arrives during another INVITE on the dialog.
+//
+// An INVITE without an offer gets the last description this side sent. The
+// answer in its ACK is not applied.
+func (s *DialogSession) HandleInvite(req *sip.Request, tx sip.ServerTransaction) {
+	cseq := requestCSeq(req)
+	offer := sdpBodyFromRequest(req)
+
+	s.mu.Lock()
+	var code sip.StatusCode
+	retryAfter := false
+	switch {
+	case s.ended.IsBroken():
+		code = sip.StatusCallTransactionDoesNotExists
+	case cseq <= s.d.RemoteCSeq:
+		code = sip.StatusInternalServerError
+	case s.inviting:
+		code = statusRequestPending
+	case s.answering:
+		code, retryAfter = sip.StatusInternalServerError, true
+	}
+	if code != 0 {
+		s.mu.Unlock()
+		s.log.Infow("rejecting re-INVITE", "cseq", cseq, "status", code)
+		res := newResponse(req, code, "", nil)
+		if retryAfter {
+			res.AppendHeader(sip.NewHeader("Retry-After", strconv.Itoa(rand.IntN(11))))
+		}
+		_ = tx.Respond(res)
+		return
+	}
+	s.answering = true
+	answer := s.d.LocalSDP
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.answering = false
+		s.mu.Unlock()
+	}()
+
+	if len(offer) != 0 {
+		var err error
+		if answer, err = s.opts.OnOffer(offer); err != nil {
+			code, reason := reinviteRejection(err)
+			if code == sip.StatusInternalServerError {
+				s.log.Errorw("rejecting re-INVITE, cannot apply the offer", redactErr(err), "cseq", cseq)
+			} else {
+				s.log.Warnw("rejecting re-INVITE, offer not supported", redactErr(err), "cseq", cseq)
+			}
+			_ = tx.Respond(newResponse(req, code, reason, nil))
+			return
+		}
+	}
+	res := newResponse(req, sip.StatusOK, "", answer)
+	res.AppendHeader(s.contact(string(legTransportFromReq(req))))
+	res.AppendHeader(sip.NewHeader("Content-Type", contentTypeSDP))
+	res.AppendHeader(sip.HeaderClone(allowHeader))
+	if err := tx.Respond(res); err != nil {
+		s.log.Warnw("cannot answer re-INVITE", err, "cseq", cseq)
+		return
+	}
+	s.log.Infow("accepted re-INVITE", "cseq", cseq)
+
+	s.mu.Lock()
+	s.d.RemoteCSeq = max(s.d.RemoteCSeq, cseq)
+	if len(offer) != 0 {
+		s.d.RemoteSDP = slices.Clone(offer)
+		s.d.LocalSDP = slices.Clone(answer)
+	}
+	if c := req.Contact(); c != nil && c.Address.Host != "" {
+		// A re-INVITE refreshes the remote target (RFC 3261 section 12.2.2).
+		s.target = *c.Address.Clone()
+		s.d.RemoteTarget = c.Address.String()
+	}
+	snapshot := s.changedLocked()
+	s.mu.Unlock()
+	s.emit(snapshot)
+}
+
+// HandleAck takes the ACK for a 2xx this side sent to a re-INVITE. An ACK
+// gets no response.
+func (s *DialogSession) HandleAck(req *sip.Request, tx sip.ServerTransaction) {}
+
 // HandleBye answers the BYE of the remote side and ends the session.
 func (s *DialogSession) HandleBye(req *sip.Request, tx sip.ServerTransaction) {
 	_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
@@ -541,4 +638,22 @@ func (s *DialogSession) HandleBye(req *sip.Request, tx sip.ServerTransaction) {
 	s.ended.Break()
 	s.mu.Unlock()
 	s.log.Infow("BYE from remote", "reason", reason.String())
+}
+
+// reinviteRejection is the response to a re-INVITE whose SDP could not be
+// applied. An SDPError means that the peer offered something this side does
+// not support (for example a T.38 m=image offer, or no common codec or SRTP
+// profile): a 488. Any other error is a failure of this side: a 500.
+func reinviteRejection(err error) (sip.StatusCode, string) {
+	if e := (SDPError{}); !errors.As(err, &e) {
+		return sip.StatusInternalServerError, "Internal Server Error"
+	}
+	reason := "Invalid SDP"
+	switch {
+	case errors.Is(err, sdp.ErrNoCommonMedia):
+		reason = "No Acceptable Codec"
+	case errors.Is(err, sdp.ErrNoCommonCrypto):
+		reason = "No Acceptable Encryption Profile"
+	}
+	return sip.StatusNotAcceptableHere, reason
 }
