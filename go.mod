@@ -144,3 +144,5 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261012220534-4341edf3f941 // indirect
 	google.golang.org/grpc v1.85.0
 )
+
+replace github.com/livekit/sipgo => ../sipgo-claude
