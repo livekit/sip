@@ -1483,6 +1483,7 @@ func (c *sipOutbound) sendBye(ctx context.Context, headers map[string]string) {
 	ctx, span := Tracer.Start(ctx, "sip.outbound.sendBye")
 	defer span.End()
 	r := sip.NewByeRequest(c.invite, c.inviteOk, nil)
+	useRefreshedTarget(r, c.remoteTarget)
 	r.AppendHeader(sip.NewHeader("User-Agent", "LiveKit"))
 	if c.getHeaders != nil {
 		for k, v := range c.getHeaders(nil) {
@@ -1563,6 +1564,7 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 	}
 
 	req := NewReferRequest(c.invite, c.inviteOk, c.contact, transferTo, headers)
+	useRefreshedTarget(req, c.remoteTarget)
 	c.setCSeq(req)
 	cseq := req.CSeq()
 

@@ -2771,6 +2771,7 @@ func (c *sipInbound) swapSrcDst(req *sip.Request) (fallback string) {
 	} else {
 		req.Recipient = c.from.Address
 	}
+	useRefreshedTarget(req, c.remoteTarget)
 	if route := c.invite.RecordRoute(); route != nil {
 		dest = ConvertURI(&route.Address).GetDest()
 		fallback = ""

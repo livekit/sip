@@ -199,6 +199,25 @@ func TestOutboundDialog(t *testing.T) {
 	require.Equal(t, "sip:+15550100@198.51.100.7:5070", c.Dialog().RemoteTarget)
 }
 
+// A request of the dialog names the refreshed target; where it is sent does
+// not change.
+func TestUseRefreshedTarget(t *testing.T) {
+	for name, tc := range map[string]struct{ target, want string }{
+		"no target":      {"", "sip:ua@198.51.100.7:5060"},
+		"invalid target": {"sip:", "sip:ua@198.51.100.7:5060"},
+		"same address":   {"sip:ua-2@198.51.100.7", "sip:ua-2@198.51.100.7"},
+		"another server": {"sip:ua@198.51.100.9:5070", "sip:ua@198.51.100.9:5070"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := sip.NewRequest(sip.BYE, dialogTestURI(t, "sip:ua@198.51.100.7:5060"))
+			req.SetDestination("192.0.2.50:5061")
+			useRefreshedTarget(req, tc.target)
+			require.Equal(t, tc.want, req.Recipient.String())
+			require.Equal(t, "192.0.2.50:5061", req.Destination())
+		})
+	}
+}
+
 // dialogTestReinvite is a re-INVITE with the given Contact.
 func dialogTestReinvite(t *testing.T, contact string) *sip.Request {
 	t.Helper()
