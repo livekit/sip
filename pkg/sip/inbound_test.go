@@ -1317,3 +1317,16 @@ func TestInboundToHeaderDataRace(t *testing.T) {
 	call.attachTag()
 	require.Equal(t, 1, strings.Count(call.to.String(), ";tag="))
 }
+
+func TestInboundAttachTag(t *testing.T) {
+	untagged := &sipInbound{
+		id: "local-tag-456",
+		to: &sip.ToHeader{Address: sip.Uri{User: "+15550100000", Host: "127.0.0.1"}, Params: sip.NewParams()},
+	}
+	untagged.attachTag()
+	untagged.attachTag()
+	require.Equal(t, 1, strings.Count(untagged.to.String(), ";tag="))
+	tagVal, ok := untagged.to.Params.Get("tag")
+	require.True(t, ok)
+	require.Equal(t, "local-tag-456", tagVal)
+}
