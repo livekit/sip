@@ -546,6 +546,11 @@ func TestSendReferMasksDestination(t *testing.T) {
 	require.EqualError(t, err, "cannot connect to the SIP destination")
 	require.ErrorIs(t, err, dial)
 
+	tlsErr := tlsWriteError()
+	_, err = sendRefer(context.Background(), &transactionErrSignaling{err: tlsErr}, req, nil)
+	require.EqualError(t, err, "cannot send to the SIP destination")
+	require.ErrorIs(t, err, tlsErr)
+
 	other := errors.New("something else")
 	_, err = sendRefer(context.Background(), &transactionErrSignaling{err: other}, req, nil)
 	require.Same(t, other, err)

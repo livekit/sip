@@ -15,6 +15,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
+	"github.com/livekit/sipgo/transaction"
 
 	"github.com/livekit/sip/pkg/stats"
 )
@@ -260,8 +261,8 @@ type destinationError struct {
 func (e destinationError) Error() string { return e.msg }
 func (e destinationError) Unwrap() error { return e.err }
 
-// maskDestinationError replaces the text of a network error, and returns any other
-// error unchanged.
+// maskDestinationError replaces the text of a network or transport error, and
+// returns any other error unchanged.
 func maskDestinationError(err error) error {
 	var msg string
 	// A DNS or address error is usually wrapped in an *net.OpError.
@@ -271,6 +272,8 @@ func maskDestinationError(err error) error {
 		msg = "invalid SIP destination address"
 	} else if _, ok := errors.AsType[*net.OpError](err); ok {
 		msg = "cannot connect to the SIP destination"
+	} else if errors.Is(err, transaction.ErrTransport) {
+		msg = "cannot send to the SIP destination"
 	} else {
 		return err
 	}
