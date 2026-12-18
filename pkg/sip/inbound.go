@@ -2200,6 +2200,7 @@ func (c *inboundCall) transferCall(ctx context.Context, transferTo string, heade
 
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) newInbound(invite *sip.Request, inviteTx sip.ServerTransaction, src netip.AddrPort, sipInviteAt time.Time) (*sipInbound, error) {
+	invite = invite.Clone()
 	sipCallIDHdr := invite.CallID()
 	if sipCallIDHdr == nil {
 		return nil, errors.New("no Call-ID header in INVITE")
@@ -2228,6 +2229,7 @@ func (cm *callManager) newInbound(invite *sip.Request, inviteTx sip.ServerTransa
 	if toHdr.Params == nil {
 		toHdr.Params = sip.NewParams()
 	}
+
 	toTag, ok := toHdr.Params.Get("tag")
 	if !ok || toTag == "" {
 		// Check if the call-ID + from tag is in the provisional invites cache
@@ -2519,7 +2521,9 @@ func (c *sipInbound) Processing() bool {
 
 func (c *sipInbound) attachTag() {
 	// Set the SIP tag for following requests from us to remote (e.g. BYE).
-	c.to.Params.Add("tag", string(c.id))
+	if !c.to.Params.Has("tag") {
+		c.to.Params.Add("tag", string(c.id))
+	}
 }
 
 // StartRinging sends 180 Ringing, repeats it until the call is answered or

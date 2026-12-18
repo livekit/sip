@@ -1272,3 +1272,61 @@ func TestInboundCallControllerRinging(t *testing.T) {
 	require.NoError(t, tx.Cancel())
 	require.Equal(t, sip.StatusCode(487), getFinalResponseOrFail(t, ctx, tx).StatusCode)
 }
+
+// newInbound must not mutate the incoming INVITE's To header in-place because
+// sipgo's ServerTx concurrently reads tx.Origin (via sip.NewResponseFromRequest)
+// when firing automatic 100 Trying responses.
+func TestInboundToHeaderDataRace(t *testing.T) {
+	st := NewServiceTest(t, nil)
+
+	req := sip.NewRequest(sip.INVITE, sip.Uri{User: "+15550100000", Host: "127.0.0.1", Port: 5060})
+	fromParams := sip.NewParams()
+	fromParams.Add("tag", "remote-tag-123")
+	req.AppendHeader(&sip.FromHeader{
+		Address: sip.Uri{User: "caller", Host: "127.0.0.1"},
+		Params:  fromParams,
+	})
+	req.AppendHeader(&sip.ToHeader{
+		Address: sip.Uri{User: "+15550100000", Host: "127.0.0.1"},
+	})
+	callID := sip.CallIDHeader("race-test-call-id")
+	req.AppendHeader(&callID)
+	req.SetTransport("UDP")
+
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for range 200 {
+			_ = sip.NewResponseFromRequest(req, sip.StatusTrying, "Trying", nil)
+		}
+	}()
+
+	close(start)
+	call, err := st.Manager.newInbound(req, nil, netip.MustParseAddrPort("127.0.0.1:5060"), time.Now())
+	<-done
+
+	require.NoError(t, err)
+	require.NotNil(t, call)
+	_, mutated := req.To().Params.Get("tag")
+	require.False(t, mutated, "newInbound must not mutate the original INVITE To header")
+	clonedTag, hasClonedTag := call.invite.To().Params.Get("tag")
+	require.True(t, hasClonedTag, "cloned invite must carry local To tag for subsequent responses")
+	require.Equal(t, string(call.id), clonedTag)
+	call.attachTag()
+	require.Equal(t, 1, strings.Count(call.to.String(), ";tag="))
+}
+
+func TestInboundAttachTag(t *testing.T) {
+	untagged := &sipInbound{
+		id: "local-tag-456",
+		to: &sip.ToHeader{Address: sip.Uri{User: "+15550100000", Host: "127.0.0.1"}, Params: sip.NewParams()},
+	}
+	untagged.attachTag()
+	untagged.attachTag()
+	require.Equal(t, 1, strings.Count(untagged.to.String(), ";tag="))
+	tagVal, ok := untagged.to.Params.Get("tag")
+	require.True(t, ok)
+	require.Equal(t, "local-tag-456", tagVal)
+}
