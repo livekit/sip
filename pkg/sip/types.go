@@ -278,6 +278,9 @@ func HeadersToAttrs(attrs, hdrToAttr map[string]string, opts livekit.SIPHeaderOp
 			attrs[AttrSIPCallIDFull] = cid
 		}
 	}
+	// Only the room server sets the thread ID. A mapped SIP header must not
+	// pass as that value.
+	delete(attrs, livekit.AttrSIPThreadID)
 	return attrs
 }
 

@@ -119,6 +119,9 @@ type CallState struct {
 	// that transfer ends, so a NOTIFY that arrives late still gets it.
 	lastTransferID string
 	dirty          bool
+	// threadFromRoom is set once the room reports a thread ID. After that, the
+	// dispatch response can no longer change the thread ID.
+	threadFromRoom bool
 }
 
 func (s *CallState) Info() *livekit.SIPCallInfo {
@@ -148,6 +151,62 @@ func (s *CallState) Update(update func(info *livekit.SIPCallInfo)) {
 	s.dirty = true
 	update(s.callInfo)
 	s.flushLocked()
+}
+
+// SetDispatchThreadID records the thread ID named by the dispatch response.
+// The ID is provisional: the room can already belong to another thread, so it
+// never replaces an ID reported by the room. It is sent with the next update.
+// An empty ID and an ID for an ended call are ignored.
+func (s *CallState) SetDispatchThreadID(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" || id == s.callInfo.ThreadId || s.threadFromRoom || callEnded(s.callInfo) {
+		return
+	}
+	s.callInfo.ThreadId = id
+	s.dirty = true
+}
+
+// SetRoomThreadID records the thread ID that the room server reports for the
+// SIP participant, and sends an update if the ID changed. It replaces an ID
+// from the dispatch response or an older ID from the room. An empty ID keeps
+// the last known ID. An ID for an ended call is ignored.
+func (s *CallState) SetRoomThreadID(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" || callEnded(s.callInfo) {
+		return
+	}
+	s.threadFromRoom = true
+	if s.callInfo.ThreadId == id {
+		return
+	}
+	s.callInfo.ThreadId = id
+	s.dirty = true
+	s.flushLocked()
+}
+
+// callEnded reports whether the call reached a final status.
+func callEnded(info *livekit.SIPCallInfo) bool {
+	if info.EndedAtNs != 0 {
+		return true
+	}
+	switch info.CallStatus {
+	case livekit.SIPCallStatus_SCS_DISCONNECTED, livekit.SIPCallStatus_SCS_ERROR:
+		return true
+	}
+	return false
+}
+
+// dispatchThreadID returns the first thread ID that the room configuration of
+// a dispatch response names for an agent.
+func dispatchThreadID(conf *livekit.RoomConfiguration) string {
+	for _, agent := range conf.GetAgents() {
+		if id := agent.GetThreadId(); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // StartTransfer records the start of a transfer, emits

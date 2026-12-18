@@ -1025,6 +1025,9 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		c.appendLogValues("sipRule", disp.DispatchRuleID)
 	}
 
+	if disp.Result == DispatchAccept {
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
+	}
 	c.state.Update(func(info *livekit.SIPCallInfo) {
 		info.TrunkId = disp.TrunkID
 		info.DispatchRuleId = disp.DispatchRuleID
@@ -2033,6 +2036,7 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 		partConf.Attributes = make(map[string]string)
 	}
 	rconf.OnRoomAudio = c.state.roomAudioSent
+	rconf.OnThreadID = c.state.SetRoomThreadID
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}
