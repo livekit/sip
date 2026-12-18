@@ -46,9 +46,8 @@ func TestPrivateIPFilter(t *testing.T) {
 	}
 }
 
-func TestWithRequestFilter(t *testing.T) {
-	s := NewServer(nil, nil, WithRequestFilter(PrivateIPFilter))
-	ua, err := sipgo.NewUA(s.uaOpts...)
+func TestPrivateIPFilterRefusesRequest(t *testing.T) {
+	ua, err := sipgo.NewUA(sipgo.WithUserAgentRequestFilter(PrivateIPFilter))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ua.Close() })
 	cli, err := sipgo.NewClient(ua)

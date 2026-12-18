@@ -31,6 +31,7 @@ import (
 	"github.com/livekit/protocol/tracer/jaeger"
 	"github.com/livekit/psrpc/pkg/bus/redisbus"
 	"github.com/livekit/psrpc/pkg/middleware/otelpsrpc"
+	"github.com/livekit/sipgo"
 
 	"github.com/livekit/sip/pkg/config"
 	"github.com/livekit/sip/pkg/errors"
@@ -112,7 +113,9 @@ func runService(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	sipsrv, err := sip.NewService(conf, mon, log, manager)
+	sipsrv, err := sip.NewService(conf, mon, log, manager,
+		sip.WithUserAgentOptions(sipgo.WithUserAgentRequestFilter(sip.PrivateIPFilter)),
+	)
 	if err != nil {
 		return err
 	}

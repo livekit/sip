@@ -190,13 +190,6 @@ func WithUserAgentOptions(opts ...sipgo.UserAgentOption) ServerOption {
 	return func(s *Server) { s.uaOpts = append(s.uaOpts, opts...) }
 }
 
-// WithRequestFilter calls f for every request the server sends, with the
-// resolved address it would go to, and refuses the request if f returns an
-// error. See PrivateIPFilter.
-func WithRequestFilter(f sipgo.RequestFilter) ServerOption {
-	return WithUserAgentOptions(sipgo.WithUserAgentRequestFilter(f))
-}
-
 // WithExtraTCPAddrs serves SIP on additional TCP listeners, bound to the given
 // addresses.
 func WithExtraTCPAddrs(addrs ...netip.AddrPort) ServerOption {
