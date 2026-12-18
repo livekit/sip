@@ -176,17 +176,18 @@ func (p *mediaPortPipeline) setupInput(mc *sdp.MediaConfig, audioToRoom msdk.PCM
 		sink = l
 	}
 
-	audioHandler, err := rtp.DecodePCMWithCodec(sink, mc.Audio.Codec, mc.Audio.Info.CodecConfig, mc.Audio.Type)
+	audio := &pcmCounter{PCM16Writer: sink}
+	audioHandler, err := rtp.DecodePCMWithCodec(audio, mc.Audio.Codec, mc.Audio.Info.CodecConfig, mc.Audio.Type)
 	if err != nil {
 		sink.Close()
 		return err
 	}
 
-	// SilenceFiller injects silence after decoding, but it needs access to RTP headers
-	// And these are only available before decoding, hence it wraps both audioHandler & sink
-	audioHandler = newSilenceFiller(audioHandler, sink, codecInfo.RTPClockRate, codecInfo.SampleRate, p.conf.log)
+	// TimestampSkipper needs the RTP headers, and these are only available before decoding.
+	// It also needs the decoded audio length, hence it wraps both audioHandler & audio.
+	audioHandler = newTimestampSkipper(audioHandler, audio, codecInfo.RTPClockRate, p.conf.opts.TimestampSkip, &p.conf.stats.TimestampSkip, p.conf.log)
 
-	audioHandler = NewSerializedRTPHandler(audioHandler) // SilenceFiller/Codecs are not thread-safe
+	audioHandler = NewSerializedRTPHandler(audioHandler) // TimestampSkipper/Codecs are not thread-safe
 
 	mux := rtp.NewMux(nil)
 	mux.SetDefault(newRTPStatsHandler(p.conf.mon, "", nil))
