@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -674,6 +675,47 @@ func TestMediaTimeout(t *testing.T) {
 		select {
 		case <-time.After(2*timeout + dt):
 			t.Fatal("timeout didn't trigger")
+		case <-m1.MediaTimeout():
+		}
+	})
+
+	t.Run("hold", func(t *testing.T) {
+		m1, m2 := newMediaPair(t, &MediaOptions{
+			MediaTimeoutInitial: initial,
+			MediaTimeout:        timeout,
+		}, nil, codec, RoomSampleRate)
+
+		pushAudio(t, m2.GetOutboundAudioWriter())
+		select {
+		case <-time.After(dt):
+			t.Fatal("no media received")
+		case <-m1.Received():
+		}
+
+		// m2 holds with a=inactive and sends no media: the call stays up.
+		base, err := m2.GenerateOffer()
+		require.NoError(t, err)
+		held := strings.Replace(string(base), "a=sendrecv", "a=inactive", 1)
+		require.NotEqual(t, string(base), held)
+		_, err = m1.GenerateAnswer([]byte(held))
+		require.NoError(t, err)
+		select {
+		case <-m1.MediaTimeout():
+			t.Fatal("timeout during hold")
+		case <-time.After(3 * timeout):
+		}
+
+		// After the resume, the timeout counts from the resume.
+		_, err = m1.GenerateAnswer(base)
+		require.NoError(t, err)
+		select {
+		case <-m1.MediaTimeout():
+			t.Fatal("timeout right after resume")
+		case <-time.After(timeout / 2):
+		}
+		select {
+		case <-time.After(2*timeout + dt):
+			t.Fatal("timeout didn't trigger after resume")
 		case <-m1.MediaTimeout():
 		}
 	})

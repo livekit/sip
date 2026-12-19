@@ -48,7 +48,6 @@ const (
 	defaultMediaTimeoutInitial = 30 * time.Second
 	dstChangePrintInterval     = 10 * 1000 * 1000 * 1000 // 10 seconds, in nanoseconds
 	srcChangePrintInterval     = dstChangePrintInterval
-	holdEnabled                = false // Disabled in current code
 )
 
 type PortStatsSnapshot struct {
@@ -232,6 +231,7 @@ type udpConn struct {
 	discardWG      sync.WaitGroup
 	log            logger.Logger
 	symmetric      atomic.Bool // send packets to the same address we receive them from
+	held           atomic.Bool // the peer put the call on hold and receives no media
 	src            atomic.Pointer[netip.AddrPort]
 	dst            atomic.Pointer[netip.AddrPort]
 	srcChangeCount atomic.Uint64
@@ -301,6 +301,9 @@ func (c *udpConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *udpConn) Write(b []byte) (n int, err error) {
+	if c.held.Load() {
+		return len(b), nil // ignore
+	}
 	dst := c.dst.Load()
 	if dst == nil || dst.Addr().IsUnspecified() { // No remote or on hold
 		return len(b), nil // ignore
@@ -537,6 +540,7 @@ type mediaPort struct {
 	timeoutStart   atomic.Pointer[time.Time]
 	timeoutInitial atomic.Pointer[time.Duration]
 	timeoutGeneral atomic.Pointer[time.Duration]
+	timeoutPaused  atomic.Bool // the peer said that it sends no media, for example on hold
 	closed         core.Fuse
 	stats          *PortStats
 
@@ -605,9 +609,9 @@ func (p *mediaPort) mediaTimeoutLoop() {
 		}
 
 		startPtr := p.timeoutStart.Load()
-		if startPtr == nil {
+		if startPtr == nil || p.timeoutPaused.Load() {
 			if verbose {
-				p.log.Infow("media timeout disabled", "packets", p.packetCount.Load())
+				p.log.Infow("media timeout disabled", "packets", p.packetCount.Load(), "paused", p.timeoutPaused.Load())
 			}
 			timer.Reset(disabledPark)
 			continue
@@ -816,6 +820,7 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	if err != nil {
 		return nil, SDPError{Err: err}
 	}
+	setDirection(&answer.SDP, answerDirection(mc.PeerDirection))
 
 	answerData, err := answer.SDP.Marshal()
 	if err != nil {
@@ -969,32 +974,14 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 	dtmfToPort := p.dtmfOut.Swap(nil) // either nil or no-op closer
 	defer func() { p.dtmfOut.Swap(dtmfToPort) }()
 
-	hold := false
-
-	if changeSetSummary.includes(changeSetRemoteAddr) {
-		if c.Remote.Addr().IsUnspecified() {
-			// Older hold semantics: c=0.0.0.0
-			hold = true
-		} else {
-			p.port.SetDst(netip.AddrPortFrom(c.Remote.Addr(), c.Remote.Port()))
-			p.negotiated.Remote = c.Remote
-		}
+	// A hold with c=0.0.0.0 (RFC 2543) keeps the destination: the media
+	// direction below stops our media.
+	if changeSetSummary.includes(changeSetRemoteAddr) && !c.Remote.Addr().IsUnspecified() {
+		p.port.SetDst(netip.AddrPortFrom(c.Remote.Addr(), c.Remote.Port()))
+		p.negotiated.Remote = c.Remote
 	}
-	if changeSetSummary.includes(changeSetPeerDirection) {
-		// Newer hold semantics: a=sendonly
-		// TODO: Support a=recvonly/inactive; requires toggling media timeout;
-		//		maybe gate these on timers being active on the session to prevent dud calls
-		hold = c.PeerDirection == psdp.DirectionSendOnly
-	}
-	if holdEnabled && hold {
-		audioToPort = nil
-		dtmfToPort = nil
-		zero := netip.IPv4Unspecified()
-		if !c.Remote.Addr().Is4() {
-			zero = netip.IPv6Unspecified()
-		}
-		p.port.SetDst(netip.AddrPortFrom(zero, c.Remote.Port()))
-		p.log.Infow("peer requested hold", "direction", c.PeerDirection.String(), "remote", c.Remote.String())
+	if changeSetSummary != changeSetNew {
+		p.applyPeerDirectionLocked(c)
 	}
 	if changeSetSummary.shouldReconfigure() {
 		// A new codec, DTMF type or SRTP key needs a new pipeline. The socket
@@ -1039,6 +1026,65 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 	p.localSDP = localSDP
 	p.negotiated = c
 	return nil
+}
+
+// applyPeerDirectionLocked follows a hold or a resume from the peer
+// (RFC 3264 section 8.4). If the peer does not receive (a=sendonly,
+// a=inactive or c=0.0.0.0), this side sends no media. If the peer does not
+// send (a=recvonly, a=inactive or c=0.0.0.0), the media timeout stops, so a
+// long hold does not end the call. Lock must already be held.
+func (p *mediaPort) applyPeerDirectionLocked(c *sdp.MediaConfig) {
+	noAddr := c.Remote.Addr().IsUnspecified()
+	held := noAddr || c.PeerDirection == psdp.DirectionSendOnly || c.PeerDirection == psdp.DirectionInactive
+	silent := noAddr || c.PeerDirection == psdp.DirectionRecvOnly || c.PeerDirection == psdp.DirectionInactive
+	if p.port.held.Swap(held) != held {
+		p.log.Infow("peer changed hold", "held", held, "direction", c.PeerDirection.String(), "remote", c.Remote.String())
+	}
+	if p.timeoutPaused.Load() == silent {
+		return
+	}
+	if !silent && p.lastPacketTime.Load() > 0 {
+		// Count the timeout from the resume, not from the last packet
+		// before the hold.
+		p.lastPacketTime.Store(time.Now().UnixNano())
+	}
+	p.timeoutPaused.Store(silent)
+	select {
+	case p.timeoutKick <- struct{}{}:
+	default: // already pending
+	}
+}
+
+// answerDirection returns the direction attribute that answers an offer
+// from a peer with the given direction (RFC 3264 section 6.1).
+func answerDirection(peer psdp.Direction) string {
+	switch peer {
+	case psdp.DirectionSendOnly:
+		return "recvonly"
+	case psdp.DirectionRecvOnly:
+		return "sendonly"
+	case psdp.DirectionInactive:
+		return "inactive"
+	default:
+		return "sendrecv"
+	}
+}
+
+// setDirection replaces the direction attribute of each media description.
+func setDirection(desc *psdp.SessionDescription, dir string) {
+	for _, m := range desc.MediaDescriptions {
+		found := false
+		for i, a := range m.Attributes {
+			switch a.Key {
+			case "sendrecv", "sendonly", "recvonly", "inactive":
+				m.Attributes[i] = psdp.Attribute{Key: dir}
+				found = true
+			}
+		}
+		if !found {
+			m.Attributes = append(m.Attributes, psdp.Attribute{Key: dir})
+		}
+	}
 }
 
 func (p *mediaPort) onNewMediaPacket() {

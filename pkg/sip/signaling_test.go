@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -854,6 +855,31 @@ func TestReinvite(t *testing.T) {
 			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "body-less re-INVITE should still get 200 OK")
 			require.Equal(t, serverLocalSDP, resp.Body(), "body-less re-INVITE should return server local SDP")
 			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, ic.media), "body-less re-INVITE must not change RTP destination")
+		})
+
+		t.Run("hold", func(t *testing.T) {
+			t.Parallel()
+			call, ic := st.CreateInboundCall(t)
+			serverLocalSDP := call.remoteSDP
+
+			// RFC 3264 section 6.1: a=sendonly is answered with a=recvonly.
+			held := strings.Replace(string(call.localSDP), "a=sendrecv", "a=sendonly", 1)
+			require.NotEqual(t, string(call.localSDP), held, "offer should have a=sendrecv")
+			req, _, err := call.Invite([]byte(held))
+			require.NoError(t, err)
+			resp := st.TestUA.TransactionRequest(t, req, true)
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "hold re-INVITE should get 200 OK")
+			require.Contains(t, string(resp.Body()), "a=recvonly\r\n")
+			require.True(t, getMediaPort(t, ic.media).port.held.Load(), "held call must not send media")
+
+			// The resume gets a=sendrecv again.
+			req, _, err = call.Invite(call.localSDP)
+			require.NoError(t, err)
+			resp = st.TestUA.TransactionRequest(t, req, true)
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "resume re-INVITE should get 200 OK")
+			require.Contains(t, string(resp.Body()), "a=sendrecv\r\n")
+			require.NotEqual(t, serverLocalSDP, resp.Body(), "the resume answer has a new version")
+			require.False(t, getMediaPort(t, ic.media).port.held.Load(), "resumed call must send media")
 		})
 
 		t.Run("codec_change", func(t *testing.T) {

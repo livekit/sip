@@ -315,10 +315,10 @@ func TestMediaPortRenegotiation(t *testing.T) {
 // A peer that will not receive (RFC 3264 a=sendonly, or the legacy c=0.0.0.0) stops our
 // media without stopping theirs, and resumes on the next offer.
 func TestMediaPortHold(t *testing.T) {
-	t.Skip("hold requires renegotiation: configure returns without rebuilding when a pipeline already exists")
 	cases := []struct {
-		name string
-		hold func(t *testing.T, offer string) string
+		name   string
+		hold   func(t *testing.T, offer string) string
+		answer string // direction attribute of the answer to the hold offer
 	}{
 		{
 			name: "sendonly",
@@ -327,6 +327,7 @@ func TestMediaPortHold(t *testing.T) {
 				require.NotEqual(t, offer, held)
 				return held
 			},
+			answer: "a=recvonly",
 		},
 		{
 			name: "zero connection address",
@@ -335,6 +336,7 @@ func TestMediaPortHold(t *testing.T) {
 				require.NotEqual(t, offer, held)
 				return held
 			},
+			answer: "a=sendrecv",
 		},
 	}
 	for _, tc := range cases {
@@ -353,16 +355,15 @@ func TestMediaPortHold(t *testing.T) {
 			// m2 re-INVITEs with the hold form of its offer.
 			base, err := m2.GenerateOffer()
 			require.NoError(t, err)
-			_, err = m1.GenerateAnswer([]byte(tc.hold(t, string(base))))
+			before := m1.RemoteAddr()
+			answer, err := m1.GenerateAnswer([]byte(tc.hold(t, string(base))))
 			require.NoError(t, err)
+			assert.Contains(t, string(answer), tc.answer+"\r\n")
 
-			// m1 no longer sends: no destination to write to, and the room-facing
-			// writer is detached. Room audio is dropped rather than erroring.
-			dst := m1.port.dst.Load()
-			if assert.NotNil(t, dst) {
-				assert.True(t, dst.Addr().IsUnspecified(), "held port kept a destination: %v", dst)
-			}
-			assert.Nil(t, m1.audioOut.Get(), "held port still accepts room audio")
+			// m1 no longer sends, but keeps the destination for the resume.
+			// Room audio is dropped rather than erroring.
+			assert.True(t, m1.port.held.Load(), "port is not held")
+			assert.Equal(t, before, m1.RemoteAddr(), "hold must not change the destination")
 			assert.NoError(t, m1.GetOutboundAudioWriter().WriteSample(roomFrame()))
 
 			sent := recv2.count()
@@ -374,14 +375,12 @@ func TestMediaPortHold(t *testing.T) {
 			requireAudioFlows(t, m2, recv1)
 
 			// Resume with the original offer.
-			_, err = m1.GenerateAnswer(base)
+			answer, err = m1.GenerateAnswer(base)
 			require.NoError(t, err)
+			assert.Contains(t, string(answer), "a=sendrecv\r\n")
 
-			dst = m1.port.dst.Load()
-			if assert.NotNil(t, dst) {
-				assert.False(t, dst.Addr().IsUnspecified(), "destination not restored")
-				assert.Equal(t, m2.Port(), int(dst.Port()))
-			}
+			assert.False(t, m1.port.held.Load(), "port is still held")
+			assert.Equal(t, m2.Port(), int(m1.RemoteAddr().Port()))
 			assert.NotNil(t, m1.audioOut.Get())
 
 			requireAudioFlows(t, m1, recv2)
