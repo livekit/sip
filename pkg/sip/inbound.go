@@ -481,12 +481,17 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			}
 		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update inbound call SDP", err)
 			return nil
 		}
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(existing.cc.OwnSDP())
+		if len(answer) == 0 {
+			answer = existing.cc.OwnSDP()
+		} else {
+			existing.cc.SetOwnSDP(answer)
+		}
+		cc.AcceptAsKeepAlive(answer)
 		existing.cc.acceptedReinvite(req, cc.InviteCSeq(), sdpBodyFromRequest(req))
 		existing.state.EmitDialog(existing.cc.Dialog())
 		return nil
@@ -514,12 +519,15 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			return nil
 		}
 		oc.log().Infow("accepting reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update outbound call SDP", err)
 			return nil
 		}
+		if len(answer) != 0 {
+			localSDP = answer
+		}
 		oc.cc.RecordInvite(newCSeq)
-		// TODO(alexfish): Reply with the new SDP.
 		cc.AcceptAsKeepAlive(localSDP)
 		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), localSDP)
 		oc.state.EmitDialog(oc.cc.Dialog())
@@ -1984,7 +1992,9 @@ func (c *inboundCall) Shutdown(ctx context.Context) {
 	c.closeWithTerm(ctx, stats.ServerError("shutdown"))
 }
 
-func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies the SDP of a re-INVITE and returns the answer
+// for it, or nil if the call has no media yet.
+func (c *inboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mmu.Lock()
@@ -1992,10 +2002,9 @@ func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mmu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	return mp.GenerateAnswer(body)
 }
 
 func (c *inboundCall) closeMedia() {
