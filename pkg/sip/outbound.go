@@ -149,6 +149,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		call.cc.routeHeaders = conf.OutboundRouteHeaders
 	}
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
+	if featureFlagEnabled(sipConf.featureFlags, optionsPingFeatureFlag) {
+		cm.pinger.Track(call.cc.uri, call.cc.from, call.cc.contact, call.cc.routeHeaders)
+	}
 
 	call.mon = cm.mon.NewCall(stats.Outbound, sipConf.from.Address.Host, sipConf.to.Address.Host)
 	call.mon.SetProvider(providerLabel(state.Info().GetProviderInfo()))

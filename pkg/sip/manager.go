@@ -95,6 +95,8 @@ type callManager struct {
 
 	cli *Client
 
+	pinger *optionsPinger
+
 	res mediaRes
 
 	mu               sync.Mutex // protects pendingTransfers
@@ -169,6 +171,13 @@ func newCallManager(tr SIPTransport, cli *Client, region string, conf *config.Co
 	}
 	s.infos.byLocalTag = expirable.NewLRU[LocalTag, *inboundCallInfo](maxCallCache, nil, callCacheTTL)
 	s.initMediaRes()
+	// The client is set later by Start, so look it up at send time.
+	s.pinger = newOptionsPinger(log, mon, func(req *sip.Request) (sip.ClientTransaction, error) {
+		if s.cli == nil || s.cli.sipCli == nil {
+			return nil, errors.New("no SIP client")
+		}
+		return s.cli.sipCli.TransactionRequest(req)
+	}, s.closing.Watch())
 	return s
 }
 

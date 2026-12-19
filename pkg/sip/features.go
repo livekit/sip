@@ -8,6 +8,7 @@ const (
 	lateOfferFeatureFlag            = "sip.late_offer"
 	outboundPreferSRVFeatureFlag    = "sip.outbound_prefer_srv"
 	enableAmrWbFeatureFlag          = "sip.enable_amr_wb"
+	optionsPingFeatureFlag          = "sip.options_ping" // send OPTIONS to the peers of outbound calls
 )
 
 // featureFlagEnabled reports whether a boolean feature flag is set to true.

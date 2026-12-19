@@ -85,6 +85,7 @@ type Monitor struct {
 	transfersSucceeded       *prometheus.CounterVec
 	transfersFailed          *prometheus.CounterVec
 	transfersActive          *prometheus.GaugeVec
+	optionsPings             *prometheus.CounterVec
 
 	cpu            *hwstats.CPUStats
 	maxUtilization float64
@@ -332,9 +333,29 @@ func (m *Monitor) Start(conf *config.Config) error {
 		ConstLabels: prometheus.Labels{"node_id": conf.NodeID},
 	}, []string{"dir"}))
 
+	m.optionsPings = mustRegister(m, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace:   "livekit",
+		Subsystem:   "sip",
+		Name:        "options_pings_total",
+		Help:        "Number of OPTIONS pings to the peers of outbound calls, by result",
+		ConstLabels: prometheus.Labels{"node_id": conf.NodeID},
+	}, []string{"result"}))
+
 	m.started.Break()
 
 	return nil
+}
+
+// OptionsPing counts one OPTIONS ping to a peer of outbound calls.
+func (m *Monitor) OptionsPing(ok bool) {
+	if m == nil || !m.started.IsBroken() {
+		return
+	}
+	result := "fail"
+	if ok {
+		result = "ok"
+	}
+	m.optionsPings.WithLabelValues(result).Inc()
 }
 
 func (m *Monitor) Shutdown() {
