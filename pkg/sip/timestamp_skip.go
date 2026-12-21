@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/rtp"
 )
 
@@ -50,13 +49,6 @@ func (s *TimestampSkip) take() time.Duration {
 type TimestampSkipStatsSnapshot struct {
 	// Count of received frames
 	ReceivedFrames uint64 `json:"received_frames"`
-	// Cumulative duration in ms of all the samples received
-	// so far.
-	ReceivedMsTotal uint64 `json:"received_ms_total"`
-	// Duration in ms of the samples in the last packet
-	// received. Useful to calculate how far behind
-	// the ticks or the wallclock are.
-	ReceivedMsLast uint64 `json:"received_ms_last"`
 	// Count of skips.
 	Skips uint64 `json:"skips"`
 	// Total duration skipped in ms
@@ -73,8 +65,6 @@ type TimestampSkipStatsSnapshot struct {
 
 type TimestampSkipStats struct {
 	ReceivedFrames    atomic.Uint64
-	ReceivedMsTotal   atomic.Uint64
-	ReceivedMsLast    atomic.Uint64
 	Skips             atomic.Uint64
 	SkippedMs         atomic.Uint64
 	Resets            atomic.Uint64
@@ -85,8 +75,6 @@ type TimestampSkipStats struct {
 func (s *TimestampSkipStats) Load() TimestampSkipStatsSnapshot {
 	return TimestampSkipStatsSnapshot{
 		ReceivedFrames:    s.ReceivedFrames.Load(),
-		ReceivedMsTotal:   s.ReceivedMsTotal.Load(),
-		ReceivedMsLast:    s.ReceivedMsLast.Load(),
 		Skips:             s.Skips.Load(),
 		SkippedMs:         s.SkippedMs.Load(),
 		Resets:            s.Resets.Load(),
@@ -95,29 +83,15 @@ func (s *TimestampSkipStats) Load() TimestampSkipStatsSnapshot {
 	}
 }
 
-// sampleCounter counts the samples written to the wrapped writer.
-// This is needed to know how far ahead or behind the ticks or the
-// wall clock are.
-type sampleCounter struct {
-	msdk.PCM16Writer
-	samples int64
-}
-
-func (c *sampleCounter) WriteSample(sample msdk.PCM16Sample) error {
-	c.samples += int64(len(sample))
-	return c.PCM16Writer.WriteSample(sample)
-}
-
 // timestampSkipper finds time that is missing from the inbound audio, such as silence suppression
 // or packet loss, and reports it to skip, so that the outbound audio stays on the real timeline.
 //
 // It compares three positions, all from the first packet:
 //   - ticksDurTotal: by the RTP timestamps
 //   - wallClockDurTotal: by the arrival time
-//   - sentSamplesDur: the audio decoded so far, plus the skips
+//   - sentSamplesDur: one frame (rtp.DefFrameDur) for each packet received, plus the skips
 type timestampSkipper struct {
 	next      rtp.HandlerCloser
-	audio     *sampleCounter
 	clockRate int
 	skip      *TimestampSkip
 	stats     *TimestampSkipStats
@@ -129,12 +103,12 @@ type timestampSkipper struct {
 	ticksDurTotal time.Duration
 
 	receivedFrames     uint64
-	receivedSamplesDur time.Duration // audio decoded from the packets
+	receivedSamplesDur time.Duration // rtp.DefFrameDur for each packet
 	skippedDur         time.Duration
 }
 
-// newTimestampSkipper wraps the decoder. The audio counter must sit on the decoder's output.
-func newTimestampSkipper(next rtp.HandlerCloser, audio *sampleCounter, rtpClockRate int, skip *TimestampSkip, stats *TimestampSkipStats) *timestampSkipper {
+// newTimestampSkipper wraps the decoder.
+func newTimestampSkipper(next rtp.HandlerCloser, rtpClockRate int, skip *TimestampSkip, stats *TimestampSkipStats) *timestampSkipper {
 	if stats == nil {
 		stats = &TimestampSkipStats{}
 	}
@@ -142,7 +116,6 @@ func newTimestampSkipper(next rtp.HandlerCloser, audio *sampleCounter, rtpClockR
 	skip.take()
 	return &timestampSkipper{
 		next:      next,
-		audio:     audio,
 		clockRate: rtpClockRate,
 		skip:      skip,
 		stats:     stats,
@@ -210,15 +183,11 @@ func (h *timestampSkipper) HandleRTP(header *rtp.Header, payload []byte) error {
 	}
 	h.tsLast = header.Timestamp
 
-	// The audio counter sits after the decoder, so the difference between the sample counts
-	// is the audio decoded from this packet.
-	samplesBefore := h.audio.samples
 	err := h.next.HandleRTP(header, payload)
 	h.receivedFrames++
-	currentSamplesDur := time.Duration(h.audio.samples-samplesBefore) * time.Second / time.Duration(h.audio.SampleRate())
-	h.receivedSamplesDur += currentSamplesDur
-	h.stats.ReceivedMsLast.Store(uint64(currentSamplesDur.Milliseconds()))
+	// Each packet is assumed to carry one frame of audio, and each
+	// frame of audio is assumed to be rtp.DefFrameDur long.
+	h.receivedSamplesDur += rtp.DefFrameDur
 	h.stats.ReceivedFrames.Store(h.receivedFrames)
-	h.stats.ReceivedMsTotal.Store(uint64(h.receivedSamplesDur.Milliseconds()))
 	return err
 }

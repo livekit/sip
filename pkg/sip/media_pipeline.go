@@ -176,20 +176,15 @@ func (p *mediaPortPipeline) setupInput(mc *sdp.MediaConfig, audioToRoom msdk.PCM
 		sink = l
 	}
 
-	var audio *sampleCounter
-	if p.conf.opts.TimestampSkip != nil {
-		audio = &sampleCounter{PCM16Writer: sink}
-		sink = audio
-	}
 	audioHandler, err := rtp.DecodePCMWithCodec(sink, mc.Audio.Codec, mc.Audio.Info.CodecConfig, mc.Audio.Type)
 	if err != nil {
 		sink.Close()
 		return err
 	}
 
-	if audio != nil {
+	if p.conf.opts.TimestampSkip != nil {
 		// Record clock audio skew, in order to later preserve the emission behavior
-		audioHandler = newTimestampSkipper(audioHandler, audio, codecInfo.RTPClockRate, p.conf.opts.TimestampSkip, &p.conf.stats.TimestampSkip)
+		audioHandler = newTimestampSkipper(audioHandler, codecInfo.RTPClockRate, p.conf.opts.TimestampSkip, &p.conf.stats.TimestampSkip)
 	}
 
 	audioHandler = NewSerializedRTPHandler(audioHandler) // TimestampSkipper/Codecs are not thread-safe

@@ -21,67 +21,54 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/rtp"
 )
 
-// Both the decoder and the PCM writer after it. Each packet decodes to dur of audio.
+// Stands in for the decoder.
 type timestampSkipTester struct {
-	sampleRate int
-	dur        time.Duration
-	audio      *sampleCounter
-	packets    int
+	packets int
 }
 
-func (s *timestampSkipTester) String() string  { return "timestampSkipTester" }
-func (s *timestampSkipTester) SampleRate() int { return s.sampleRate }
-func (s *timestampSkipTester) Close()          {}
-
-func (s *timestampSkipTester) WriteSample(sample msdk.PCM16Sample) error { return nil }
+func (s *timestampSkipTester) String() string { return "timestampSkipTester" }
+func (s *timestampSkipTester) Close()         {}
 
 func (s *timestampSkipTester) HandleRTP(h *rtp.Header, payload []byte) error {
 	s.packets++
-	samples := int(s.dur * time.Duration(s.sampleRate) / time.Second)
-	return s.audio.WriteSample(make(msdk.PCM16Sample, samples))
+	return nil
 }
 
 func TestTimestampSkipper(t *testing.T) {
 	const frame = rtp.DefFrameDur
 	// Positions are since the first packet.
 	type packet struct {
-		carrier time.Duration // RTP timestamp
-		wall    time.Duration // arrival time
-		skip    time.Duration // expected skip before this packet
+		ticksDurTotal     time.Duration // RTP timestamp, before any reset correction
+		wallClockDurTotal time.Duration // arrival time
+		skipDur           time.Duration // expected skip before this packet
 	}
-	// n packets, each one step after the previous one on both clocks.
-	runOf := func(step, carrierStart, wallStart time.Duration, n int) []packet {
+	// n packets, each one frame after the previous one on both clocks.
+	run := func(ticksDurStart, wallClockDurStart time.Duration, n int) []packet {
 		out := make([]packet, n)
 		for i := range out {
-			d := time.Duration(i) * step
-			out[i] = packet{carrier: carrierStart + d, wall: wallStart + d}
+			d := time.Duration(i) * frame
+			out[i] = packet{ticksDurTotal: ticksDurStart + d, wallClockDurTotal: wallClockDurStart + d}
 		}
 		return out
 	}
-	run := func(carrierStart, wallStart time.Duration, n int) []packet {
-		return runOf(frame, carrierStart, wallStart, n)
-	}
 	// n packets with consecutive timestamps that all arrive at the same time.
-	burst := func(carrierStart, wall time.Duration, n int) []packet {
-		out := run(carrierStart, wall, n)
+	burst := func(ticksDurStart, wallClockDurTotal time.Duration, n int) []packet {
+		out := run(ticksDurStart, wallClockDurTotal, n)
 		for i := range out {
-			out[i].wall = wall
+			out[i].wallClockDurTotal = wallClockDurTotal
 		}
 		return out
 	}
 	join := func(parts ...[]packet) []packet { return slices.Concat(parts...) }
 	cases := []struct {
-		name       string
-		clockRate  int
-		sampleRate int
-		dur        time.Duration // audio in each packet, 20 ms if not set
-		startTS    uint32
-		packets    []packet
-		stats      TimestampSkipStatsSnapshot
+		name      string
+		clockRate int // 8000 if not set
+		startTS   uint32
+		packets   []packet
+		stats     TimestampSkipStatsSnapshot
 		// How far the track is behind each clock after the last packet. Negative if it is ahead.
 		behindRTP     time.Duration
 		behindArrival time.Duration
@@ -91,7 +78,7 @@ func TestTimestampSkipper(t *testing.T) {
 			name: "silence suppression",
 			packets: join(
 				run(0, 0, 5),
-				[]packet{{carrier: 505 * frame, wall: 505 * frame, skip: 10 * time.Second}},
+				[]packet{{ticksDurTotal: 505 * frame, wallClockDurTotal: 505 * frame, skipDur: 10 * time.Second}},
 				run(506*frame, 506*frame, 5),
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 10000},
@@ -100,7 +87,7 @@ func TestTimestampSkipper(t *testing.T) {
 			name: "short gap",
 			packets: join(
 				run(0, 0, 5),
-				[]packet{{carrier: 8 * frame, wall: 8 * frame, skip: 3 * frame}},
+				[]packet{{ticksDurTotal: 8 * frame, wallClockDurTotal: 8 * frame, skipDur: 3 * frame}},
 				run(9*frame, 9*frame, 5),
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 60},
@@ -117,7 +104,7 @@ func TestTimestampSkipper(t *testing.T) {
 			name: "packet loss in a stall",
 			packets: join(
 				run(0, 0, 5),
-				[]packet{{carrier: 10 * frame, wall: 54 * frame, skip: 5 * frame}},
+				[]packet{{ticksDurTotal: 10 * frame, wallClockDurTotal: 54 * frame, skipDur: 5 * frame}},
 				burst(11*frame, 54*frame, 44),
 				run(55*frame, 55*frame, 5),
 			),
@@ -135,7 +122,7 @@ func TestTimestampSkipper(t *testing.T) {
 			name: "timestamp reset forward after a pause",
 			packets: join(
 				run(0, 0, 5),
-				[]packet{{carrier: 6*time.Hour + 4*frame, wall: 255 * frame, skip: 5 * time.Second}},
+				[]packet{{ticksDurTotal: 6*time.Hour + 4*frame, wallClockDurTotal: 255 * frame, skipDur: 5 * time.Second}},
 				run(6*time.Hour+5*frame, 256*frame, 5),
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 5000, Resets: 1},
@@ -152,7 +139,7 @@ func TestTimestampSkipper(t *testing.T) {
 			name: "timestamp reset back after a pause",
 			packets: join(
 				run(0, 0, 5),
-				[]packet{{carrier: -time.Hour + 4*frame, wall: 255 * frame, skip: 5 * time.Second}},
+				[]packet{{ticksDurTotal: -time.Hour + 4*frame, wallClockDurTotal: 255 * frame, skipDur: 5 * time.Second}},
 				run(-time.Hour+5*frame, 256*frame, 5),
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 5000, Resets: 1},
@@ -164,11 +151,11 @@ func TestTimestampSkipper(t *testing.T) {
 			packets: join(
 				run(0, 0, 5),
 				[]packet{
-					{carrier: 6 * frame, wall: 6 * frame, skip: frame},
-					{carrier: 5 * frame, wall: 6 * frame},
+					{ticksDurTotal: 6 * frame, wallClockDurTotal: 6 * frame, skipDur: frame},
+					{ticksDurTotal: 5 * frame, wallClockDurTotal: 6 * frame},
 				},
 				run(7*frame, 7*frame, 6),
-				[]packet{{carrier: 513 * frame, wall: 513 * frame, skip: 10*time.Second - frame}},
+				[]packet{{ticksDurTotal: 513 * frame, wallClockDurTotal: 513 * frame, skipDur: 10*time.Second - frame}},
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 2, SkippedMs: 10000},
 		},
@@ -179,8 +166,8 @@ func TestTimestampSkipper(t *testing.T) {
 			packets: join(
 				run(0, 0, 5),
 				[]packet{
-					{carrier: 5 * frame, wall: 256 * frame},
-					{carrier: 256 * frame, wall: 256 * frame, skip: 5 * time.Second},
+					{ticksDurTotal: 5 * frame, wallClockDurTotal: 256 * frame},
+					{ticksDurTotal: 256 * frame, wallClockDurTotal: 256 * frame, skipDur: 5 * time.Second},
 				},
 				run(257*frame, 257*frame, 5),
 			),
@@ -192,8 +179,8 @@ func TestTimestampSkipper(t *testing.T) {
 			packets: join(
 				run(0, 0, 5),
 				[]packet{
-					{carrier: 5 * frame, wall: 105 * frame},
-					{carrier: 256 * frame, wall: 256 * frame, skip: 5 * time.Second},
+					{ticksDurTotal: 5 * frame, wallClockDurTotal: 105 * frame},
+					{ticksDurTotal: 256 * frame, wallClockDurTotal: 256 * frame, skipDur: 5 * time.Second},
 				},
 				run(257*frame, 257*frame, 5),
 			),
@@ -205,61 +192,29 @@ func TestTimestampSkipper(t *testing.T) {
 			packets: join(
 				run(0, 0, 5),
 				[]packet{
-					{carrier: 255 * frame, wall: 205 * frame, skip: 4 * time.Second},
-					{carrier: 256 * frame, wall: 256 * frame, skip: time.Second},
+					{ticksDurTotal: 255 * frame, wallClockDurTotal: 205 * frame, skipDur: 4 * time.Second},
+					{ticksDurTotal: 256 * frame, wallClockDurTotal: 256 * frame, skipDur: time.Second},
 				},
 				run(257*frame, 257*frame, 5),
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 2, SkippedMs: 5000},
 		},
 		{
-			name: "40 ms packets",
-			dur:  2 * frame,
-			packets: join(
-				runOf(2*frame, 0, 0, 5),
-				[]packet{{carrier: 60 * frame, wall: 60 * frame, skip: time.Second}},
-				runOf(2*frame, 62*frame, 62*frame, 5),
-			),
-			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 1000},
-		},
-		{
-			name: "10 ms packets",
-			dur:  frame / 2,
-			packets: join(
-				runOf(frame/2, 0, 0, 10),
-				[]packet{{carrier: 55 * frame, wall: 55 * frame, skip: time.Second}},
-				runOf(frame/2, 55*frame+frame/2, 55*frame+frame/2, 10),
-			),
-			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 1000},
-		},
-		{
 			name:    "timestamp wrap-around",
 			startTS: 0xFFFFFF00,
 			packets: join(
 				run(0, 0, 5),
-				[]packet{{carrier: 8 * frame, wall: 8 * frame, skip: 3 * frame}},
+				[]packet{{ticksDurTotal: 8 * frame, wallClockDurTotal: 8 * frame, skipDur: 3 * frame}},
 				run(9*frame, 9*frame, 5),
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 60},
 		},
 		{
-			name:       "Opus",
-			clockRate:  48000,
-			sampleRate: 48000,
+			name:      "Opus",
+			clockRate: 48000,
 			packets: join(
 				run(0, 0, 5),
-				[]packet{{carrier: 7 * frame, wall: 7 * frame, skip: 2 * frame}},
-				run(8*frame, 8*frame, 5),
-			),
-			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 40},
-		},
-		{
-			name:       "G722",
-			clockRate:  8000,
-			sampleRate: 16000,
-			packets: join(
-				run(0, 0, 5),
-				[]packet{{carrier: 7 * frame, wall: 7 * frame, skip: 2 * frame}},
+				[]packet{{ticksDurTotal: 7 * frame, wallClockDurTotal: 7 * frame, skipDur: 2 * frame}},
 				run(8*frame, 8*frame, 5),
 			),
 			stats: TimestampSkipStatsSnapshot{Skips: 1, SkippedMs: 40},
@@ -268,18 +223,14 @@ func TestTimestampSkipper(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if c.clockRate == 0 {
-				c.clockRate, c.sampleRate = 8000, 8000
+				c.clockRate = 8000
 			}
-			if c.dur == 0 {
-				c.dur = frame
-			}
-			tester := &timestampSkipTester{sampleRate: c.sampleRate, dur: c.dur}
-			tester.audio = &sampleCounter{PCM16Writer: msdk.NopCloser[msdk.PCM16Sample](tester)}
+			tester := &timestampSkipTester{}
 			var (
 				skip  TimestampSkip
 				stats TimestampSkipStats
 			)
-			h := newTimestampSkipper(tester, tester.audio, c.clockRate, &skip, &stats)
+			h := newTimestampSkipper(tester, c.clockRate, &skip, &stats)
 			start := time.Now()
 			now := start
 			h.now = func() time.Time { return now }
@@ -287,31 +238,29 @@ func TestTimestampSkipper(t *testing.T) {
 			hdr := rtp.Header{SequenceNumber: 100}
 			for i, p := range c.packets {
 				hdr.SequenceNumber++
-				hdr.Timestamp = c.startTS + uint32(int64(p.carrier)*int64(c.clockRate)/int64(time.Second))
-				now = start.Add(p.wall)
+				hdr.Timestamp = c.startTS + uint32(int64(p.ticksDurTotal)*int64(c.clockRate)/int64(time.Second))
+				now = start.Add(p.wallClockDurTotal)
 				require.NoError(t, h.HandleRTP(&hdr, nil))
-				require.Equal(t, p.skip, skip.take(), "packet %d", i)
+				require.Equal(t, p.skipDur, skip.take(), "packet %d", i)
 			}
 			require.Equal(t, len(c.packets), tester.packets)
 			got := stats.Load()
 			require.Equal(t, uint64(len(c.packets)), got.ReceivedFrames)
 			// The clock positions are the start of the last packet, so its audio does not count here.
-			sentMs := int64(got.ReceivedMsTotal + got.SkippedMs - got.ReceivedMsLast)
+			sentMs := int64(got.ReceivedFrames-1)*frame.Milliseconds() + int64(got.SkippedMs)
 			require.Equal(t, c.behindRTP.Milliseconds(), got.TicksDurTotal-sentMs, "behind RTP")
 			require.Equal(t, c.behindArrival.Milliseconds(), got.WallClockDurTotal-sentMs, "behind arrival")
-			require.Equal(t, uint64(c.dur.Milliseconds()), got.ReceivedMsLast)
-			got.ReceivedFrames, got.ReceivedMsTotal, got.ReceivedMsLast, got.TicksDurTotal, got.WallClockDurTotal = 0, 0, 0, 0, 0
+			got.ReceivedFrames, got.TicksDurTotal, got.WallClockDurTotal = 0, 0, 0
 			require.Equal(t, c.stats, got)
 		})
 	}
 }
 
 func TestTimestampSkipperClearsSkip(t *testing.T) {
-	tester := &timestampSkipTester{sampleRate: 8000, dur: rtp.DefFrameDur}
-	tester.audio = &sampleCounter{PCM16Writer: msdk.NopCloser[msdk.PCM16Sample](tester)}
+	tester := &timestampSkipTester{}
 
 	var skip TimestampSkip
 	skip.Add(time.Second)
-	newTimestampSkipper(tester, tester.audio, 8000, &skip, nil)
+	newTimestampSkipper(tester, 8000, &skip, nil)
 	require.Zero(t, skip.take())
 }
