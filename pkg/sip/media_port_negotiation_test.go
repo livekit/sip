@@ -186,9 +186,7 @@ func TestMediaPortCodecSet(t *testing.T) {
 	})
 }
 
-func TestMediaPortRejectsDifferentCodecOffer(t *testing.T) {
-	t.Skip("renegotiation is disabled: GenerateAnswer returns the prior answer when one already exists")
-	// TODO: change this test to confirm renegotiation when it's enabled
+func TestMediaPortRenegotiatesDifferentCodecOffer(t *testing.T) {
 	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
 		IP:     newIP("127.0.0.1"),
 		Codecs: testCodecSet(g711.ULawSDPNameOnly, g722.SDPNameOnly),
@@ -196,15 +194,25 @@ func TestMediaPortRejectsDifferentCodecOffer(t *testing.T) {
 
 	sdpA := sdpWithMedia("m=audio 5004 RTP/AVP 0", "a=rtpmap:0 PCMU/8000")
 	sdpB := sdpWithMedia("m=audio 5004 RTP/AVP 9", "a=rtpmap:9 G722/8000")
+	sdpNoCommon := sdpWithMedia("m=audio 5004 RTP/AVP 8", "a=rtpmap:8 PCMA/8000")
 
 	// Offer codec A
 	answer, err := m.GenerateAnswer(sdpA)
 	require.NoError(t, err)
 	require.Equal(t, g711.ULawSDPNameAndRate, answerCodec(t, answer))
 
-	// Attempt to offer only codec B, expect failure
+	// Offer only codec B: renegotiate and answer with B (livekit/sip#766)
 	answer, err = m.GenerateAnswer(sdpB)
+	require.NoError(t, err)
+	require.Equal(t, g722.SDPNameAndRate, answerCodec(t, answer))
+
+	// An offer without any enabled codec is rejected (the 488 path from
+	// livekit/sip#952) and leaves the established session untouched.
+	_, err = m.GenerateAnswer(sdpNoCommon)
 	require.ErrorIs(t, err, sdp.ErrNoCommonMedia)
+	answer, err = m.GetLocalSDP()
+	require.NoError(t, err)
+	require.Equal(t, g722.SDPNameAndRate, answerCodec(t, answer))
 
 	// Offer codec A again, expect success
 	answer, err = m.GenerateAnswer(sdpA)
@@ -215,7 +223,6 @@ func TestMediaPortRejectsDifferentCodecOffer(t *testing.T) {
 // Renegotiation rebuilds the pipeline under the same port and keeps audio flowing,
 // including across a codec change that moves the encoder's sample rate.
 func TestMediaPortRenegotiation(t *testing.T) {
-	t.Skip("renegotiation is disabled: GenerateAnswer returns the prior answer when one already exists")
 	t.Run("repeated", func(t *testing.T) {
 		m1, m2 := newMediaPair(t, nil, nil, "", RoomSampleRate)
 

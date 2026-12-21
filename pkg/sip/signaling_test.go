@@ -849,31 +849,35 @@ func TestReinvite(t *testing.T) {
 		})
 
 		t.Run("incompatible_codec", func(t *testing.T) {
-			// TODO: change this test to confirm renegotiation when it's enabled
 			t.Parallel()
 			call, ic := st.CreateInboundCall(t)
 			serverLocalSDP := call.remoteSDP
 			initialRemote := getMediaPortRemoteAddr(t, ic.media)
 			initialCodec := ic.media.NegotiatedAudio().Info.SDPFullName()
 
-			// TODO: Change to reflect full negotiation once enabled
+			// Re-INVITE offering only the other G.711 codec. The 200 OK must
+			// carry the newly negotiated answer (RFC 3264 §6.1) and the media
+			// pipeline must follow it (livekit/sip#766).
 			updatedRemote := netip.MustParseAddrPort("9.8.7.6:12345")
 			req, _, err := call.Invite(incompatibleCodecOffer(t, updatedRemote, ic.media))
 			require.NoError(t, err)
 			resp := st.TestUA.TransactionRequest(t, req, true)
-			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "incompatible re-INVITE should get 200 OK")
-			require.Equal(t, updatedRemote, getMediaPortRemoteAddr(t, ic.media), "incompatible re-INVITE must still change RTP destination")
-			require.Equal(t, initialCodec, ic.media.NegotiatedAudio().Info.SDPFullName(), "Codec must not be updated")
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "codec-changing re-INVITE should get 200 OK")
+			require.Equal(t, updatedRemote, getMediaPortRemoteAddr(t, ic.media), "re-INVITE must change RTP destination")
+			newCodec := ic.media.NegotiatedAudio().Info.SDPFullName()
+			require.NotEqual(t, initialCodec, newCodec, "codec must be renegotiated")
+			require.NotEqual(t, serverLocalSDP, resp.Body(), "200 OK must not carry the stale answer")
+			require.Contains(t, string(resp.Body()), newCodec, "200 OK must answer with the renegotiated codec")
 
-			// Re-INVITE with original codec
+			// Re-INVITE with the original offer: negotiate back and restore
+			// the original answer.
 			req, _, err = call.Invite(call.localSDP)
 			require.NoError(t, err)
 			resp = st.TestUA.TransactionRequest(t, req, true)
 			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "original offer should still be accepted")
 			require.Equal(t, serverLocalSDP, resp.Body(), "successful re-INVITE should return server local SDP")
 			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, ic.media), "original re-INVITE must restore RTP destination")
-			require.Equal(t, initialCodec, ic.media.NegotiatedAudio().Info.SDPFullName(), "Codec must not be updated")
-
+			require.Equal(t, initialCodec, ic.media.NegotiatedAudio().Info.SDPFullName(), "codec must be restored")
 		})
 	})
 	t.Run("outbound", func(t *testing.T) {
@@ -945,7 +949,6 @@ func TestReinvite(t *testing.T) {
 		})
 
 		t.Run("incompatible_codec", func(t *testing.T) {
-			// TODO: change this test to confirm renegotiation when it's enabled
 			t.Parallel()
 			call, oc, _ := st.CreateOutboundCall(t)
 			serverLocalSDP, err := oc.media.GetLocalSDP()
@@ -953,23 +956,32 @@ func TestReinvite(t *testing.T) {
 			initialCodec := oc.media.NegotiatedAudio().Info.SDPFullName()
 			initialRemote := getMediaPortRemoteAddr(t, oc.media)
 
-			// TODO: Change to reflect full negotiation once enabled
+			// Re-INVITE offering only the other G.711 codec. The 200 OK must
+			// carry the newly negotiated answer (RFC 3264 §6.1) and the media
+			// pipeline must follow it (livekit/sip#766).
 			updatedRemote := netip.MustParseAddrPort("9.8.7.6:12345")
 			req, _, err := call.Invite(incompatibleCodecOffer(t, updatedRemote, oc.media))
 			require.NoError(t, err)
 			resp := st.TestUA.TransactionRequest(t, req, true)
-			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "incompatible re-INVITE should get 200 OK")
-			require.Equal(t, updatedRemote, getMediaPortRemoteAddr(t, oc.media), "incompatible re-INVITE must still change RTP destination")
-			require.Equal(t, initialCodec, oc.media.NegotiatedAudio().Info.SDPFullName(), "Codec must not be updated")
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "codec-changing re-INVITE should get 200 OK")
+			require.Equal(t, updatedRemote, getMediaPortRemoteAddr(t, oc.media), "re-INVITE must change RTP destination")
+			newCodec := oc.media.NegotiatedAudio().Info.SDPFullName()
+			require.NotEqual(t, initialCodec, newCodec, "codec must be renegotiated")
+			require.NotEqual(t, serverLocalSDP, resp.Body(), "200 OK must not carry the stale answer")
+			require.Contains(t, string(resp.Body()), newCodec, "200 OK must answer with the renegotiated codec")
 
-			// Re-INVITE with original codec
+			// Re-INVITE with the original offer: negotiate back and restore
+			// the original codec. The answer is regenerated from the offer, so
+			// compare it semantically: media-sdk derives the o= session-version
+			// differently in the offer/answer and answer-apply paths.
 			req, _, err = call.Invite(call.localSDP)
 			require.NoError(t, err)
 			resp = st.TestUA.TransactionRequest(t, req, true)
 			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "original offer should still be accepted")
-			require.Equal(t, serverLocalSDP, resp.Body(), "successful re-INVITE should return server local SDP")
+			require.Contains(t, string(resp.Body()), initialCodec, "200 OK must answer with the restored codec")
+			require.NotEqual(t, serverLocalSDP, resp.Body(), "outbound answer is regenerated from the re-INVITE offer")
 			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, oc.media), "original re-INVITE must restore RTP destination")
-			require.Equal(t, initialCodec, oc.media.NegotiatedAudio().Info.SDPFullName(), "Codec must not be updated")
+			require.Equal(t, initialCodec, oc.media.NegotiatedAudio().Info.SDPFullName(), "codec must be restored")
 		})
 	})
 }

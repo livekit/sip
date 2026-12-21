@@ -827,11 +827,13 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = p.configure(mc, answerData)
-	if err != nil {
-		return nil, err
-	}
-	return answerData, nil
+	// Reply with the media port's current SDP, read back under the same lock
+	// that applied the offer: it equals answerData when the negotiation
+	// changed (codec/DTMF/crypto rebuilt the pipeline), and stays byte-stable
+	// for address-only changes, where the previously sent answer remains the
+	// correct session description (the answerer's o= line must not churn
+	// across re-INVITEs).
+	return p.configure(mc, answerData)
 }
 
 func (p *mediaPort) ProcessAnswer(answerData []byte) error {
@@ -861,7 +863,7 @@ func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 		return err
 	}
 
-	err = p.configure(mc, localSDPBytes)
+	_, err = p.configure(mc, localSDPBytes)
 	if err != nil {
 		return err
 	}
@@ -918,13 +920,16 @@ func parseAnswerWith(log logger.Logger, mon *stats.CallMonitor, codecs *msdk.Cod
 
 // Building pipeline
 
-func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
+// configure applies a negotiated media config and returns the local SDP the
+// port answers with: the freshly built one when the pipeline was rebuilt, or
+// the previously cached one when nothing that affects the answer changed.
+func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) ([]byte, error) {
 	// Map the durable udpConn + WriteCloserSwitch anchors onto a fresh mediaPortPipeline.
 	// Rebuild from scratch under mu: closePipelineLocked (soft-closes the session via udpConn),
 	// Reopen the port, then Configure a new generation and Swap TX leaves into the anchors.
 
 	if c.Audio.Codec == nil {
-		return SDPError{Err: errors.New("no audio codec selected")}
+		return nil, SDPError{Err: errors.New("no audio codec selected")}
 	}
 
 	p.mu.Lock() // No concurrent rebuilding of the pipeline
@@ -933,13 +938,13 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 	p.offer = nil
 
 	if p.closed.IsBroken() {
-		return errors.New("media is already closed")
+		return nil, errors.New("media is already closed")
 	}
 
 	changeSetSummary := NewChangeSetSummary(p.negotiated, c)
 
 	if changeSetSummary.includes(changeSetLocalAddr) {
-		return errors.New("unexpected local address change")
+		return nil, errors.New("unexpected local address change")
 	}
 
 	audioToPort := p.audioOut.Swap(nil) // either nil or no-op closer
@@ -975,12 +980,6 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 		p.log.Infow("peer requested hold", "direction", c.PeerDirection.String(), "remote", c.Remote.String())
 	}
 	if changeSetSummary.shouldReconfigure() {
-		if changeSetSummary != changeSetNew {
-			// Explicitly disable renegotiation for now
-			// Compatibility to today's behavior: return 200 OK, but don't reconfigure the pipeline
-			return nil
-		}
-
 		p.closePipelineLocked()
 		audioToPort = nil
 		dtmfToPort = nil
@@ -1004,16 +1003,24 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 			p.audioOut.SampleRate(),
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		audioToPort, dtmfToPort = newPipeline.GetConnectors() // These are not propagating Close()
 		p.pipeline = newPipeline
-
-		p.localSDP = localSDP // TODO: Move to end of function when reconfiguring is supported
+		if holdEnabled && hold {
+			// A codec change that arrived together with a hold must not
+			// reconnect the audio path: keep the new pipeline muted.
+			audioToPort = nil
+			dtmfToPort = nil
+		}
+		// The cached answer follows the rebuilt negotiation. Changes that did
+		// not rebuild the pipeline (remote address, direction) keep it
+		// byte-stable: the previously sent answer is still accurate.
+		p.localSDP = localSDP
 	}
 	p.negotiated = c
-	return nil
+	return p.localSDP, nil
 }
 
 func (p *mediaPort) onNewMediaPacket() {
