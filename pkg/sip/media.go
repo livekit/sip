@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -398,6 +399,31 @@ type rtpCountingStats struct {
 	delayedPackets atomic.Uint64
 	delayedSum     atomic.Uint64 // total duration of delayed packets in milliseconds
 	rapidPackets   atomic.Uint64 // Number of packets that arrived in less than half the expected duration
+	expected       atomic.Uint64 // packets expected from each source's sequence numbers (RFC 3550 A.3)
+	reordered      atomic.Uint64 // packets that arrived behind their source's highest sequence number
+	jitterUs       atomic.Uint64 // RFC 3550 interarrival jitter of the audio source heard last, in microseconds
+	jitterMaxUs    atomic.Uint64 // highest jitter of any audio source, in microseconds
+	firstPacket    atomic.Int64  // arrival of the first packet, Unix milliseconds
+	lastPacket     atomic.Int64  // arrival of the latest packet, Unix milliseconds
+}
+
+// lost is the number of packets expected from the sequence numbers that never arrived. Late packets count as
+// received, duplicates can make it negative; it is never below 0.
+func (s *rtpCountingStats) lost() uint64 {
+	exp, got := s.expected.Load(), s.packets.Load()
+	if got >= exp {
+		return 0
+	}
+	return exp - got
+}
+
+// duration is the time between the first and the latest packet.
+func (s *rtpCountingStats) duration() time.Duration {
+	first, last := s.firstPacket.Load(), s.lastPacket.Load()
+	if first == 0 || last < first {
+		return 0
+	}
+	return time.Duration(last-first) * time.Millisecond
 }
 
 func newRTPStreamStats(h rtp.Handler, stats *rtpCountingStats) *rtpStreamStats {
@@ -407,7 +433,20 @@ func newRTPStreamStats(h rtp.Handler, stats *rtpCountingStats) *rtpStreamStats {
 	return &rtpStreamStats{
 		h:     h,
 		stats: stats,
+		now:   time.Now,
+		srcs:  make(map[uint32]*rtpSource),
 	}
+}
+
+// withJitter makes the stream compute the RFC 3550 interarrival jitter of the packets of payload type typ, whose
+// RTP clock runs at clockRate Hz. Other payload types (telephone-event) are left out: their timestamps mark the
+// start of an event, not the sampling instant.
+func (h *rtpStreamStats) withJitter(typ uint8, clockRate int) *rtpStreamStats {
+	if clockRate > 0 {
+		h.jitterType = typ
+		h.clockRate = float64(clockRate)
+	}
+	return h
 }
 
 type rtpStreamStats struct {
@@ -416,6 +455,122 @@ type rtpStreamStats struct {
 	lastPacket atomic.Int64
 	h          rtp.Handler
 	stats      *rtpCountingStats
+	now        func() time.Time
+
+	jitterType uint8
+	clockRate  float64 // 0: no jitter
+
+	mu   sync.Mutex
+	srcs map[uint32]*rtpSource // by SSRC
+}
+
+// maxRTPSources bounds the per-SSRC state a stream keeps; the source heard least recently makes room for a new one.
+const maxRTPSources = 16
+
+// rtpSource is the receive state of one SSRC: its highest sequence number and its jitter estimate.
+type rtpSource struct {
+	seen    bool
+	highSeq uint16
+	jit     rtpJitter
+	heard   time.Time
+}
+
+// sequence adds packet seq and returns how many packets its arrival says the source sent since the highest one
+// seen (RFC 3550 A.3) and whether it arrived behind that highest one. A jump beyond the restart limits starts a new
+// sequence (and jitter estimate) with this packet; a duplicate of the highest packet adds nothing.
+func (s *rtpSource) sequence(seq uint16) (expected uint64, reordered bool) {
+	if !s.seen {
+		s.seen, s.highSeq = true, seq
+		return 1, false
+	}
+	d := Diff16(seq, s.highSeq)
+	switch {
+	case d > maxPositiveSeqDiff || d < maxNegativeSeqDiff:
+		s.highSeq, s.jit = seq, rtpJitter{}
+		return 1, false
+	case d > 0:
+		s.highSeq = seq
+		return uint64(d), false
+	case d < 0:
+		return 0, true
+	}
+	return 0, false
+}
+
+// rtpJitter is the RFC 3550 6.4.1 interarrival jitter estimator of one source, in RTP timestamp units.
+type rtpJitter struct {
+	ok        bool
+	arrival   time.Time
+	timestamp uint32
+	j         float64
+}
+
+// update adds a packet that arrived at t with RTP timestamp ts and returns the jitter in seconds.
+func (j *rtpJitter) update(t time.Time, ts uint32, clockRate float64) float64 {
+	if !j.ok {
+		*j = rtpJitter{ok: true, arrival: t, timestamp: ts}
+		return 0
+	}
+	// D(i,j) = (Rj - Ri) - (Sj - Si), both in timestamp units; the timestamp difference is signed so that a packet
+	// that arrives out of order and the 32-bit wrap are handled.
+	d := t.Sub(j.arrival).Seconds()*clockRate - float64(int32(ts-j.timestamp))
+	if d < 0 {
+		d = -d
+	}
+	j.j += (d - j.j) / 16
+	j.arrival, j.timestamp = t, ts
+	return j.j / clockRate
+}
+
+// source is the state of ssrc, made on its first packet; the caller holds h.mu.
+func (h *rtpStreamStats) source(ssrc uint32, t time.Time) *rtpSource {
+	src := h.srcs[ssrc]
+	if src == nil {
+		if len(h.srcs) >= maxRTPSources {
+			var oldest uint32
+			var at time.Time
+			for id, s := range h.srcs {
+				if at.IsZero() || s.heard.Before(at) {
+					oldest, at = id, s.heard
+				}
+			}
+			delete(h.srcs, oldest)
+		}
+		src = &rtpSource{}
+		h.srcs[ssrc] = src
+	}
+	src.heard = t
+	return src
+}
+
+// countSource updates the per-source sequence and jitter state with the packet and adds the result to the totals.
+// Sources keep their own sequence numbers and timestamps, so interleaved sources are neither loss nor jitter.
+func (h *rtpStreamStats) countSource(t time.Time, hdr *prtp.Header) {
+	audio := h.clockRate != 0 && hdr.PayloadType == h.jitterType
+	h.mu.Lock()
+	src := h.source(hdr.SSRC, t)
+	expected, reordered := src.sequence(hdr.SequenceNumber)
+	var sec float64
+	if audio {
+		sec = src.jit.update(t, hdr.Timestamp, h.clockRate)
+	}
+	h.mu.Unlock()
+
+	h.stats.expected.Add(expected)
+	if reordered {
+		h.stats.reordered.Add(1)
+	}
+	if !audio {
+		return
+	}
+	us := uint64(sec * 1e6)
+	h.stats.jitterUs.Store(us)
+	for {
+		cur := h.stats.jitterMaxUs.Load()
+		if us <= cur || h.stats.jitterMaxUs.CompareAndSwap(cur, us) {
+			break
+		}
+	}
 }
 
 func (h *rtpStreamStats) String() string {
@@ -433,7 +588,11 @@ func (h *rtpStreamStats) HandleRTP(hdr *prtp.Header, payload []byte) error {
 	h.stats.packets.Add(1)
 	h.stats.bytes.Add(uint64(len(payload)))
 
-	now := time.Now().UnixMilli()
+	at := h.now()
+	now := at.UnixMilli()
+	h.stats.firstPacket.CompareAndSwap(0, now)
+	h.stats.lastPacket.Store(now)
+	h.countSource(at, hdr)
 	lastSeq := uint16(h.lastSeq.Swap(uint64(hdr.SequenceNumber)))
 	lastPacket := h.lastPacket.Swap(now)
 	if count > 1 {
