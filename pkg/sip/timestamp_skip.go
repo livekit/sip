@@ -20,15 +20,16 @@ import (
 
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/rtp"
-	"github.com/livekit/protocol/logger"
 )
 
 // A timestamp that goes back by more than this is a reset, less is a late packet.
 // A carrier clock that is ahead of the wall clock by more than this is also a reset.
-const timestampResetDur = 10 * time.Minute
+// The media timeout is 30 seconds, so this must be well below it to have an effect.
+const timestampResetDur = 15 * time.Second
 
-// TimestampSkip is time missing from the inbound SIP audio that the room track has not skipped yet.
-// The timestamp skipper adds to it and the room track writer takes from it.
+// TimestampSkip is time missing from the inbound SIP audio that the outbound audio
+// has not skipped yet. The timestamp skipper adds to it and the outbound writer takes
+// from it.
 type TimestampSkip struct {
 	ns atomic.Int64
 }
@@ -47,90 +48,106 @@ func (s *TimestampSkip) take() time.Duration {
 }
 
 type TimestampSkipStatsSnapshot struct {
-	Skips     uint64 `json:"skips"`
+	// Count of received frames
+	ReceivedFrames uint64 `json:"received_frames"`
+	// Cumulative duration in ms of all the samples received
+	// so far.
+	ReceivedMsTotal uint64 `json:"received_ms_total"`
+	// Duration in ms of the samples in the last packet
+	// received. Useful to calculate how far behind
+	// the ticks or the wallclock are.
+	ReceivedMsLast uint64 `json:"received_ms_last"`
+	// Count of skips.
+	Skips uint64 `json:"skips"`
+	// Total duration skipped in ms
 	SkippedMs uint64 `json:"skipped_ms"`
-	Resets    uint64 `json:"resets"`
-	// How far the track is behind each clock at the last packet. Negative if the track is ahead.
-	BehindCarrierMs int64 `json:"behind_carrier_ms"`
-	BehindWallMs    int64 `json:"behind_wall_ms"`
+	// Count of resets
+	Resets uint64 `json:"resets"`
+	// Total duration of ticks in ms, as of the start of the
+	// current packet.
+	TicksDurTotal int64 `json:"ticks_dur_total_ms"`
+	// Total duration of wall clock in ms, as of the start of
+	// the current packet.
+	WallClockDurTotal int64 `json:"wall_clock_dur_total_ms"`
 }
 
 type TimestampSkipStats struct {
-	Skips           atomic.Uint64
-	SkippedMs       atomic.Uint64
-	Resets          atomic.Uint64
-	BehindCarrierMs atomic.Int64
-	BehindWallMs    atomic.Int64
+	ReceivedFrames    atomic.Uint64
+	ReceivedMsTotal   atomic.Uint64
+	ReceivedMsLast    atomic.Uint64
+	Skips             atomic.Uint64
+	SkippedMs         atomic.Uint64
+	Resets            atomic.Uint64
+	TicksDurTotal     atomic.Int64
+	WallClockDurTotal atomic.Int64
 }
 
 func (s *TimestampSkipStats) Load() TimestampSkipStatsSnapshot {
 	return TimestampSkipStatsSnapshot{
-		Skips:           s.Skips.Load(),
-		SkippedMs:       s.SkippedMs.Load(),
-		Resets:          s.Resets.Load(),
-		BehindCarrierMs: s.BehindCarrierMs.Load(),
-		BehindWallMs:    s.BehindWallMs.Load(),
+		ReceivedFrames:    s.ReceivedFrames.Load(),
+		ReceivedMsTotal:   s.ReceivedMsTotal.Load(),
+		ReceivedMsLast:    s.ReceivedMsLast.Load(),
+		Skips:             s.Skips.Load(),
+		SkippedMs:         s.SkippedMs.Load(),
+		Resets:            s.Resets.Load(),
+		TicksDurTotal:     s.TicksDurTotal.Load(),
+		WallClockDurTotal: s.WallClockDurTotal.Load(),
 	}
 }
 
-// pcmCounter counts the samples written to the wrapped writer.
-type pcmCounter struct {
+// sampleCounter counts the samples written to the wrapped writer.
+// This is needed to know how far ahead or behind the ticks or the
+// wall clock are.
+type sampleCounter struct {
 	msdk.PCM16Writer
 	samples int64
 }
 
-func (c *pcmCounter) WriteSample(sample msdk.PCM16Sample) error {
+func (c *sampleCounter) WriteSample(sample msdk.PCM16Sample) error {
 	c.samples += int64(len(sample))
 	return c.PCM16Writer.WriteSample(sample)
 }
 
 // timestampSkipper finds time that is missing from the inbound audio, such as silence suppression
-// or packet loss, and reports it to skip, so that the room track stays on the real timeline.
+// or packet loss, and reports it to skip, so that the outbound audio stays on the real timeline.
 //
-// It keeps three positions, all from the first packet:
-//   - carrier: by the RTP timestamps
-//   - wall: by the arrival time
-//   - track: the audio decoded so far, plus the skips
-//
-// Before each packet, the track moves forward to min(carrier, wall).
+// It compares three positions, all from the first packet:
+//   - ticksDurTotal: by the RTP timestamps
+//   - wallClockDurTotal: by the arrival time
+//   - sentSamplesDur: the audio decoded so far, plus the skips
 type timestampSkipper struct {
 	next      rtp.HandlerCloser
-	audio     *pcmCounter
+	audio     *sampleCounter
 	clockRate int
 	skip      *TimestampSkip
 	stats     *TimestampSkipStats
-	log       logger.Logger
 	now       func() time.Time
 
-	started  bool
-	start    time.Time
-	lastTS   uint32
-	lastSSRC uint32
-	carrier  time.Duration
-	track    time.Duration
-	lastDur  time.Duration // audio decoded from the previous packet
-	lastLog  time.Time
+	started       bool
+	start         time.Time
+	tsLast        uint32 // RTP timestamp of the previous packet
+	ticksDurTotal time.Duration
+
+	receivedFrames     uint64
+	receivedSamplesDur time.Duration // audio decoded from the packets
+	skippedDur         time.Duration
 }
 
 // newTimestampSkipper wraps the decoder. The audio counter must sit on the decoder's output.
-func newTimestampSkipper(next rtp.HandlerCloser, audio *pcmCounter, rtpClockRate int, skip *TimestampSkip, stats *TimestampSkipStats, log logger.Logger) *timestampSkipper {
+func newTimestampSkipper(next rtp.HandlerCloser, audio *sampleCounter, rtpClockRate int, skip *TimestampSkip, stats *TimestampSkipStats) *timestampSkipper {
 	if stats == nil {
 		stats = &TimestampSkipStats{}
 	}
-	h := &timestampSkipper{
+	// A skip left by the skipper of an earlier pipeline does not apply to this one.
+	skip.take()
+	return &timestampSkipper{
 		next:      next,
 		audio:     audio,
 		clockRate: rtpClockRate,
 		skip:      skip,
 		stats:     stats,
-		log:       log,
 		now:       time.Now,
 	}
-	// newTimestampSkipper is used by media pipeline. If a new media pipeline initializes a new
-	// skipper with an old *TimestampSkip, then we should reset the skip as it does not apply to
-	// the new pipeline.
-	skip.take()
-	return h
 }
 
 func (h *timestampSkipper) Close() {
@@ -150,76 +167,58 @@ func (h *timestampSkipper) HandleRTP(header *rtp.Header, payload []byte) error {
 	if !h.started {
 		h.started = true
 		h.start = now
-		h.lastTS = header.Timestamp
-		h.lastSSRC = header.SSRC
-	}
+	} else {
+		// Number of ticks on the RTP clock from this packet. Converting to int32 from uint32 such that
+		// a late packet (out-of-order) gives a negative step.
+		ticks := int32(header.Timestamp - h.tsLast)
 
-	// RTP timestamps count samples. Converting to int32 from uint32 such that a that
-	// a late packet (out-of-order) gives a negative step.
-	samples := int32(header.Timestamp - h.lastTS)
-	h.lastTS = header.Timestamp
+		// Convert the ticks to a duration in ns.
+		ticksDur := time.Duration(ticks) * time.Second / time.Duration(h.clockRate)
+		// RTP timestamps always mark the start of a packet, without including the
+		// audio that it carries, so this step just brings h.ticksDurTotal to the start of
+		// the current packet, and the audio duration is added to h.receivedSamplesDur below.
+		h.ticksDurTotal += ticksDur
 
-	// Convert the sample count to a duration.
-	step := time.Duration(samples) * time.Second / time.Duration(h.clockRate)
-	// Carrier timestamp always mark the start of a packet, without including the
-	// audio that it carries, so this step just brings h.carrier to the start of
-	// the current packet, and the audio duration is added to h.track below.
-	h.carrier += step
+		// Wall clock duration since the first packet, which should be the same as h.ticksDurTotal
+		// if there is no packet loss or silence suppression.
+		wallClockDurTotal := now.Sub(h.start)
 
-	// The wall clock is the time since the first packet, which should be the same as the
-	// carrier if there is no packet loss or silence suppression.
-	wall := now.Sub(h.start)
-
-	// Carriers can reset their timestamp. We detect this by looking for a new SSRC, a jump
-	// backwards in the carrier timestamp, or a carrier clock that is far ahead of the wall clock,
-	// which a real clock cannot be. If we see one, we reset the carrier to the wall clock, and
-	// count a reset. Resetting makes sure the next packet properly moves forward h.carrier.
-	reset := header.SSRC != h.lastSSRC || step < -timestampResetDur || h.carrier-wall > timestampResetDur
-	h.lastSSRC = header.SSRC
-	if reset {
-		h.carrier = wall
-		h.stats.Resets.Add(1)
-	}
-
-	// By default, we're always moving forward starting from the previous position (h.track), and adding
-	// the length of the current packet (h.lastDur) to it. However, if the carrier or wall clock is ahead
-	// of h.track, it could mean there's been a silence or an other event for which we need to skip time
-	// to catch up. We derive this time to skip by looking at h.carrier and wall. We take the min of the
-	// two such that we don't skip if packets are arriving late. We round this difference to the nearest
-	// frame duration (rtp.DefFrameDur) to ensure we skip whole frames.
-	if n := (min(h.carrier, wall) - h.track).Round(rtp.DefFrameDur); n > 0 {
-		h.skip.Add(n)
-		skips := h.stats.Skips.Add(1)
-		skipped := h.stats.SkippedMs.Add(uint64(n.Milliseconds()))
-
-		// 15 seconds to avoid floodind the logs
-		if now.Sub(h.lastLog) > 15*time.Second {
-			h.lastLog = now
-			h.log.Infow("timestamp skip",
-				"rtpSeq", header.SequenceNumber,
-				"rtpTimestamp", header.Timestamp,
-				"skip", n,
-				"step", step,
-				"carrier", h.carrier,
-				"wall", wall,
-				"track", h.track,
-				"reset", reset,
-				"skips", skips,
-				"skippedMs", skipped, // Used to get averages and figure out outliers between prints
-			)
+		// Carriers can reset their timestamp. We detect this by looking for a jump backwards in
+		// the RTP timestamp, or an RTP position that is far ahead of the arrival time, which a
+		// real clock cannot be. If we see one, we reset h.ticksDurTotal to the wall clock duration, and count
+		// a reset. Resetting makes sure the next packet properly moves forward h.ticksDurTotal.
+		if ticksDur < -timestampResetDur || h.ticksDurTotal-wallClockDurTotal > timestampResetDur {
+			h.ticksDurTotal = wallClockDurTotal
+			h.stats.Resets.Add(1)
 		}
-		h.track += n
-	}
-	h.stats.BehindCarrierMs.Store((h.carrier - h.track).Milliseconds())
-	h.stats.BehindWallMs.Store((wall - h.track).Milliseconds())
 
-	// Above we compare header timestamps; here we compute the actual audio duration.
-	before := h.audio.samples
+		// By default, we're always moving forward starting from the previous position (sentSamplesDur), and
+		// adding the audio length of the current packet to it. However, if h.ticksDurTotal and wallClockDurTotal
+		// are ahead of sentSamplesDur, it could mean there's been a silence or an other event for which we need
+		// to skip time to catch up. We take the min of the two such that we don't skip if packets are
+		// arriving late. We round this difference to the nearest frame duration (rtp.DefFrameDur) to
+		// ensure we skip whole frames.
+		sentSamplesDur := h.receivedSamplesDur + h.skippedDur
+		if skipDur := (min(h.ticksDurTotal, wallClockDurTotal) - sentSamplesDur).Round(rtp.DefFrameDur); skipDur > 0 {
+			h.skip.Add(skipDur)
+			h.skippedDur += skipDur
+			h.stats.Skips.Add(1)
+			h.stats.SkippedMs.Store(uint64(h.skippedDur.Milliseconds()))
+		}
+		h.stats.TicksDurTotal.Store(h.ticksDurTotal.Milliseconds())
+		h.stats.WallClockDurTotal.Store(wallClockDurTotal.Milliseconds())
+	}
+	h.tsLast = header.Timestamp
+
+	// The audio counter sits after the decoder, so the difference between the sample counts
+	// is the audio decoded from this packet.
+	samplesBefore := h.audio.samples
 	err := h.next.HandleRTP(header, payload)
-	// During decoding, pcmCounter above adds the number of samples decoded to h.audio.samples. The
-	// difference between the before and after sample counts is the duration of audio decoded from
-	// this packet, which we add to h.track.
-	h.lastDur = time.Duration(h.audio.samples-before) * time.Second / time.Duration(h.audio.SampleRate())
-	h.track += h.lastDur
+	h.receivedFrames++
+	currentSamplesDur := time.Duration(h.audio.samples-samplesBefore) * time.Second / time.Duration(h.audio.SampleRate())
+	h.receivedSamplesDur += currentSamplesDur
+	h.stats.ReceivedMsLast.Store(uint64(currentSamplesDur.Milliseconds()))
+	h.stats.ReceivedFrames.Store(h.receivedFrames)
+	h.stats.ReceivedMsTotal.Store(uint64(h.receivedSamplesDur.Milliseconds()))
 	return err
 }
