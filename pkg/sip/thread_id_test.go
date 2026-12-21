@@ -161,7 +161,34 @@ func TestCallStateThreadID(t *testing.T) {
 			setRoomThreadID(state, "AT_2")
 			state.SetDispatchThreadID("AT_3")
 			state.Flush()
-			require.Equal(t, []string{"AT_1", "AT_1"}, reportedThreadIDs(h))
+			// A later update must not take the ID that came after the end.
+			state.Update(func(info *livekit.SIPCallInfo) { info.RoomName = "room" })
+			require.Equal(t, []string{"AT_1", "AT_1", "AT_1"}, reportedThreadIDs(h))
+		})
+	}
+
+	// The call can end between the report of the room and the goroutine that
+	// applies it. The update that ends the call must carry the new ID.
+	for name, update := range map[string]func(state *CallState, update func(info *livekit.SIPCallInfo)){
+		"Update": (*CallState).Update,
+		"DeferUpdate": func(state *CallState, update func(info *livekit.SIPCallInfo)) {
+			state.DeferUpdate(update)
+			state.Flush()
+		},
+	} {
+		t.Run("ID reported before the call ended is in the final update: "+name, func(t *testing.T) {
+			state, h := newState()
+			// The room reported the ID, and the goroutine has not applied it.
+			state.roomThreadMu.Lock()
+			state.roomThreadID = "AT_1"
+			state.roomThreadMu.Unlock()
+
+			update(state, func(info *livekit.SIPCallInfo) { info.CallStatus = livekit.SIPCallStatus_SCS_DISCONNECTED })
+			require.Equal(t, []string{"AT_1"}, reportedThreadIDs(h))
+			require.Equal(t, livekit.SIPCallStatus_SCS_DISCONNECTED, h.Last().CallStatus)
+
+			state.applyRoomThreadID()
+			require.Len(t, h.Updates(), 1, "the late goroutine must not send the ID again")
 		})
 	}
 

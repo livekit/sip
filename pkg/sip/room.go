@@ -536,7 +536,10 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 			r.participantLeft(rp)
 		},
 		ParticipantCallback: lksdk.ParticipantCallback{
-			OnAttributesChanged: func(_ map[string]string, p lksdk.Participant) {
+			OnAttributesChanged: func(changed map[string]string, p lksdk.Participant) {
+				if _, ok := changed[livekit.AttrSIPThreadID]; !ok {
+					return
+				}
 				// The thread ID is an attribute of the SIP participant itself.
 				if lp, ok := p.(*lksdk.LocalParticipant); ok {
 					r.reportThreadID(lp)

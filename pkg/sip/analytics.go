@@ -147,6 +147,7 @@ func (s *CallState) DeferUpdate(update func(info *livekit.SIPCallInfo)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dirty = true
+	s.takeRoomThreadLocked()
 	update(s.callInfo)
 }
 
@@ -154,6 +155,7 @@ func (s *CallState) Update(update func(info *livekit.SIPCallInfo)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dirty = true
+	s.takeRoomThreadLocked()
 	update(s.callInfo)
 	s.flushLocked()
 }
@@ -206,12 +208,23 @@ func (s *CallState) SetRoomThreadID(id string) {
 func (s *CallState) applyRoomThreadID() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.takeRoomThreadLocked() {
+		s.flushLocked()
+	}
+}
+
+// takeRoomThreadLocked makes the newest thread ID from the room the thread ID
+// of the call, and reports whether the thread ID changed. The caller must
+// hold s.mu. Update and DeferUpdate call it before they change the call, so
+// the update that ends a call carries an ID that the room reported before the
+// end. An ended call keeps its thread ID.
+func (s *CallState) takeRoomThreadLocked() bool {
 	id := s.roomThread()
-	if id == s.callInfo.ThreadId || callEnded(s.callInfo) {
-		return
+	if id == "" || id == s.callInfo.ThreadId || callEnded(s.callInfo) {
+		return false
 	}
 	s.callInfo.ThreadId = id
-	s.flushLocked()
+	return true
 }
 
 // callEnded reports whether the call reached a final status.
