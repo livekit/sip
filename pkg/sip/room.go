@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -220,8 +221,9 @@ type RoomInterface interface {
 	// audio to the room.
 	GetInboundAudioWriter() (msdk.PCM16Writer, error)
 	// GetInboundDTMFWriter returns a writer that, when written to, writes DTMF
-	// to the room.
-	GetInboundDTMFWriter(rate int) msdk.WriteCloser[string]
+	// to the room. If opts is set, each digit is published with the options it
+	// returns when the digit is written.
+	GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOption) msdk.WriteCloser[string]
 }
 
 type GetRoomFunc func(log logger.Logger, st *RoomStats) RoomInterface
@@ -256,6 +258,11 @@ type Room struct {
 	closed         core.Fuse
 	stats          *RoomStats
 	timestampSkip  *TimestampSkip
+	// onThreadID is RoomConfig.OnThreadID. It is set before the SDK room exists.
+	onThreadID func(threadID string)
+	// threadMu makes reading the thread ID attribute and reporting it one
+	// step, so an older value cannot be reported after a newer one.
+	threadMu sync.Mutex
 }
 
 type ParticipantConfig struct {
@@ -276,7 +283,15 @@ type RoomConfig struct {
 	LogSignalChanges bool
 	// OnRoomAudio, if set, is called once per room track, for its first audio
 	// frame that goes to the SIP side.
-	OnRoomAudio     RoomAudioFunc
+	OnRoomAudio RoomAudioFunc
+	// OnThreadID, if set, is called with the thread ID attribute of the SIP
+	// participant when its attributes change. This includes the join and a
+	// new join after a reconnect. The room server sets the attribute. The
+	// project can also set it in the participant attributes of the request,
+	// and the room cannot tell the two apart. It is not called for an empty
+	// ID. It can be called with the same ID more than once. It runs on the
+	// goroutine that reads the room's signal messages, so it must not block.
+	OnThreadID      func(threadID string)
 	PreferredRegion *livekit.RegionInfo
 	// TimestampSkip, if set, is skipped on the participant track. Must be the one given to the media port.
 	TimestampSkip *TimestampSkip
@@ -293,7 +308,7 @@ func NewRoom(log logger.Logger, st *RoomStats) *Room {
 		outboundAudio: msdk.NewWriteCloserSwitch[msdk.PCM16Sample](RoomSampleRate),
 		outboundDTMF:  msdk.NewWriteCloserSwitch[string](0),
 	}
-	r.inboundDTMF = inboundDTMFWriter{r: r}
+	r.inboundDTMF = inboundDTMFWriter{send: r.SendData}
 
 	var err error
 	r.mix, err = mixer.NewMixer(r.outboundAudio, rtp.DefFrameDur, 1, mixer.WithStats(&st.Mixer), mixer.WithOutputChannel())
@@ -449,7 +464,7 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 	p := r.Participant()
 	r.log = r.log.WithValues("room", room.Name(), "roomID", room.SID(), "participant", p.Identity, "participantID", p.ID)
 	r.log.Infow("SIP participant joined room")
-	room.LocalParticipant.SetAttributes(partConf.Attributes)
+	room.LocalParticipant.SetAttributes(attrsAfterJoin(partConf.Attributes))
 	r.ready.Break()
 	r.subscribe.Store(false) // already false, but keep for visibility
 
@@ -476,9 +491,37 @@ func (r *Room) setParticipantFromRoom() {
 	r.p.Store(&p)
 }
 
+// attrsAfterJoin returns the attributes to send again after the join. The
+// join already carried all of them. The thread ID is left out, because the
+// room server can set its own value at the join, and a second write would
+// replace it.
+func attrsAfterJoin(attrs map[string]string) map[string]string {
+	if _, ok := attrs[livekit.AttrSIPThreadID]; !ok {
+		return attrs
+	}
+	attrs = maps.Clone(attrs)
+	delete(attrs, livekit.AttrSIPThreadID)
+	return attrs
+}
+
+// reportThreadID passes the current thread ID attribute of the local
+// participant to RoomConfig.OnThreadID. A missing or empty attribute is not
+// reported, so the call keeps its last known thread ID.
+func (r *Room) reportThreadID(p *lksdk.LocalParticipant) {
+	if r.onThreadID == nil {
+		return
+	}
+	r.threadMu.Lock()
+	defer r.threadMu.Unlock()
+	if id := p.Attributes()[livekit.AttrSIPThreadID]; id != "" {
+		r.onThreadID(id)
+	}
+}
+
 // newRoomCallback builds the LiveKit room callback for this SIP participant.
 // Separate from Connect so tests can build it without joining a room.
 func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.RoomCallback {
+	r.onThreadID = rconf.OnThreadID
 	// One flag per participant and track name, so a track that is published
 	// again (for example after a reconnect) does not report again.
 	var roomAudio *audioFlags
@@ -498,6 +541,15 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 			r.participantLeft(rp)
 		},
 		ParticipantCallback: lksdk.ParticipantCallback{
+			OnAttributesChanged: func(changed map[string]string, p lksdk.Participant) {
+				if _, ok := changed[livekit.AttrSIPThreadID]; !ok {
+					return
+				}
+				// The thread ID is an attribute of the SIP participant itself.
+				if lp, ok := p.(*lksdk.LocalParticipant); ok {
+					r.reportThreadID(lp)
+				}
+			},
 			OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				log := r.roomLog.WithValues("participant", rp.Identity(), "participantID", rp.SID(), "trackID", pub.SID(), "trackName", pub.Name())
 				if !r.subscribe.Load() {
@@ -904,16 +956,23 @@ func (r *Room) GetInboundAudioWriter() (msdk.PCM16Writer, error) {
 	return r.NewParticipantTrack(RoomSampleRate)
 }
 
-func (r *Room) GetInboundDTMFWriter(rate int) msdk.WriteCloser[string] {
+func (r *Room) GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOption) msdk.WriteCloser[string] {
 	// The room doesn't have a DTMF rate, it just sends individual events.
 	// So adopt any rate that the caller uses.
 	r.inboundDTMF.rate.Store(uint32(rate))
+	if opts != nil {
+		r.inboundDTMF.opts.Store(&opts)
+	} else {
+		r.inboundDTMF.opts.Store(nil)
+	}
 	return &r.inboundDTMF
 }
 
 type inboundDTMFWriter struct {
-	r    *Room
+	// send publishes a digit to the room: Room.SendData, or a test's fake.
+	send func(data lksdk.DataPacket, opts ...lksdk.DataPublishOption) error
 	rate atomic.Uint32
+	opts atomic.Pointer[func() []lksdk.DataPublishOption]
 }
 
 func (w *inboundDTMFWriter) String() string {
@@ -930,16 +989,26 @@ func (w *inboundDTMFWriter) Close() error {
 
 func (w *inboundDTMFWriter) WriteSample(sample string) error {
 	if len(sample) != 1 {
-		return fmt.Errorf("invalid DTMF sample length %d: %v", len(sample), sample)
+		return fmt.Errorf("invalid DTMF sample length %d", len(sample))
 	}
 	code, tones := dtmf.Tone(byte(sample[0]))
 	if len(tones) == 0 {
-		return fmt.Errorf("invalid DTMF sample %v", sample)
+		return errors.New("invalid DTMF sample")
 	}
-	return w.r.SendData(&livekit.SipDTMF{
+	return w.send(&livekit.SipDTMF{
 		Code:  uint32(code),
 		Digit: sample,
-	}, lksdk.WithDataPublishReliable(true))
+	}, w.publishOptions()...)
+}
+
+// publishOptions returns the options for a digit that arrives now: reliable,
+// then the call's own.
+func (w *inboundDTMFWriter) publishOptions() []lksdk.DataPublishOption {
+	opts := []lksdk.DataPublishOption{lksdk.WithDataPublishReliable(true)}
+	if fn := w.opts.Load(); fn != nil {
+		opts = append(opts, (*fn)()...)
+	}
+	return opts
 }
 
 // roomOverrideLogger converts errors to warnings and ignore debug

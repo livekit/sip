@@ -17,19 +17,43 @@ package sip
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 
+	"github.com/livekit/media-sdk/dtmf"
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/sip/pkg/stats"
 	"github.com/livekit/sipgo/sip"
 )
+
+// The parser quotes a malformed a=crypto value in its error. The log of a
+// rejected re-INVITE must not have the key.
+func TestRejectReinviteRedactsKey(t *testing.T) {
+	const key = "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"
+	parseErr := fmt.Errorf("cannot parse crypto key %q: invalid lifetime", "inline:"+key+"|2^x")
+	for name, err := range map[string]error{
+		"sdp error":   SDPError{Err: parseErr},
+		"other error": parseErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged strings.Builder
+			log := logger.LogRLogger(funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{}))
+			(&sipInbound{}).RejectReinvite(log, "failed to update call SDP", err)
+			require.Contains(t, logged.String(), "inline:REDACTED")
+			require.NotContains(t, logged.String(), key)
+		})
+	}
+}
 
 func TestProviderLabel(t *testing.T) {
 	cases := []struct {
@@ -843,6 +867,64 @@ func TestInboundCallStatusCode(t *testing.T) {
 		require.EqualValues(t, res.StatusCode, ended.CallStatusCode.Code, "the recorded status must be the one sent to the caller")
 	})
 
+	// The room can close while the call joins it. Then the publish fails, and the
+	// close reason decides the result: a removal of the room is a normal end, and
+	// any other reason is a failed setup.
+	for _, tc := range []struct {
+		name       string
+		reason     livekit.DisconnectReason
+		wantStatus livekit.SIPCallStatus
+		wantResult stats.TerminationResult
+		wantTerm   string
+	}{
+		{"PublishTrackErrorRoomDeleted", livekit.DisconnectReason_ROOM_DELETED, livekit.SIPCallStatus_SCS_DISCONNECTED, stats.ResultSuccess, "removed"},
+		{"PublishTrackErrorServerShutdown", livekit.DisconnectReason_SERVER_SHUTDOWN, livekit.SIPCallStatus_SCS_ERROR, stats.ResultServerError, "server-shutdown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var errTestPublishFailed = errors.New("test: connection closed")
+
+			initTest(t, newTestRoomConfig(&testRoomConfig{
+				inboundAudioErr:      errTestPublishFailed,
+				closeReasonOnPublish: tc.reason,
+			}))
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			call := newTestCall(st.TestUA, false)
+			req, localSDP, err := call.Invite(nil)
+			require.NoError(t, err)
+			call.SetLocalSDP(localSDP)
+
+			tx, err := st.TestUA.Client.TransactionRequest(req)
+			require.NoError(t, err)
+			defer tx.Terminate()
+
+			res := getFinalResponseOrFail(t, ctx, tx)
+			require.GreaterOrEqual(t, int(res.StatusCode), 400, "the call was never answered")
+
+			require.Eventually(t, func() bool {
+				last := states.Last()
+				return last != nil && last.EndedAtNs != 0
+			}, 5*time.Second, 10*time.Millisecond, "the ended call should be reported")
+
+			ended := states.Last()
+			require.Equal(t, tc.reason, ended.DisconnectReason)
+			require.Equal(t, tc.wantStatus, ended.CallStatus)
+			if tc.wantStatus == livekit.SIPCallStatus_SCS_ERROR {
+				require.Contains(t, ended.Error, errTestPublishFailed.Error(), "a failed setup must report its error")
+			} else {
+				require.Empty(t, ended.Error, "a removed room is not a failure")
+			}
+
+			i := slices.IndexFunc(states.Events(), func(ev SignalingEvent) bool { return ev.Type == EventCallEnded })
+			require.NotEqual(t, -1, i, "the call end must be reported")
+			ev := states.Events()[i]
+			require.Equal(t, string(tc.wantResult), ev.Result)
+			require.Equal(t, tc.wantTerm, ev.Reason)
+		})
+	}
+
 	t.Run("HangupDuringAccept", func(t *testing.T) {
 		initTest(t, nil)
 
@@ -1114,4 +1196,79 @@ func TestInboundByeOverInviteConnection(t *testing.T) {
 		_, ic := st.CreateInboundCall(t)
 		require.False(t, inviteConnOpen(ic))
 	})
+}
+
+func TestInboundCallController(t *testing.T) {
+	st, processed := newServiceTestWithProcessor(t)
+	call, ic := st.CreateInboundCall(t)
+	room, media := lookupCall(t, st, call)
+
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
+	requireCallControllerMedia(t, st, string(call.remoteTag), room, media, processed)
+	requireCallControllerEnded(t, st, string(call.remoteTag), func() {
+		// Wait for the BYE, so the test UA is idle when cleanup closes it.
+		closeAndExpectBye(t, call, ic)
+	})
+}
+
+// A PIN call takes its project from the dispatch that accepts the PIN.
+func TestInboundCallControllerPINProjectID(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	st.Handler.(*TestHandler).DispatchCallFunc = func(_ context.Context, info *CallInfo) CallDispatch {
+		if info.Pin == "" {
+			return CallDispatch{Result: DispatchRequestPin}
+		}
+		identity := "test-participant-" + info.Call.SipCallId
+		return CallDispatch{
+			Result:    DispatchAccept,
+			ProjectID: testCallProjectID,
+			Room: RoomConfig{
+				RoomName:    "test-room",
+				Participant: ParticipantConfig{Identity: identity, Name: identity},
+			},
+		}
+	}
+	call, ic := st.CreateInboundCall(t) // the 200 OK comes before the PIN prompt
+	requireCallControllerProjectID(t, st, string(call.remoteTag), "")
+
+	for _, d := range []byte{'1', '2', '#'} {
+		ic.dtmf <- dtmf.Event{Digit: d}
+	}
+	require.Eventually(t, ic.started.IsBroken, 10*time.Second, 10*time.Millisecond)
+	requireCallControllerProjectID(t, st, string(call.remoteTag), testCallProjectID)
+}
+
+// A ringing call has negotiated its SDP, but is not answered: TelephoneEvents
+// must not report it until the 200 OK.
+func TestInboundCallControllerRinging(t *testing.T) {
+	states := &recordingStateHandler{}
+	st := NewServiceTest(t, &serviceTestConfig{
+		GetRoom:         newTestRoomConfig(&testRoomConfig{ringForever: true}),
+		GetStateHandler: states.GetStateHandler(),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tx := sendInvite(t, st)
+	require.Equal(t, sip.StatusCode(100), getResponseOrFailTimeout(t, ctx, tx).StatusCode)
+	res180 := getResponseOrFailTimeout(t, ctx, tx)
+	require.Equal(t, sip.StatusCode(180), res180.StatusCode)
+	callID, ok := res180.To().Params.Get("tag")
+	require.True(t, ok)
+	// The room is joined after the SDP is negotiated, and the call keeps ringing.
+	require.Eventually(t, func() bool {
+		last := states.Last()
+		return last != nil && last.RoomId != ""
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, st.Manager.UpdateCall(callID, func(c CallController) error {
+		require.NotNil(t, c.(*callControlLocked).c.media().NegotiatedAudio(), "the SDP should be negotiated")
+		enabled, ok := c.TelephoneEvents()
+		require.False(t, ok, "a ringing call is not answered")
+		require.False(t, enabled)
+		return nil
+	}))
+
+	require.NoError(t, tx.Cancel())
+	require.Equal(t, sip.StatusCode(487), getFinalResponseOrFail(t, ctx, tx).StatusCode)
 }

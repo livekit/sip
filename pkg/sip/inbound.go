@@ -473,6 +473,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			cc.RejectAsKeepAlive(statusRequestPending, "Request Pending")
 			return nil
 		}
+		if existing.requireSecure.Load() {
+			if !cm.handler.IsSecure(req) {
+				existing.log().Warnw("rejecting reinvite, secure calls must use TLS", nil, "transport", req.Transport(), "cseq", cc.InviteCSeq())
+				cc.RejectAsKeepAlive(sip.StatusForbidden, "Secure Transport Required")
+				return nil
+			}
+		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
 		if err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
 			cc.RejectReinvite(log, "failed to update inbound call SDP", err)
@@ -493,6 +500,13 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	// TODO(alexfish): Reply with an error if the new sequence number is
 	// strictly less than the existing one.
 	if oc != nil && oc.cc.InviteCSeq() < newCSeq {
+		if oc.sipConf.requireSecure {
+			if !cm.handler.IsSecure(req) {
+				oc.log().Warnw("rejecting reinvite, secure calls must use TLS", nil, "transport", req.Transport(), "cseq", newCSeq)
+				cc.RejectAsKeepAlive(sip.StatusForbidden, "Secure Transport Required")
+				return nil
+			}
+		}
 		localSDP, err := oc.media.GetLocalSDP()
 		if err != nil || len(localSDP) == 0 {
 			oc.log().Warnw("outbound call does not have an SDP", err)
@@ -850,6 +864,8 @@ type inboundCall struct {
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
 	projectID         string
+	requireSecure     atomic.Bool
+	ctl               callController
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -884,6 +900,11 @@ func (cm *callManager) newInboundCall(
 	// we need it created earlier so that the audio mixer is available for pin prompts
 	c.lkRoom = cm.getRoom(c.log(), &c.stats.Room)
 	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.ctl.media = func() MediaPort {
+		c.mmu.Lock()
+		defer c.mmu.Unlock()
+		return c.media
+	}
 	cm.cmu.Lock()
 	cm.byLocalTag[cc.ID()] = c
 	cm.cmu.Unlock()
@@ -986,7 +1007,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	if disp.MediaConfig == nil {
 		disp.MediaConfig = &livekit.SIPMediaConfig{}
 	}
-	mconf, err := newMediaConfig(disp.MediaConfig, c.cm.conf.MediaTimeout)
+	mconf, err := newMediaConfig(disp.MediaConfig, c.cm.conf.MediaTimeout, disp.FeatureFlags)
 	if err != nil {
 		c.log().Errorw("Cannot create media config", err)
 		c.cc.RespondAndDrop(sip.StatusInternalServerError, "")
@@ -996,6 +1017,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	if disp.ProjectID != "" {
 		c.appendLogValues("projectID", disp.ProjectID)
 		c.projectID = disp.ProjectID
+		c.ctl.setProjectID(disp.ProjectID)
 	}
 	if disp.TrunkID != "" {
 		c.appendLogValues("sipTrunk", disp.TrunkID)
@@ -1004,6 +1026,9 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		c.appendLogValues("sipRule", disp.DispatchRuleID)
 	}
 
+	if disp.Result == DispatchAccept {
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
+	}
 	c.state.Update(func(info *livekit.SIPCallInfo) {
 		info.TrunkId = disp.TrunkID
 		info.DispatchRuleId = disp.DispatchRuleID
@@ -1053,6 +1078,26 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		pinPrompt = true
 	}
 
+	if c.cm.handler.RequireSecure(disp.FeatureFlags) {
+		c.appendLogValues("requireSecure", true)
+		c.requireSecure.Store(true)
+		if !c.cm.handler.IsSecure(req) {
+			c.log().Warnw("Rejecting inbound call, secure calls must use TLS", nil, "transport", req.Transport())
+			c.cc.RespondAndDrop(sip.StatusForbidden, "Secure Transport Required")
+			c.closeWithTerm(ctx, stats.ClientError("insecure-transport"))
+			return psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must use TLS")
+		}
+		// Re-INVITEs need no check of their own: once the media port requires
+		// encryption, it rejects any offer without SRTP.
+		if mconf.Encryption != sdp.EncryptionRequire {
+			c.log().Warnw("Rejecting inbound call, secure calls must require media encryption", nil,
+				"mediaEncryption", disp.MediaConfig.GetEncryption().String())
+			c.cc.RespondAndDrop(sip.StatusForbidden, "Secure Media Required")
+			c.closeWithTerm(ctx, stats.ClientError("insecure-media-config"))
+			return psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must require media encryption")
+		}
+	}
+
 	sdpOffer := req.Body()
 	log := c.log()
 	if h := req.ContentLength(); h != nil {
@@ -1071,7 +1116,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	rejectMedia := func(err error) error {
 		sipReason, reasonPhrase := sip.StatusInternalServerError, ""
-		log := log.WithValues("sdp", string(sdpOffer))
+		log := log.WithValues("sdp", redactSDP(sdpOffer))
 		status, term := callDropped, stats.ServerError("media-failed")
 		if errors.Is(err, sdp.ErrNoCommonMedia) {
 			status, term = callMediaFailed, stats.ClientError("no-common-codec")
@@ -1084,9 +1129,9 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 			sipReason, reasonPhrase = sip.StatusNotAcceptableHere, "Invalid SDP"
 		}
 		if sipReason >= 500 {
-			log.Errorw("Cannot start media", err)
+			log.Errorw("Cannot start media", redactErr(err))
 		} else {
-			log.Warnw("Cannot start media", err)
+			log.Warnw("Cannot start media", redactErr(err))
 		}
 		c.cc.RespondAndDrop(sipReason, reasonPhrase)
 		c.close(ctx, EndCall{
@@ -1140,10 +1185,12 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		if !ok {
 			return err // already sent a response. Could be success if user hung up
 		}
+		// The dispatch that accepts the PIN names the thread.
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
 	}
 
 	p := &disp.Room.Participant
-	p.Attributes = HeadersToAttrs(p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
+	p.Attributes = headersToAttrs(c.log(), p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
 	if disp.MaxCallDuration <= 0 || disp.MaxCallDuration > maxCallDuration {
 		disp.MaxCallDuration = maxCallDuration
 	}
@@ -1182,6 +1229,26 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	// Publish our own track.
 	if err := c.publishTrack(disp.EnabledFeatures, disp.FeatureFlags); err != nil {
+		// The room can close while the call joins, for example when the customer
+		// deletes it. Then the publish fails, and the close reason decides the
+		// result, the same as later in the call.
+		select {
+		case <-c.lkRoom.Closed():
+			roomReason := c.lkRoom.ClosedReason()
+			c.log().Infow("Cannot publish track, room closed", "error", err, "roomReason", roomReason)
+			c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
+				info.DisconnectReason = disconnectReasonFromRoomClose(roomReason)
+			})
+			term := terminationFromRoomDisconnect(roomReason)
+			c.closeWithTerm(ctx, term)
+			if term.Result != stats.ResultSuccess {
+				// Only a removal of the room is a normal end. Any other reason is a
+				// failed setup, so the call must be recorded as an error.
+				return fmt.Errorf("publishing track to room failed, room closed (%s): %w", term.Reason, err)
+			}
+			return nil
+		case <-time.After(roomClosedGrace):
+		}
 		c.log().Errorw("Cannot publish track", err)
 		c.closeWithTerm(ctx, stats.ServerError("publish-failed"))
 		return fmt.Errorf("publishing track to room failed: %w", err)
@@ -1216,6 +1283,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	// no ACK and no media ends, and its handler sees the end.
 	c.state.EmitDialog(c.cc.Dialog())
 
+	c.ctl.setAnswered()
 	c.started.Break()
 
 	if !expectingLateAnswer && !conf.Experimental.InboundWaitACK {
@@ -1289,6 +1357,13 @@ func (c *inboundCall) acceptCallAndWaitForMedia(ctx context.Context, disp CallDi
 		if ack == nil {
 			c.log().Errorw("ack not found", nil)
 			return false, nil, fmt.Errorf("ack not found")
+		}
+		if c.requireSecure.Load() {
+			if !c.cm.handler.IsSecure(ack) {
+				c.log().Warnw("Ending inbound call, secure calls must use TLS", nil, "transport", ack.Transport())
+				c.closeWithTerm(ctx, stats.ClientError("insecure-transport"))
+				return false, nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "secure calls must use TLS")
+			}
 		}
 
 		// The offer should now be here.
@@ -1380,11 +1455,11 @@ func (w *pinDTMFWriter) Close() error {
 
 func (w *pinDTMFWriter) WriteSample(sample string) error {
 	if len(sample) != 1 {
-		return fmt.Errorf("invalid DTMF sample length %d: %v", len(sample), sample)
+		return fmt.Errorf("invalid DTMF sample length %d", len(sample))
 	}
 	code, tones := dtmf.Tone(byte(sample[0]))
 	if len(tones) == 0 {
-		return fmt.Errorf("invalid DTMF sample %v", sample)
+		return errors.New("invalid DTMF sample")
 	}
 	ev := dtmf.Event{
 		Code:  byte(code),
@@ -1465,13 +1540,13 @@ func (c *inboundCall) negotiateMedia(sdpOffer []byte) ([]byte, error) {
 	}
 	defer c.mon.StageDurTimer("start-media")()
 
-	c.log().Debugw("SDP offer", "sdp", string(sdpOffer))
+	c.log().Debugw("SDP offer", "sdp", redactSDP(sdpOffer))
 
 	answerData, err := c.media.GenerateAnswer(sdpOffer)
 	if err != nil {
 		return nil, err
 	}
-	c.log().Debugw("SDP answer", "sdp", string(answerData))
+	c.log().Debugw("SDP answer", "sdp", redactSDP(answerData))
 
 	if err = c.updateCallStateAudioLocked(); err != nil {
 		return nil, err
@@ -1492,7 +1567,7 @@ func (c *inboundCall) negotiateMediaForLateAnswer(answerData []byte) error {
 	}
 	defer c.mon.StageDurTimer("process-late-answer")()
 
-	c.log().Debugw("Late SDP answer", "sdp", string(answerData))
+	c.log().Debugw("Late SDP answer", "sdp", redactSDP(answerData))
 	if err := c.media.ProcessAnswer(answerData); err != nil {
 		return err
 	}
@@ -1612,7 +1687,7 @@ func (c *inboundCall) pinPrompt(ctx context.Context, trunkID string) (disp CallD
 				// End of the pin
 				noPin = pin == ""
 
-				c.log().Infow("Checking Pin for SIP call", "pin", pin, "noPin", noPin)
+				c.log().Infow("Checking Pin for SIP call", "noPin", noPin)
 				// from here on the caller waits on us, not on their own input
 				dispStart := time.Now()
 				disp = c.cm.handler.DispatchCall(ctx, &CallInfo{
@@ -1629,6 +1704,7 @@ func (c *inboundCall) pinPrompt(ctx context.Context, trunkID string) (disp CallD
 				if disp.ProjectID != "" {
 					c.appendLogValues("projectID", disp.ProjectID)
 					c.projectID = disp.ProjectID
+					c.ctl.setProjectID(disp.ProjectID)
 				}
 				if disp.TrunkID != "" {
 					c.appendLogValues("sipTrunk", disp.TrunkID)
@@ -1637,15 +1713,23 @@ func (c *inboundCall) pinPrompt(ctx context.Context, trunkID string) (disp CallD
 					c.appendLogValues("sipRule", disp.DispatchRuleID)
 				}
 				if disp.Result == DispatchServiceUnavailable {
-					c.log().Warnw("Rejecting call, dispatch evaluation failed", nil, "pin", pin, "noPin", noPin)
+					c.log().Warnw("Rejecting call, dispatch evaluation failed", nil, "noPin", noPin)
 					c.closeWithTerm(ctx, stats.ServerError("dispatch-error"))
 					return disp, false, psrpc.NewErrorf(psrpc.Unavailable, "dispatch rule evaluation unavailable")
 				}
 				if disp.Result != DispatchAccept || disp.Room.RoomName == "" {
-					c.log().Infow("Rejecting call", "pin", pin, "noPin", noPin)
+					c.log().Infow("Rejecting call", "noPin", noPin)
 					c.playAudio(ctx, c.cm.res.wrongPin)
 					c.closeWithTerm(ctx, stats.ClientError("wrong-pin"))
 					return disp, false, psrpc.NewErrorf(psrpc.PermissionDenied, "wrong pin")
+				}
+				// The call was answered under the first dispatch's flags. If only the
+				// PIN dispatch requires a secure call, the PIN went over media that was
+				// never checked: end the call rather than join the room.
+				if !c.requireSecure.Load() && c.cm.handler.RequireSecure(disp.FeatureFlags) {
+					c.log().Warnw("Ending inbound call, call after PIN must be secure", nil)
+					c.closeWithTerm(ctx, stats.ServerError("secure-after-pin"))
+					return disp, false, psrpc.NewErrorf(psrpc.FailedPrecondition, "call after PIN must be secure")
 				}
 				c.playAudio(ctx, c.cm.res.roomJoin)
 				return disp, true, nil
@@ -1682,6 +1766,7 @@ func (c *inboundCall) EndCall(ctx context.Context, headers map[string]string) er
 	case c.endCall <- EndCall{
 		Status:  CallHangup,
 		Term:    stats.Success("rpc"),
+		Reason:  livekit.DisconnectReason_CLIENT_INITIATED,
 		Headers: headers,
 	}:
 	}
@@ -1706,6 +1791,8 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	if !c.done.CompareAndSwap(false, true) {
 		return
 	}
+	// First, so no UpdateCall changes a call that is ending.
+	c.ctl.close()
 	defer c.mon.StageDurTimer("close")()
 	c.stats.Closed.Store(true)
 	result := Result{
@@ -1769,7 +1856,18 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	// BYE and blocks until the remote side responds to it, or until the BYE
 	// transaction times out if the remote side is unreachable.
 	endedAt := time.Now()
-	c.cc.CloseWithStatus(ctx, result, end.Headers)
+	if end.Reason != livekit.DisconnectReason_UNKNOWN_REASON {
+		c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
+			info.DisconnectReason = end.Reason
+		})
+	}
+	if c.cc.established() && !c.state.AllowBye(ctx) {
+		// The dialog continues on another user agent: end this side only.
+		log.Infow("ending the call without BYE")
+		c.cc.Drop()
+	} else {
+		c.cc.CloseWithStatus(ctx, result, end.Headers)
+	}
 	// Emitted after CloseWithStatus so the status includes the final response it may send.
 	c.state.EmitSignalingEvent(callEndedEvent(endedAt, end.Term, c.cc.lastStatusCode()))
 	c.closeMedia()
@@ -1794,17 +1892,18 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 		}
 
 		state := c.state
-		go func(tid traceid.ID) {
+		go func(tid traceid.ID, requireSecure bool) {
 			ctx := context.WithoutCancel(ctx)
 			ctx, span := Tracer.Start(ctx, "sip.inbound.OnSessionEnd")
 			defer span.End()
 			h.OnSessionEnd(ctx, &CallIdentifier{
-				TraceID:   tid,
-				ProjectID: c.projectID,
-				CallID:    c.call.LkCallId,
-				SipCallID: c.call.SipCallId,
+				TraceID:       tid,
+				ProjectID:     c.projectID,
+				CallID:        c.call.LkCallId,
+				SipCallID:     c.call.SipCallId,
+				RequireSecure: requireSecure,
 			}, state, end.Term.Reason)
-		}(c.tid)
+		}(c.tid, c.requireSecure.Load())
 	}
 
 	c.cancel()
@@ -1942,6 +2041,7 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 	}
 	rconf.OnRoomAudio = c.state.roomAudioSent
 	rconf.TimestampSkip = &c.tsSkip
+	rconf.OnThreadID = c.state.SetRoomThreadID
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}
@@ -1978,7 +2078,7 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 	defer c.mon.StageDurTimer("track-publish")()
 	inboundAudio, err := c.lkRoom.GetInboundAudioWriter()
 	if err != nil {
-		_ = c.lkRoom.Close()
+		// Do not close the room here: that drops its close reason. The caller ends the call.
 		return err
 	}
 
@@ -1988,6 +2088,8 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 	if audioInProcessor := c.cm.handler.GetMediaProcessor(features, featureFlags, string(c.cc.ID()), MediaProcessorOpts{InputSampleRate: RoomSampleRate}); audioInProcessor != nil {
 		inboundAudio = audioInProcessor(inboundAudio)
 	}
+	// Outermost, so the gain applies before any processing.
+	inboundAudio = c.ctl.wrapInboundAudio(inboundAudio)
 	if old := c.media.WriteInboundAudioTo(inboundAudio); old != nil {
 		c.log().Warnw("media port has unexpected inbound audio writer", nil)
 		old.Close()
@@ -1998,7 +2100,7 @@ func (c *inboundCall) publishTrack(features []livekit.SIPFeature, featureFlags m
 			rate = d.Info.RTPClockRate
 		}
 	}
-	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate)); old != nil {
+	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate, c.ctl.inboundDTMFOptions)); old != nil {
 		old.Close() // Can be pinDTMFWriter
 	}
 	return nil
@@ -2515,11 +2617,11 @@ func (c *sipInbound) RejectAsKeepAlive(status sip.StatusCode, reason string) {
 // and log at Error.
 func (c *sipInbound) RejectReinvite(log logger.Logger, msg string, err error) {
 	if e := (SDPError{}); !errors.As(err, &e) {
-		log.Errorw(msg, err)
+		log.Errorw(msg, redactErr(err))
 		c.RejectAsKeepAlive(sip.StatusInternalServerError, "Internal Server Error")
 		return
 	}
-	log.Warnw(msg, err)
+	log.Warnw(msg, redactErr(err))
 	reason := "Invalid SDP"
 	switch {
 	case errors.Is(err, sdp.ErrNoCommonMedia):

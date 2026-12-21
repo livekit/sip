@@ -44,6 +44,7 @@ type CallManager interface {
 	SetHandler(handler Handler)
 	ActiveCalls() ActiveCalls
 	GetCallForwardingInfo(callID string, headers []string) (*CallForwardingInfo, error)
+	UpdateCall(callID string, fn func(CallController) error) error
 	Stop()
 
 	// SIP Handlers

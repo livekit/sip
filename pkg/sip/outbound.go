@@ -65,6 +65,7 @@ type sipOutboundConfig struct {
 	enabledFeatures []livekit.SIPFeature
 	featureFlags    map[string]string
 	mediaConfig     *sipMediaConfig
+	requireSecure   bool
 }
 
 type outboundCall struct {
@@ -93,6 +94,7 @@ type outboundCall struct {
 	lkRoom     RoomInterface
 	lkRoomIn   msdk.PCM16Writer // output to room; OPUS at 48k
 	sipConf    sipOutboundConfig
+	ctl        callController
 }
 
 // TODO(alexfish): Move this into manager.go
@@ -109,6 +111,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 	room.LogSignalChanges = signalLoggingEnabled
 
 	tr := TransportFrom(sipConf.transport)
+	if sipConf.requireSecure {
+		tr = TransportTLS
+	}
 	contact := cm.ContactURI(tr)
 
 	now := time.Now()
@@ -123,6 +128,9 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		projectID: projectID,
 	}
 	call.stats.Update()
+	call.ctl.setProjectID(projectID)
+	// The media port is set before the call is in the map and never replaced.
+	call.ctl.media = func() MediaPort { return call.media }
 	call.cc = cm.newOutbound(log, id, sipConf.uri, sipConf.to, sipConf.from, contact, call.setAttrsToHeaders)
 	log = log.WithValues("jitterBuf", call.jitterBuf, "sipCallID", call.cc.callID)
 	call.setLog(log)
@@ -138,7 +146,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		info.ParticipantAttributes[AttrSIPCallIDFull] = sipCallID
 	})
 	state.EmitSignalingEvent(SignalingEvent{Type: EventCallRequested, Time: now})
-	if sipConf.featureFlags[outboundRouteHeadersFeatureFlag] == "true" {
+	if sipConf.requireSecure || sipConf.featureFlags[outboundRouteHeadersFeatureFlag] == "true" {
 		call.cc.routeHeaders = conf.OutboundRouteHeaders
 	}
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
@@ -394,6 +402,8 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 	done := false
 	c.stopped.Once(func() {
 		done = true
+		// First, so no UpdateCall changes a call that is ending.
+		c.ctl.close()
 		c.stats.Closed.Store(true)
 		log := c.log().WithValues("status", end.Status, "result", string(end.Term.Result), "reason", end.Term.Reason)
 		defer func() {
@@ -469,10 +479,11 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 				ctx, span := Tracer.Start(ctx, "sip.outbound.OnSessionEnd")
 				defer span.End()
 				c.cm.handler.OnSessionEnd(ctx, &CallIdentifier{
-					TraceID:   tid,
-					ProjectID: c.projectID,
-					CallID:    callID,
-					SipCallID: c.cc.SIPCallID(),
+					TraceID:       tid,
+					ProjectID:     c.projectID,
+					CallID:        callID,
+					SipCallID:     c.cc.SIPCallID(),
+					RequireSecure: c.sipConf.requireSecure,
 				}, state, end.Term.Reason)
 			}(c.tid)
 		}
@@ -502,6 +513,7 @@ func (c *outboundCall) connectSIP(ctx context.Context) error {
 		return res.returnErr
 	}
 	c.connectMedia()
+	c.ctl.setAnswered()
 	c.started.Break()
 	c.lkRoom.Subscribe()
 	c.log().Infow("Outbound SIP call established")
@@ -525,6 +537,7 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 	lkNew.Participant.Attributes = attrs
 	lkNew.OnRoomAudio = c.state.roomAudioSent
 	lkNew.TimestampSkip = &c.tsSkip
+	lkNew.OnThreadID = c.state.SetRoomThreadID
 	r := getRoom(c.log(), &c.stats.Room)
 	if err := r.Connect(ctx, c.cm.conf, c.cm.withPreferredRegion(lkNew)); err != nil {
 		_ = r.Close()
@@ -593,7 +606,7 @@ func (c *outboundCall) dialSIP(ctx context.Context) error {
 		// Write initial DTMF to SIP
 		dtmfWriter := c.media.GetOutboundDTMFWriter()
 		if err := dtmfWriter.WriteSample(digits); err != nil {
-			return fmt.Errorf("error writing digits (%s): %w", digits, err)
+			return fmt.Errorf("error writing digits: %w", err)
 		}
 	}
 	c.setStatusWith(CallActive, answered)
@@ -631,6 +644,8 @@ func (c *outboundCall) connectMedia() {
 	if processor := c.cm.handler.GetMediaProcessor(c.sipConf.enabledFeatures, c.sipConf.featureFlags, string(c.cc.ID()), MediaProcessorOpts{InputSampleRate: RoomSampleRate}); processor != nil {
 		c.lkRoomIn = processor(c.lkRoomIn)
 	}
+	// Outermost, so the gain applies before any processing.
+	c.lkRoomIn = c.ctl.wrapInboundAudio(c.lkRoomIn)
 
 	if old := c.media.WriteInboundAudioTo(c.lkRoomIn); old != nil {
 		old.Close()
@@ -647,7 +662,7 @@ func (c *outboundCall) connectMedia() {
 			rate = d.Info.RTPClockRate
 		}
 	}
-	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate)); old != nil {
+	if old := c.media.WriteInboundDTMFTo(c.lkRoom.GetInboundDTMFWriter(rate, c.ctl.inboundDTMFOptions)); old != nil {
 		old.Close()
 		c.log().Warnw("media port has unexpected inbound DTMF writer", nil)
 	}
@@ -751,6 +766,12 @@ func (c *outboundCall) stopSIP(ctx context.Context, t stats.Termination, headers
 	}()
 
 	c.mon.CallTerminate(t)
+	if c.cc.established() && !c.state.AllowBye(ctx) {
+		// The dialog continues on another user agent: end this side only.
+		c.log().Infow("ending the call without BYE")
+		c.cc.Drop()
+		return
+	}
 	c.cc.Close(ctx, headers)
 }
 
@@ -779,7 +800,7 @@ func (c *outboundCall) setStatusWith(v CallStatus, extra map[string]string) {
 }
 
 func (c *outboundCall) setExtraAttrs(hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, cc Signaling, hdrs Headers) {
-	extra := HeadersToAttrs(nil, hdrToAttr, opts, cc, hdrs)
+	extra := headersToAttrs(c.log(), nil, hdrToAttr, opts, cc, hdrs)
 	if c.lkRoom != nil && len(extra) != 0 {
 		room := c.lkRoom.Room()
 		if room != nil {
@@ -819,7 +840,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.mon.SDPSize(len(sdpOfferData), true, false)
-	c.log().Debugw("SDP offer", "sdp", string(sdpOfferData))
+	c.log().Debugw("SDP offer", "sdp", redactSDP(sdpOfferData))
 	joinDur := c.mon.JoinDur()
 
 	c.mon.InviteReq()
@@ -827,7 +848,7 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 	c.sessionDur = c.mon.SessionDur()
 
 	ringing := false
-	sdpResp, err := c.cc.Invite(ctx, c.sipConf.user, c.sipConf.pass, c.sipConf.headers, sdpOfferData, func(code sip.StatusCode, hdrs Headers) {
+	resp, err := c.cc.Invite(ctx, c.sipConf.user, c.sipConf.pass, c.sipConf.headers, sdpOfferData, func(code sip.StatusCode, hdrs Headers) {
 		if code == sip.StatusOK {
 			return // is set separately
 		}
@@ -857,8 +878,18 @@ func (c *outboundCall) sipSignal(ctx context.Context) error {
 		return err
 	}
 	c.sigTs.AcceptTime = time.Now()
+	if c.sipConf.requireSecure && !c.cm.handler.IsSecure(resp) {
+		err := errors.New("secure calls must get their answer over a secure connection")
+		c.log().Warnw("Ending outbound call, insecure signaling", err, "transport", resp.Transport())
+		// ACK so the BYE that closing the call sends ends the dialog.
+		if ackErr := c.cc.AckInviteOK(ctx); ackErr != nil {
+			c.log().Infow("SIP accept failed", "error", ackErr)
+		}
+		return insecureSignalingError{err}
+	}
+	sdpResp := resp.Body()
 	c.mon.SDPSize(len(sdpResp), false, true)
-	c.log().Debugw("SDP answer", "sdp", string(sdpResp))
+	c.log().Debugw("SDP answer", "sdp", redactSDP(sdpResp))
 
 	c.setLog(LoggerWithHeaders(c.log(), c.cc))
 
@@ -1105,7 +1136,7 @@ func (c *sipOutbound) RemoteHeaders() Headers {
 	return c.inviteOk.Headers()
 }
 
-func (c *sipOutbound) Invite(ctx context.Context, user, pass string, headers map[string]string, sdpOffer []byte, setState sipRespFunc) (_ []byte, retErr error) {
+func (c *sipOutbound) Invite(ctx context.Context, user, pass string, headers map[string]string, sdpOffer []byte, setState sipRespFunc) (_ *sip.Response, retErr error) {
 	ctx, span := Tracer.Start(ctx, "sip.outbound.Invite")
 	defer span.End()
 	c.mu.Lock()
@@ -1239,7 +1270,7 @@ authLoop:
 	}
 
 	applyInviteResponse(req, resp)
-	return c.inviteOk.Body(), nil
+	return resp, nil
 }
 
 // applyInviteResponse rewrites the INVITE request in place so ACK/BYE built from

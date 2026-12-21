@@ -224,6 +224,27 @@ const (
 type testRoom struct {
 	room *Room
 	cfg  *testRoomConfig
+
+	mu sync.Mutex
+	// inboundAudio receives what the call publishes as its own track.
+	inboundAudio *audioCapture
+	// inboundDTMFOpts is the opts the call passed to GetInboundDTMFWriter.
+	inboundDTMFOpts func() []lksdk.DataPublishOption
+	// onThreadID is the RoomConfig.OnThreadID the call passed to Connect.
+	onThreadID func(threadID string)
+}
+
+// reportThreadID calls the RoomConfig.OnThreadID of the call, as the room does
+// for a thread ID attribute. It reports whether the call set one.
+func (r *testRoom) reportThreadID(id string) bool {
+	r.mu.Lock()
+	fn := r.onThreadID
+	r.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	fn(id)
+	return true
 }
 
 var _ RoomInterface = (*testRoom)(nil)
@@ -233,6 +254,9 @@ type testRoomConfig struct {
 	// inboundAudioErr, when set, is returned by GetInboundAudioWriter, standing
 	// in for a failure to publish our own track into the room.
 	inboundAudioErr error
+	// closeReasonOnPublish, when set, closes the room with this reason as the
+	// call publishes its track, as when the customer deletes the room during join.
+	closeReasonOnPublish livekit.DisconnectReason
 }
 
 func newTestRoomConfig(cfg *testRoomConfig) GetRoomFunc {
@@ -257,7 +281,7 @@ func newTestRoomWithConfig(log logger.Logger, st *RoomStats, cfg *testRoomConfig
 		outboundDTMF:  msdk.NewWriteCloserSwitch[string](0),
 		subscribe:     atomic.Bool{},
 	}
-	room.inboundDTMF = inboundDTMFWriter{r: room}
+	room.inboundDTMF = inboundDTMFWriter{send: room.SendData}
 
 	// Create mixer
 	var err error
@@ -306,6 +330,9 @@ func newTestRoomWithConfig(log logger.Logger, st *RoomStats, cfg *testRoomConfig
 
 // Connect overrides Room.Connect to skip actual LiveKit connection
 func (r *testRoom) Connect(_ context.Context, conf *config.Config, rconf RoomConfig) error {
+	r.mu.Lock()
+	r.onThreadID = rconf.OnThreadID
+	r.mu.Unlock()
 	// Update participant info from config
 	partConf := rconf.Participant
 	r.room.p.Store(&ParticipantInfo{
@@ -327,6 +354,13 @@ func (r *testRoom) Closed() <-chan struct{} {
 }
 
 func (r *testRoom) ClosedReason() livekit.DisconnectReason {
+	if reason := r.cfg.closeReasonOnPublish; reason != livekit.DisconnectReason_UNKNOWN_REASON {
+		select {
+		case <-r.room.Closed():
+			return reason
+		default:
+		}
+	}
 	return r.room.ClosedReason()
 }
 
@@ -351,14 +385,20 @@ func (r *testRoom) WriteOutboundDTMFTo(w msdk.WriteCloser[string]) msdk.WriteClo
 }
 
 func (r *testRoom) GetInboundAudioWriter() (msdk.PCM16Writer, error) {
+	if r.cfg.closeReasonOnPublish != livekit.DisconnectReason_UNKNOWN_REASON {
+		r.room.stopped.Break()
+	}
 	if err := r.cfg.inboundAudioErr; err != nil {
 		return nil, err
 	}
 	return r.NewParticipantTrack(RoomSampleRate)
 }
 
-func (r *testRoom) GetInboundDTMFWriter(rate int) msdk.WriteCloser[string] {
-	return r.room.GetInboundDTMFWriter(rate)
+func (r *testRoom) GetInboundDTMFWriter(rate int, opts func() []lksdk.DataPublishOption) msdk.WriteCloser[string] {
+	r.mu.Lock()
+	r.inboundDTMFOpts = opts
+	r.mu.Unlock()
+	return r.room.GetInboundDTMFWriter(rate, opts)
 }
 
 // simulateRoomClosed simulates the LiveKit room going away on the server side,
@@ -393,8 +433,26 @@ func (r *testRoom) Participant() ParticipantInfo {
 
 func (r *testRoom) NewParticipantTrack(sampleRate int) (msdk.WriteCloser[msdk.PCM16Sample], error) {
 	// For testing, we need to mock NewParticipantTrack since it requires a real LocalParticipant
-	// which we don't have in our mock lksdk.Room. Return a no-op writer.
-	return msdk.NewFuncWriteCloser(RoomSampleRate, func(msdk.PCM16Sample) error { return nil }), nil
+	// which we don't have in our mock lksdk.Room. Return a writer that only counts samples.
+	w := &audioCapture{rate: sampleRate}
+	r.mu.Lock()
+	r.inboundAudio = w
+	r.mu.Unlock()
+	return w, nil
+}
+
+// getInboundAudio returns the call's own track, once it has published one.
+func (r *testRoom) getInboundAudio() *audioCapture {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inboundAudio
+}
+
+// getInboundDTMFOpts returns the opts the call gave its inbound DTMF writer.
+func (r *testRoom) getInboundDTMFOpts() func() []lksdk.DataPublishOption {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inboundDTMFOpts
 }
 
 func (r *testRoom) NewTrack() *mixer.Input {

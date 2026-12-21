@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
 	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/psrpc"
 	"github.com/stretchr/testify/require"
@@ -15,8 +16,13 @@ import (
 
 type fakeIOClient struct {
 	rpc.IOInfoSIPClient
-	resp *rpc.GetSIPTrunkAuthenticationResponse
-	err  error
+	resp     *rpc.GetSIPTrunkAuthenticationResponse
+	dispatch *rpc.EvaluateSIPDispatchRulesResponse
+	err      error
+}
+
+func (c fakeIOClient) EvaluateSIPDispatchRules(context.Context, *rpc.EvaluateSIPDispatchRulesRequest, ...psrpc.RequestOption) (*rpc.EvaluateSIPDispatchRulesResponse, error) {
+	return c.dispatch, c.err
 }
 
 func (c fakeIOClient) GetSIPTrunkAuthentication(context.Context, *rpc.GetSIPTrunkAuthenticationRequest, ...psrpc.RequestOption) (*rpc.GetSIPTrunkAuthenticationResponse, error) {
@@ -96,4 +102,17 @@ func TestGetAuthCredentials_RejectionErrorBecomesResult(t *testing.T) {
 			require.Equal(t, sip.AuthRejectedAsError, r.Result)
 		})
 	}
+}
+
+// A PIN dispatch carries the feature flags, so that requireSecure applies before
+// the call is answered for the PIN prompt.
+func TestDispatchCallRequestPinFeatureFlags(t *testing.T) {
+	flags := map[string]string{"flag": "true"}
+	client := fakeIOClient{dispatch: &rpc.EvaluateSIPDispatchRulesResponse{
+		Result:       rpc.SIPDispatchResult_REQUEST_PIN,
+		FeatureFlags: flags,
+	}}
+	disp := DispatchCall(context.Background(), client, logger.GetLogger(), &sip.CallInfo{Call: testCall()})
+	require.Equal(t, sip.DispatchRequestPin, disp.Result)
+	require.Equal(t, flags, disp.FeatureFlags)
 }

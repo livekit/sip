@@ -421,6 +421,8 @@ type serviceTest struct {
 	Client  *Client      // Processing outbound calls
 	Handler Handler
 	Service *Service
+	// ProjectID is the project of the outbound calls CreateOutboundCall creates.
+	ProjectID string
 
 	mu      sync.RWMutex
 	Pending map[string]chan<- *sipUARequest
@@ -431,6 +433,11 @@ type serviceTestConfig struct {
 	// GetStateHandler overrides where CallState flushes go. Defaults to the
 	// no-op RPC handler.
 	GetStateHandler GetStateHandler
+	// MediaProcessor is the handler's processor for the caller's audio.
+	MediaProcessor msdk.PCM16Processor
+	// ProjectID is the project of inbound calls the handler dispatches by
+	// default, and of outbound calls CreateOutboundCall creates.
+	ProjectID string
 }
 
 // NewServiceTest builds a test harness that fakes a remote SIP peer and liveKit
@@ -506,7 +513,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		WithGetRoom(options.GetRoom),
 	)
 
-	handler := &TestHandler{}
+	handler := &TestHandler{MediaProcessor: options.MediaProcessor, ProjectID: options.ProjectID}
 
 	err = srv.Start(nil, sconf, nil, manager)
 	require.NoError(t, err)
@@ -537,6 +544,7 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		Service: service,
 		Pending: make(map[string]chan<- *sipUARequest),
 	}
+	s.ProjectID = options.ProjectID
 	sink := s.TestUA.RegisterSink("", "INVITE")
 	t.Cleanup(func() {
 		s.TestUA.UnregisterSink("", "INVITE")
@@ -645,6 +653,7 @@ func (st *serviceTest) CreateOutboundCall(t *testing.T, opts ...createCallTestOp
 
 	call := newTestCall(st.TestUA, true)
 	req := call.CreateSipParticipantRequest()
+	req.ProjectId = st.ProjectID
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -2130,11 +2139,12 @@ func TestCancel(t *testing.T) {
 	})
 }
 
-// audioCapture is a msdk.PCM16Writer that counts the non-silent samples
-// written to it.
+// audioCapture is a msdk.PCM16Writer that counts the samples written to it,
+// and how many of them are non-silent.
 type audioCapture struct {
 	rate       int
 	numSamples atomic.Int64
+	total      atomic.Int64
 }
 
 func (w *audioCapture) String() string { return "audioCapture" }
@@ -2149,6 +2159,7 @@ func (w *audioCapture) WriteSample(sample msdk.PCM16Sample) error {
 		}
 	}
 	w.numSamples.Add(n)
+	w.total.Add(int64(len(sample)))
 	return nil
 }
 
@@ -2156,3 +2167,6 @@ func (w *audioCapture) Close() error { return nil }
 
 // toneSamples reports how many non-silent samples have been written so far.
 func (w *audioCapture) toneSamples() int64 { return w.numSamples.Load() }
+
+// totalSamples reports how many samples have been written so far, silent or not.
+func (w *audioCapture) totalSamples() int64 { return w.total.Load() }

@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -107,8 +108,14 @@ type TestHandler struct {
 	DispatchCallFunc       func(ctx context.Context, info *CallInfo) CallDispatch
 	OnInboundInfoFunc      func(log logger.Logger, call *rpc.SIPCall, headers Headers)
 	OnSessionEndFunc       func(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string)
+	RequireSecureFunc      func(featureFlags map[string]string) bool
+	IsSecureFunc           func(msg sip.Message) bool
 	// FeatureFlags are returned by the default DispatchCall.
 	FeatureFlags map[string]string
+	// MediaProcessor is returned by GetMediaProcessor.
+	MediaProcessor msdk.PCM16Processor
+	// ProjectID is returned by the default DispatchCall.
+	ProjectID string
 }
 
 func (h TestHandler) GetAuthCredentials(ctx context.Context, call *rpc.SIPCall) (AuthInfo, error) {
@@ -124,7 +131,8 @@ func (h TestHandler) DispatchCall(ctx context.Context, info *CallInfo) CallDispa
 	}
 	identity := fmt.Sprintf("test-participant-%s", info.Call.SipCallId)
 	return CallDispatch{
-		Result: DispatchAccept,
+		Result:    DispatchAccept,
+		ProjectID: h.ProjectID,
 		Room: RoomConfig{
 			RoomName: "test-room",
 			Participant: ParticipantConfig{
@@ -138,7 +146,7 @@ func (h TestHandler) DispatchCall(ctx context.Context, info *CallInfo) CallDispa
 }
 
 func (h TestHandler) GetMediaProcessor(_ []livekit.SIPFeature, _ map[string]string, _ string, _ MediaProcessorOpts) msdk.PCM16Processor {
-	return nil
+	return h.MediaProcessor
 }
 
 func (h TestHandler) RegisterTransferSIPParticipantTopic(sipCallId string) error {
@@ -154,6 +162,20 @@ func (h TestHandler) OnInboundInfo(log logger.Logger, call *rpc.SIPCall, headers
 	if h.OnInboundInfoFunc != nil {
 		h.OnInboundInfoFunc(log, call, headers)
 	}
+}
+
+func (h TestHandler) IsSecure(msg sip.Message) bool {
+	if h.IsSecureFunc != nil {
+		return h.IsSecureFunc(msg)
+	}
+	return strings.EqualFold(msg.Transport(), string(TransportTLS))
+}
+
+func (h TestHandler) RequireSecure(featureFlags map[string]string) bool {
+	if h.RequireSecureFunc != nil {
+		return h.RequireSecureFunc(featureFlags)
+	}
+	return false
 }
 
 func (h TestHandler) OnSessionEnd(ctx context.Context, callIdentifier *CallIdentifier, state *CallState, reason string) {
