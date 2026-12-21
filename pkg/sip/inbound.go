@@ -1025,6 +1025,9 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		c.appendLogValues("sipRule", disp.DispatchRuleID)
 	}
 
+	if disp.Result == DispatchAccept {
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
+	}
 	c.state.Update(func(info *livekit.SIPCallInfo) {
 		info.TrunkId = disp.TrunkID
 		info.DispatchRuleId = disp.DispatchRuleID
@@ -1181,10 +1184,12 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		if !ok {
 			return err // already sent a response. Could be success if user hung up
 		}
+		// The dispatch that accepts the PIN names the thread.
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
 	}
 
 	p := &disp.Room.Participant
-	p.Attributes = HeadersToAttrs(p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
+	p.Attributes = headersToAttrs(c.log(), p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
 	if disp.MaxCallDuration <= 0 || disp.MaxCallDuration > maxCallDuration {
 		disp.MaxCallDuration = maxCallDuration
 	}
@@ -2033,6 +2038,7 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 		partConf.Attributes = make(map[string]string)
 	}
 	rconf.OnRoomAudio = c.state.roomAudioSent
+	rconf.OnThreadID = c.state.SetRoomThreadID
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}
