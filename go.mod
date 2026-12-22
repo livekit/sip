@@ -13,7 +13,7 @@ require (
 	github.com/livekit/protocol v1.56.0
 	github.com/livekit/psrpc v0.8.2
 	github.com/livekit/server-sdk-go/v2 v2.20.2-0.20261207180510-6c5eab210086
-	github.com/livekit/sipgo v0.13.2-0.20261130202249-fbb00785cd7b
+	github.com/livekit/sipgo v0.13.2-0.20261218190229-695dae6e9304
 	github.com/mjibson/go-dsp v0.0.0-20180508042940-11479a337f12
 	github.com/ory/dockertest/v3 v3.12.0
 	github.com/pion/rtp v1.10.6
@@ -144,5 +144,3 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261012220534-4341edf3f941 // indirect
 	google.golang.org/grpc v1.85.0
 )
-
-replace github.com/livekit/sipgo => ../sipgo-claude
