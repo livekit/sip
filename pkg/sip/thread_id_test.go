@@ -146,7 +146,7 @@ func TestCallStateThreadID(t *testing.T) {
 		setRoomThreadID(state, "AT_1")
 		setRoomThreadID(state, "")
 		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(h))
-		require.Equal(t, "AT_1", state.Info().ThreadId)
+		require.Equal(t, "AT_1", state.CloneInfo().ThreadId)
 	})
 
 	for name, end := range map[string]func(info *livekit.SIPCallInfo){
@@ -310,7 +310,7 @@ func TestRoomThreadID(t *testing.T) {
 		f.join(localInfo("PA_sip_1", 1, "AT_1"))
 		f.sdk.OnParticipantUpdate([]*livekit.ParticipantInfo{localInfo("PA_sip_1", 2, "")})
 		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(f.handler))
-		require.Equal(t, "AT_1", f.state.Info().ThreadId)
+		require.Equal(t, "AT_1", f.state.CloneInfo().ThreadId)
 	})
 
 	t.Run("attribute of another participant is ignored", func(t *testing.T) {
@@ -377,7 +377,7 @@ func TestRoomThreadID(t *testing.T) {
 		f.join(localInfo("PA_sip_1", 1, "AT_1"))
 		f.reconnect(localInfo("PA_sip_2", 1, ""))
 		require.Equal(t, []string{"AT_1"}, reportedThreadIDs(f.handler))
-		require.Equal(t, "AT_1", f.state.Info().ThreadId)
+		require.Equal(t, "AT_1", f.state.CloneInfo().ThreadId)
 	})
 }
 
