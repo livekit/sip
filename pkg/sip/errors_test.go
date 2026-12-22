@@ -16,6 +16,7 @@ import (
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
 	"github.com/livekit/sipgo/transaction"
+	"github.com/livekit/sipgo/transport"
 
 	"github.com/livekit/sip/pkg/stats"
 )
@@ -95,6 +96,9 @@ func TestClassifyInviteError(t *testing.T) {
 		{"DNS no such host", &net.DNSError{Err: "no such host", Name: "voip.example.com", IsNotFound: true}, callDropped, stats.ClientError("dns-resolution"), livekit.DisconnectReason_SIP_TRUNK_FAILURE, true},
 		{"AddrError missing port", &net.AddrError{Err: "missing port", Addr: "voip.example.com"}, callDropped, stats.ClientError("address-error"), livekit.DisconnectReason_SIP_TRUNK_FAILURE, true},
 		{"OpError dial refused", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, callDropped, stats.ServerError("network-error"), livekit.DisconnectReason_SIP_TRUNK_FAILURE, true},
+
+		// Request filter
+		{"Destination refused", fmt.Errorf("%w: %w", transport.ErrDestinationRefused, errPrivateDestination), callRejected, stats.ClientError("destination-refused"), livekit.DisconnectReason_SIP_TRUNK_FAILURE, true},
 
 		// Unknown — conservative default
 		{"Unknown error", errors.New("something broke"), callDropped, stats.ServerError("invite-failed"), livekit.DisconnectReason_UNKNOWN_REASON, true},
