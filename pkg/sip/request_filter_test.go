@@ -1,7 +1,7 @@
 package sip
 
 import (
-	"net/netip"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,7 +36,7 @@ func TestPrivateIPFilter(t *testing.T) {
 		{"255.255.255.255", false},
 	} {
 		t.Run(tc.addr, func(t *testing.T) {
-			err := PrivateIPFilter(nil, "udp", netip.AddrPortFrom(netip.MustParseAddr(tc.addr), 5060))
+			err := PrivateIPFilter(nil, "udp", transport.Addr{IP: net.ParseIP(tc.addr), Port: 5060})
 			if tc.allowed {
 				require.NoError(t, err)
 			} else {
@@ -44,6 +44,10 @@ func TestPrivateIPFilter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrivateIPFilterInvalidIP(t *testing.T) {
+	require.ErrorIs(t, PrivateIPFilter(nil, "udp", transport.Addr{Port: 5060}), errPrivateDestination)
 }
 
 func TestPrivateIPFilterRefusesRequest(t *testing.T) {

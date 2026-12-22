@@ -5,6 +5,7 @@ import (
 	"net/netip"
 
 	"github.com/livekit/sipgo/sip"
+	"github.com/livekit/sipgo/transport"
 )
 
 var errPrivateDestination = errors.New("destination is not a public address")
@@ -16,8 +17,9 @@ var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 // PrivateIPFilter refuses requests to anything but a public unicast address:
 // loopback, private, link-local, shared (CGNAT), multicast and unspecified
 // addresses are refused.
-func PrivateIPFilter(_ *sip.Request, _ string, raddr netip.AddrPort) error {
-	if !isPublicAddr(raddr.Addr()) {
+func PrivateIPFilter(_ *sip.Request, _ string, raddr transport.Addr) error {
+	addr, _ := netip.AddrFromSlice(raddr.IP)
+	if !isPublicAddr(addr) {
 		return errPrivateDestination
 	}
 	return nil

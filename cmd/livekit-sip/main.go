@@ -113,9 +113,11 @@ func runService(ctx context.Context, c *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	sipsrv, err := sip.NewService(conf, mon, log, manager,
-		sip.WithUserAgentOptions(sipgo.WithUserAgentRequestFilter(sip.PrivateIPFilter)),
-	)
+	var opts []sip.ServerOption
+	if !conf.AllowPrivateDestinations {
+		opts = append(opts, sip.WithUserAgentOptions(sipgo.WithUserAgentRequestFilter(sip.PrivateIPFilter)))
+	}
+	sipsrv, err := sip.NewService(conf, mon, log, manager, opts...)
 	if err != nil {
 		return err
 	}
