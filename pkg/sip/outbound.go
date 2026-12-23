@@ -392,6 +392,17 @@ func (c *outboundCall) EndCall(ctx context.Context, headers map[string]string) e
 	return nil
 }
 
+// SendInfo implements CallInterface.
+func (c *outboundCall) SendInfo(ctx context.Context, opts SendInfoOptions) (*sip.Response, error) {
+	return c.cc.sendInfo(ctx, opts)
+}
+
+// handleInfo answers an in-dialog INFO from the peer and forwards it to the
+// room. The room is always set before the INVITE goes out.
+func (c *outboundCall) handleInfo(req *sip.Request, tx sip.ServerTransaction) {
+	handleInboundInfo(c.log(), c.lkRoom, req, tx)
+}
+
 func (c *outboundCall) printStats() {
 	c.stats.Log(c.log(), c.callStart)
 }
@@ -1605,6 +1616,33 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 	}
 
 	return waitReferResult(ctx, c.log, callDone, c.referDone)
+}
+
+// sendInfo sends an in-dialog INFO on the established call and waits for the
+// peer's final response, which it returns for any status.
+func (c *sipOutbound) sendInfo(ctx context.Context, opts SendInfoOptions) (*sip.Response, error) {
+	c.mu.Lock()
+
+	if c.invite == nil || c.inviteOk == nil {
+		c.mu.Unlock()
+		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "can't send INFO on non established call") // call wasn't established
+	}
+
+	if c.closing.IsBroken() {
+		c.mu.Unlock()
+		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "can't send INFO on hung up call")
+	}
+
+	headers := opts.Headers
+	if c.getHeaders != nil {
+		headers = c.getHeaders(headers)
+	}
+
+	req := NewInfoRequest(c.invite, c.inviteOk, c.contact, opts.ContentType, opts.Body, headers)
+	c.setCSeq(req)
+	c.mu.Unlock()
+
+	return sendInfo(ctx, c, req, c.closing.Watch())
 }
 
 func (c *sipOutbound) handleNotify(req *sip.Request, tx sip.ServerTransaction) error {

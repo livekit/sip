@@ -26,6 +26,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	"github.com/livekit/psrpc"
+	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/livekit/sip/pkg/stats"
 	"github.com/livekit/sipgo/sip"
 
@@ -307,8 +308,14 @@ func byeSucceeded(res *sip.Response, err error) bool {
 	return err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300
 }
 
-func NewReferRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader, referToUrl string, headers map[string]string) *sip.Request {
-	req := sip.NewRequest(sip.REFER, inviteRequest.Recipient)
+// newDialogRequest builds an in-dialog request for method on the dialog
+// established by invite/inviteOk: the dialog identifiers (Via with a fresh
+// branch, Route or the reversed Record-Route set, From, To, Call-ID) are
+// copied, CSeq is bumped to method, contact is appended and the INVITE's
+// transport addressing is kept. Callers finish the request: the dialog CSeq
+// counter (setCSeq), inbound src/dst swap, method-specific headers and body.
+func newDialogRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader, method sip.RequestMethod) *sip.Request {
+	req := sip.NewRequest(method, inviteRequest.Recipient)
 
 	req.SipVersion = inviteRequest.SipVersion
 	sip.CopyHeaders("Via", inviteRequest, req)
@@ -356,22 +363,71 @@ func NewReferRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, c
 
 	cseq := req.CSeq()
 	cseq.SeqNo = cseq.SeqNo + 1
-	cseq.MethodName = sip.REFER
+	cseq.MethodName = method
+
+	req.SetTransport(inviteRequest.Transport())
+	req.SetSource(inviteRequest.Source())
+	req.SetDestination(inviteRequest.Destination())
+
+	return req
+}
+
+func NewReferRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader, referToUrl string, headers map[string]string) *sip.Request {
+	req := newDialogRequest(inviteRequest, inviteResponse, contactHeader, sip.REFER)
 
 	// Set Refer-To header
 	referTo := sip.NewHeader("Refer-To", referToUrl)
 	req.AppendHeader(referTo)
 	req.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, REFER, MESSAGE, OPTIONS, INFO, SUBSCRIBE"))
 
-	req.SetTransport(inviteRequest.Transport())
-	req.SetSource(inviteRequest.Source())
-	req.SetDestination(inviteRequest.Destination())
-
 	for k, v := range headers {
 		req.AppendHeader(sip.NewHeader(k, v))
 	}
 
 	req.SetBody(nil)
+
+	return req
+}
+
+// maxInfoBodySize caps the INFO body in both directions: an outbound body
+// larger than this is rejected by the RPC, an inbound one with 413. RFC 2976
+// puts no limit on the body, but INFO is hop-by-hop signaling, not a data
+// channel; 64 KiB leaves ample room for any realistic INFO package.
+const maxInfoBodySize = 64 << 10
+
+// infoReservedHeaders are the headers the service builds itself for an
+// in-dialog request. They are rejected in lk.sip.SendInfo and filtered out of
+// an inbound INFO before it reaches the room.
+var infoReservedHeaders = map[string]struct{}{
+	"via":            {},
+	"route":          {},
+	"record-route":   {},
+	"from":           {},
+	"to":             {},
+	"call-id":        {},
+	"cseq":           {},
+	"contact":        {},
+	"max-forwards":   {},
+	"content-type":   {},
+	"content-length": {},
+}
+
+// NewInfoRequest builds an in-dialog INFO (RFC 2976) carrying body as
+// contentType. headers must not contain any of infoReservedHeaders; the caller
+// finishes the request with setCSeq and, inbound, swapSrcDst.
+func NewInfoRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader, contentType string, body []byte, headers map[string]string) *sip.Request {
+	req := newDialogRequest(inviteRequest, inviteResponse, contactHeader, sip.INFO)
+
+	if contentType != "" {
+		typ := sip.ContentTypeHeader(contentType)
+		req.AppendHeader(&typ)
+	}
+
+	for k, v := range headers {
+		req.AppendHeader(sip.NewHeader(k, v))
+	}
+
+	req.SetBody(body)
 
 	return req
 }
@@ -400,6 +456,71 @@ func sendRefer(ctx context.Context, c Signaling, req *sip.Request, stop <-chan s
 			Code:   livekit.SIPStatusCode(resp.StatusCode),
 			Status: resp.Reason,
 		}
+	}
+}
+
+// sendInfo sends an in-dialog INFO and waits for its final response. INFO is
+// a non-INVITE transaction: the final response ends it, no ACK is sent. Any
+// final status is returned in the response — whether the peer accepted the
+// INFO is for the caller to report — so unlike sendRefer a non-2xx is not an
+// error here. It fails only when the INFO could not be sent or got no final
+// response.
+func sendInfo(ctx context.Context, c Signaling, req *sip.Request, stop <-chan struct{}) (*sip.Response, error) {
+	ctx, span := Tracer.Start(ctx, "sip.sendInfo")
+	defer span.End()
+	tx, err := c.Transaction(req)
+	if err != nil {
+		return nil, maskDestinationError(err)
+	}
+	defer tx.Terminate()
+
+	resp, _, err := sipResponse(ctx, tx, stop, nil)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// handleInboundInfo answers an in-dialog INFO and forwards it to the room as
+// a livekit.SipInfo data packet. The 200 never waits on the room publish:
+// INFO is hop-by-hop signaling (RFC 2976) and the peer only needs to know it
+// arrived. A body over maxInfoBodySize is rejected with 413 and not forwarded.
+// Dialog and content headers stay out of the packet; the rest is passed
+// through as-is.
+func handleInboundInfo(log logger.Logger, room RoomInterface, req *sip.Request, tx sip.ServerTransaction) {
+	body := req.Body()
+	if len(body) > maxInfoBodySize {
+		log.Infow("INFO body too large, rejecting", "size", len(body), "limit", maxInfoBodySize)
+		_ = tx.Respond(newResponse(req, sip.StatusRequestEntityTooLarge, "", nil))
+		return
+	}
+	_ = tx.Respond(newResponse(req, sip.StatusOK, "", nil))
+
+	contentType := ""
+	if h := req.ContentType(); h != nil {
+		contentType = string(*h)
+	}
+	var headers map[string]string
+	for _, h := range req.Headers() {
+		if _, ok := infoReservedHeaders[strings.ToLower(h.Name())]; ok {
+			continue
+		}
+		if headers == nil {
+			headers = make(map[string]string)
+		}
+		headers[h.Name()] = h.Value()
+	}
+
+	log.Infow("INFO", "contentType", contentType, "bodySize", len(body))
+	if room == nil {
+		return
+	}
+	if err := room.SendData(&livekit.SipInfo{
+		ContentType: contentType,
+		Body:        body,
+		Headers:     headers,
+	}, lksdk.WithDataPublishReliable(true)); err != nil {
+		log.Infow("cannot forward INFO to the room", "error", err)
 	}
 }
 
