@@ -36,6 +36,7 @@ import (
 
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/dtmf"
+	"github.com/livekit/media-sdk/mixer"
 	"github.com/livekit/media-sdk/res"
 	"github.com/livekit/media-sdk/rtp"
 	"github.com/livekit/media-sdk/sdp"
@@ -60,6 +61,10 @@ const (
 	// audioBridgeMaxDelay delays sending audio for certain time, unless RTP packet is received.
 	// This is done because of audio cutoff at the beginning of calls observed in the wild.
 	audioBridgeMaxDelay = 1 * time.Second
+
+	// holdTransferRecheck is how often a call on hold that is past its deadline
+	// checks if a transfer that keeps it up has failed.
+	holdTransferRecheck = 500 * time.Millisecond
 
 	inviteOkRetryInterval      = 250 * time.Millisecond // 1/2 of T1 for faster recovery
 	inviteOkRetryIntervalMax   = 3 * time.Second
@@ -858,7 +863,8 @@ type inboundCall struct {
 	joinDur           func() time.Duration
 	done              atomic.Bool
 	started           core.Fuse
-	lateAnswerPending atomic.Bool // later offer generated, answer pending
+	lateAnswerPending atomic.Bool  // later offer generated, answer pending
+	transfers         atomic.Int32 // transfers that are in progress or succeeded
 	stats             Stats
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
@@ -1256,11 +1262,19 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	c.lkRoom.Subscribe()
 	tsub()
 
+	var holdDeadline time.Time // zero if there is no hold audio to play
 	if !pinPrompt {
 		c.log().Infow("Waiting for track subscription(s)")
 		// For dispatches without pin, we first wait for LK participant to become available,
 		// and also for at least one track subscription. In the meantime we keep ringing.
-		if ok, err := c.waitSubscribe(ctx, disp.RingingTimeout, timeoutStatus); !ok {
+		// With hold audio, we ring only for a part of that time, and wait for the rest on an answered call.
+		ringingTimeout := disp.RingingTimeout
+		var holdAfter <-chan time.Time
+		if after := c.cm.conf.HoldAudio.After; len(c.cm.res.hold) != 0 && after < ringingTimeout {
+			holdAfter = time.After(after)
+			holdDeadline = time.Now().Add(ringingTimeout)
+		}
+		if ok, err := c.waitSubscribe(ctx, ringingTimeout, timeoutStatus, holdAfter); !ok {
 			return err // already sent a response. Could be success if caller hung up
 		}
 		if ok, ackTimeout, err = c.acceptCallAndWaitForMedia(ctx, disp, sdpBody, mconf.MediaTimeout, expectingLateAnswer); !ok {
@@ -1284,6 +1298,10 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	c.ctl.setAnswered()
 	c.started.Break()
+
+	if !holdDeadline.IsZero() {
+		go c.holdUntilSubscribed(ctx, holdDeadline)
+	}
 
 	if !expectingLateAnswer && !conf.Experimental.InboundWaitACK {
 		ackReceived = c.cc.InviteACK()
@@ -1404,7 +1422,7 @@ func (c *inboundCall) waitForCallEnd(ctx context.Context, ackReceived <-chan str
 			return nil
 		case end := <-c.endCall:
 			c.close(ctx, end)
-			return nil
+			return end.Report
 		case <-c.lkRoom.Closed():
 			roomReason := c.lkRoom.ClosedReason()
 			c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
@@ -1614,7 +1632,10 @@ func (c *inboundCall) waitMedia(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func (c *inboundCall) waitSubscribe(ctx context.Context, timeout time.Duration, timeoutStatus sip.StatusCode) (bool, error) {
+// waitSubscribe waits for the first track subscription while the call rings.
+// It also returns true once holdAfter fires, if it is set: the call must then be
+// answered, and the wait goes on in holdUntilSubscribed.
+func (c *inboundCall) waitSubscribe(ctx context.Context, timeout time.Duration, timeoutStatus sip.StatusCode, holdAfter <-chan time.Time) (bool, error) {
 	ctx, span := Tracer.Start(ctx, "sip.inbound.waitSubscribe")
 	defer span.End()
 	defer c.mon.StageDurTimer("wait-subscribe")()
@@ -1644,6 +1665,62 @@ func (c *inboundCall) waitSubscribe(ctx context.Context, timeout time.Duration, 
 		return false, psrpc.NewErrorf(psrpc.DeadlineExceeded, "room subscription timed out")
 	case <-c.lkRoom.Subscribed():
 		return true, nil
+	case <-holdAfter:
+		c.log().Infow("no track subscription yet, answering with hold audio")
+		return true, nil
+	}
+}
+
+// holdUntilSubscribed plays hold audio to the caller in a loop until the first
+// track subscription. The call ends if there is none before the deadline, unless
+// the caller is being transferred.
+// It must run next to waitForCallEnd, which handles everything else that can
+// end the call and then cancels ctx.
+func (c *inboundCall) holdUntilSubscribed(ctx context.Context, deadline time.Time) {
+	select {
+	case <-c.lkRoom.Subscribed():
+		return
+	default:
+	}
+	ctx, span := Tracer.Start(ctx, "sip.inbound.holdUntilSubscribed")
+	defer span.End()
+
+	playCtx, stop := context.WithCancel(ctx)
+	played := make(chan struct{})
+	go func() {
+		defer close(played)
+		c.loopAudio(playCtx, c.cm.res.hold)
+	}()
+	defer func() {
+		stop()
+		<-played
+	}()
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.lkRoom.Subscribed():
+			c.log().Infow("got a track subscription, stopping hold audio")
+			return
+		case <-timer.C:
+		}
+		if c.transfers.Load() != 0 {
+			// A transfer ends the call if it succeeds. Check again in case it fails.
+			timer.Reset(holdTransferRecheck)
+			continue
+		}
+		select {
+		case c.endCall <- EndCall{
+			Report: psrpc.NewErrorf(psrpc.DeadlineExceeded, "room subscription timed out"),
+			Status: callDropped,
+			Term:   stats.ServerError("cannot-subscribe"),
+		}:
+		default: // already ending
+		}
+		return
 	}
 }
 
@@ -2125,6 +2202,24 @@ func (c *inboundCall) joinRoom(ctx context.Context, rconf RoomConfig, status Cal
 }
 
 func (c *inboundCall) playAudio(ctx context.Context, frames []msdk.PCM16Sample) {
+	c.withAudioTrack(frames, func(t *mixer.Input, frames []msdk.PCM16Sample) {
+		_ = msdk.PlayAudio[msdk.PCM16Sample](ctx, t, rtp.DefFrameDur, frames)
+	})
+}
+
+// loopAudio repeats the frames until ctx is done.
+func (c *inboundCall) loopAudio(ctx context.Context, frames []msdk.PCM16Sample) {
+	c.withAudioTrack(frames, func(t *mixer.Input, frames []msdk.PCM16Sample) {
+		for {
+			if err := msdk.PlayAudio[msdk.PCM16Sample](ctx, t, rtp.DefFrameDur, frames); err != nil {
+				return
+			}
+		}
+	})
+}
+
+// withAudioTrack calls play with a new track to the caller, and with the frames in its sample rate.
+func (c *inboundCall) withAudioTrack(frames []msdk.PCM16Sample, play func(t *mixer.Input, frames []msdk.PCM16Sample)) {
 	t := c.lkRoom.NewTrack()
 	if t == nil {
 		return // closed
@@ -2138,7 +2233,7 @@ func (c *inboundCall) playAudio(ctx context.Context, frames []msdk.PCM16Sample) 
 			frames[i] = msdk.Resample(nil, t.SampleRate(), frames[i], sampleRate)
 		}
 	}
-	_ = msdk.PlayAudio[msdk.PCM16Sample](ctx, t, rtp.DefFrameDur, frames)
+	play(t, frames)
 }
 
 func dtmfEventFromSipDTMF(msg *livekit.SipDTMF) dtmf.Event {
@@ -2159,7 +2254,11 @@ func (c *inboundCall) transferCall(ctx context.Context, transferTo string, heade
 	var err error
 
 	transferID = c.state.StartTransfer(transferTo)
+	c.transfers.Add(1)
 	defer func() {
+		if retErr != nil {
+			c.transfers.Add(-1)
+		}
 		c.state.EndTransfer(transferID, retErr)
 	}()
 
