@@ -63,6 +63,9 @@ log_level: debug, info, warn, or error (default info)
 sip_port: port to listen and send SIP traffic (default 5060)
 rtp_port: port to listen and send RTP traffic (default 10000-20000)
 allow_private_destinations: allow SIP requests to private and loopback addresses. Required if SIP peers are on a private network (default false)
+hold_audio: # optional, answers inbound calls that no one in the room has picked up yet and plays audio in a loop
+  file: path to an Ogg Vorbis file, 48kHz mono. Hold audio is off if not set
+  after: how long the call rings before it is answered with hold audio (default 5s). Must be shorter than the ringing timeout of the dispatch rule, which limits ringing and hold audio together
 psrpc: # optional gzip compression of psrpc bus payloads, see the compatibility note below
   compression:
     quality: gzip level 1-9. 0, the default, disables compression
