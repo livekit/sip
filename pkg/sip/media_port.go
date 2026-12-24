@@ -947,6 +947,15 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) ([]byte, erro
 		return nil, errors.New("unexpected local address change")
 	}
 
+	// Snapshot of the established negotiation, before the branches below
+	// mutate *p.negotiated in place: a failed rebuild must restore the
+	// pipeline from the state that predates the re-INVITE.
+	var prevNegotiated *sdp.MediaConfig
+	if p.negotiated != nil {
+		prev := *p.negotiated
+		prevNegotiated = &prev
+	}
+
 	audioToPort := p.audioOut.Swap(nil) // either nil or no-op closer
 	defer func() { p.audioOut.Swap(audioToPort) }()
 	dtmfToPort := p.dtmfOut.Swap(nil) // either nil or no-op closer
@@ -980,29 +989,26 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) ([]byte, erro
 		p.log.Infow("peer requested hold", "direction", c.PeerDirection.String(), "remote", c.Remote.String())
 	}
 	if changeSetSummary.shouldReconfigure() {
-		p.closePipelineLocked()
-		audioToPort = nil
-		dtmfToPort = nil
-		p.port.stopDiscarding() // Needs readDeadline. Must be ahead of Reopen() and NewMediaPortPipeline()
-		p.port.Reopen()         // Allow reads from socket again
-
-		pipelineConfig := &MediaPortPipelineConfig{
-			log:       p.log,
-			opts:      p.opts,
-			mon:       p.mon,
-			stats:     p.stats,
-			onNewSSRC: p.mediaReceived.Break,
-			onPacket:  p.onNewMediaPacket,
-		}
-		newPipeline, err := NewMediaPortPipeline(
-			pipelineConfig,
-			c,
-			p.port,
-			p.audioIn,
-			p.dtmfIn,
-			p.audioOut.SampleRate(),
-		)
+		newPipeline, err := p.rebuildPipelineLocked(c)
 		if err != nil {
+			if prevNegotiated == nil {
+				return nil, err // the initial negotiation failed; nothing to restore
+			}
+			// A re-INVITE we are about to reject must not leave the established
+			// call without media: rebuild the previous negotiation so audio
+			// keeps flowing while the caller replies with an error.
+			restored, restoreErr := p.rebuildPipelineLocked(prevNegotiated)
+			if restoreErr != nil {
+				p.log.Errorw("failed to restore the media pipeline after a rejected re-INVITE", restoreErr)
+				// Nothing is left to write to: detach the room-facing writers
+				// instead of pointing them at the destroyed pipeline.
+				audioToPort = nil
+				dtmfToPort = nil
+				return nil, err
+			}
+			p.pipeline = restored
+			p.negotiated.Remote = prevNegotiated.Remote // undo the in-place update above
+			audioToPort, dtmfToPort = restored.GetConnectors()
 			return nil, err
 		}
 
@@ -1017,10 +1023,42 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) ([]byte, erro
 		// The cached answer follows the rebuilt negotiation. Changes that did
 		// not rebuild the pipeline (remote address, direction) keep it
 		// byte-stable: the previously sent answer is still accurate.
+		if len(p.localSDP) != 0 && !bytes.Equal(p.localSDP, localSDP) {
+			// The generated answer derives its o= line from the offer, so a
+			// changed answer can repeat the previous o= version. Keep our
+			// session id stable and advance the version so the peer sees the
+			// description as modified (RFC 6337 §5.2.5).
+			localSDP = advanceAnswerVersion(p.localSDP, localSDP)
+		}
 		p.localSDP = localSDP
 	}
 	p.negotiated = c
 	return p.localSDP, nil
+}
+
+// rebuildPipelineLocked tears down the live pipeline and builds its
+// replacement for c. The caller must hold p.mu.
+func (p *mediaPort) rebuildPipelineLocked(c *sdp.MediaConfig) (*mediaPortPipeline, error) {
+	p.closePipelineLocked()
+	p.port.stopDiscarding() // Needs readDeadline. Must be ahead of Reopen() and NewMediaPortPipeline()
+	p.port.Reopen()         // Allow reads from socket again
+
+	pipelineConfig := &MediaPortPipelineConfig{
+		log:       p.log,
+		opts:      p.opts,
+		mon:       p.mon,
+		stats:     p.stats,
+		onNewSSRC: p.mediaReceived.Break,
+		onPacket:  p.onNewMediaPacket,
+	}
+	return NewMediaPortPipeline(
+		pipelineConfig,
+		c,
+		p.port,
+		p.audioIn,
+		p.dtmfIn,
+		p.audioOut.SampleRate(),
+	)
 }
 
 func (p *mediaPort) onNewMediaPacket() {

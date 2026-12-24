@@ -870,12 +870,14 @@ func TestReinvite(t *testing.T) {
 			require.Contains(t, string(resp.Body()), newCodec, "200 OK must answer with the renegotiated codec")
 
 			// Re-INVITE with the original offer: negotiate back and restore
-			// the original answer.
+			// the original codec. The answer changed, so its o= version
+			// advances past the original one (RFC 6337 §5.2.5): compare
+			// semantically instead of bytewise.
 			req, _, err = call.Invite(call.localSDP)
 			require.NoError(t, err)
 			resp = st.TestUA.TransactionRequest(t, req, true)
 			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "original offer should still be accepted")
-			require.Equal(t, serverLocalSDP, resp.Body(), "successful re-INVITE should return server local SDP")
+			require.Contains(t, string(resp.Body()), initialCodec, "200 OK must answer with the restored codec")
 			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, ic.media), "original re-INVITE must restore RTP destination")
 			require.Equal(t, initialCodec, ic.media.NegotiatedAudio().Info.SDPFullName(), "codec must be restored")
 		})
@@ -971,15 +973,16 @@ func TestReinvite(t *testing.T) {
 			require.Contains(t, string(resp.Body()), newCodec, "200 OK must answer with the renegotiated codec")
 
 			// Re-INVITE with the original offer: negotiate back and restore
-			// the original codec. The answer is regenerated from the offer, so
-			// compare it semantically: media-sdk derives the o= session-version
-			// differently in the offer/answer and answer-apply paths.
+			// the original codec. The answer is regenerated from the offer and
+			// its o= version advances (RFC 6337 §5.2.5; media-sdk also derives
+			// the version differently in the offer/answer and answer-apply
+			// paths), so compare it semantically instead of bytewise.
 			req, _, err = call.Invite(call.localSDP)
 			require.NoError(t, err)
 			resp = st.TestUA.TransactionRequest(t, req, true)
 			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "original offer should still be accepted")
 			require.Contains(t, string(resp.Body()), initialCodec, "200 OK must answer with the restored codec")
-			require.NotEqual(t, serverLocalSDP, resp.Body(), "outbound answer is regenerated from the re-INVITE offer")
+			require.NotEqual(t, serverLocalSDP, resp.Body(), "a changed answer must not repeat the previous bytes")
 			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, oc.media), "original re-INVITE must restore RTP destination")
 			require.Equal(t, initialCodec, oc.media.NegotiatedAudio().Info.SDPFullName(), "codec must be restored")
 		})

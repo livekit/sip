@@ -16,7 +16,9 @@ package sip
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -435,4 +437,96 @@ func TestMediaPortEncryptionPolicy(t *testing.T) {
 		}
 		forEach(t, negotiate)
 	})
+}
+
+// A re-INVITE that changes the session description must advance the o= version
+// of the previous answer while keeping the session id stable (RFC 6337
+// §5.2.5). SDP generation derives the o= line from the offer, which repeats
+// the version when the peer keeps its session id across re-INVITEs.
+func TestMediaPortAnswerVersioning(t *testing.T) {
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
+		IP:     newIP("127.0.0.1"),
+		Codecs: testCodecSet(g711.ULawSDPNameOnly, g711.ALawSDPNameOnly),
+	}, RoomSampleRate)
+
+	// Offers from a peer that keeps its session id (42) and advances only its
+	// own version across re-INVITEs — the usual in-dialog pattern.
+	offerWith := func(version int, media string, attrs ...string) []byte {
+		body := fmt.Sprintf("v=0\r\no=- 42 %d IN IP4 2.2.2.2\r\ns=-\r\nc=IN IP4 2.2.2.2\r\nt=0 0\r\n%s\r\n", version, media)
+		for _, a := range attrs {
+			body += a + "\r\n"
+		}
+		return []byte(body)
+	}
+	originVersion := func(answer []byte) (id string, version uint64) {
+		fields, ok := sdpOriginFields(answer)
+		require.True(t, ok, "answer must have an o= line")
+		v, err := strconv.ParseUint(fields[2], 10, 64)
+		require.NoError(t, err)
+		return fields[1], v
+	}
+
+	answer1, err := m.GenerateAnswer(offerWith(100, "m=audio 5004 RTP/AVP 0", "a=rtpmap:0 PCMU/8000"))
+	require.NoError(t, err)
+	require.Equal(t, g711.ULawSDPNameAndRate, answerCodec(t, answer1))
+	id1, ver1 := originVersion(answer1)
+
+	// A codec change modifies the answer, so its version must advance.
+	answer2, err := m.GenerateAnswer(offerWith(101, "m=audio 5004 RTP/AVP 8", "a=rtpmap:8 PCMA/8000"))
+	require.NoError(t, err)
+	require.Equal(t, g711.ALawSDPNameAndRate, answerCodec(t, answer2))
+	id2, ver2 := originVersion(answer2)
+	require.Equal(t, id1, id2, "the answerer's session id must stay stable")
+	require.Equal(t, ver1+1, ver2, "a changed answer must advance the version")
+
+	// An address-only re-offer does not modify the answer: it stays
+	// byte-identical, version included.
+	answer3, err := m.GenerateAnswer(offerWith(102, "m=audio 6004 RTP/AVP 8", "a=rtpmap:8 PCMA/8000"))
+	require.NoError(t, err)
+	require.Equal(t, answer2, answer3, "an address-only change must keep the answer byte-stable")
+}
+
+// A re-INVITE whose replacement pipeline cannot be built (SRTP key material
+// that passes SDP negotiation but fails session setup) must leave the
+// established call with its working pipeline, cached answer and negotiated
+// codec — the caller rejects the re-INVITE and the session continues.
+func TestMediaPortRenegotiationFailureRestoresPipeline(t *testing.T) {
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
+		IP:         newIP("127.0.0.1"),
+		Codecs:     testCodecSet(g711.ULawSDPNameOnly, g711.ALawSDPNameOnly),
+		Encryption: sdp.EncryptionRequire,
+	}, RoomSampleRate)
+
+	// 30 bytes of key material (16-byte master key + 14-byte salt), and 28
+	// bytes whose master key still fits but whose salt is too short for the
+	// SRTP session setup.
+	const goodKey = "inline:MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5"
+	const shortSaltKey = "inline:MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nw=="
+	srtpOffer := func(media string, key string) []byte {
+		return sdpWithMedia(media,
+			"a=crypto:1 AES_CM_128_HMAC_SHA1_80 "+key,
+		)
+	}
+
+	answer1, err := m.GenerateAnswer(srtpOffer("m=audio 5004 RTP/SAVP 0", goodKey))
+	require.NoError(t, err)
+	require.Equal(t, g711.ULawSDPNameAndRate, answerCodec(t, answer1))
+	negotiated := m.NegotiatedAudio().Info.SDPFullName()
+
+	// A codec change carrying broken key material: negotiation succeeds, but
+	// building the replacement SRTP session fails.
+	_, err = m.GenerateAnswer(srtpOffer("m=audio 5004 RTP/SAVP 8", shortSaltKey))
+	require.Error(t, err, "short SRTP salt must fail the rebuild")
+
+	// The established session survives untouched.
+	require.NotNil(t, m.pipeline, "the restored pipeline must be live")
+	current, err := m.GetLocalSDP()
+	require.NoError(t, err)
+	require.Equal(t, answer1, current, "a rejected re-INVITE must not change the cached answer")
+	require.Equal(t, negotiated, m.NegotiatedAudio().Info.SDPFullName(), "the negotiated codec must survive")
+
+	// And the port still renegotiates afterwards.
+	answer2, err := m.GenerateAnswer(srtpOffer("m=audio 5004 RTP/SAVP 8", goodKey))
+	require.NoError(t, err)
+	require.Equal(t, g711.ALawSDPNameAndRate, answerCodec(t, answer2))
 }
