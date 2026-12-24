@@ -152,7 +152,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
 
 	call.mon = cm.mon.NewCall(stats.Outbound, sipConf.from.Address.Host, sipConf.to.Address.Host)
-	call.mon.SetProvider(providerLabel(state.Info().GetProviderInfo()))
+	call.mon.SetProvider(providerLabel(state.CloneInfo().GetProviderInfo()))
 	var err error
 
 	call.media, err = NewMediaPort(log, call.mon, &MediaOptions{
@@ -473,7 +473,7 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 		// Call the handler asynchronously to avoid blocking
 		if c.cm.handler != nil {
 			state := c.state
-			callID := state.Info().CallId
+			callID := state.CloneInfo().CallId
 			go func(tid traceid.ID) {
 				ctx := context.WithoutCancel(ctx)
 				ctx, span := Tracer.Start(ctx, "sip.outbound.OnSessionEnd")
