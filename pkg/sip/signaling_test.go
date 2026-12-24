@@ -856,6 +856,40 @@ func TestReinvite(t *testing.T) {
 			require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, ic.media), "body-less re-INVITE must not change RTP destination")
 		})
 
+		t.Run("stale_cseq", func(t *testing.T) {
+			t.Parallel()
+			call, ic := st.CreateInboundCall(t)
+			initialCodec := ic.media.NegotiatedAudio().Info.SDPFullName()
+			remote := netip.MustParseAddrPort("9.8.7.6:12345")
+			otherCodec := incompatibleCodecOffer(t, remote, ic.media)
+
+			// Two re-INVITEs. The second one, with the higher CSeq, is back on the original codec.
+			old, _, err := call.Invite(otherCodec)
+			require.NoError(t, err)
+			resp := st.TestUA.TransactionRequest(t, old, true)
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode)
+			req, _, err := call.Invite(call.localSDP)
+			require.NoError(t, err)
+			resp = st.TestUA.TransactionRequest(t, req, true)
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode)
+			require.Equal(t, initialCodec, ic.media.NegotiatedAudio().Info.SDPFullName())
+			current := resp.Body()
+
+			// A late copy of the first one, in a new transaction, must not undo the second.
+			stale := old.Clone()
+			stale.Via().Params.Add("branch", sip.GenerateBranch())
+			resp = st.TestUA.TransactionRequest(t, stale, false)
+			require.Equal(t, sip.StatusInternalServerError, resp.StatusCode, "an older CSeq must be rejected")
+			require.Equal(t, initialCodec, ic.media.NegotiatedAudio().Info.SDPFullName(), "a stale re-INVITE must not change the codec")
+
+			// A late copy of the last one gets the current answer again.
+			dup := req.Clone()
+			dup.Via().Params.Add("branch", sip.GenerateBranch())
+			resp = st.TestUA.TransactionRequest(t, dup, true)
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode)
+			require.Equal(t, current, resp.Body())
+		})
+
 		t.Run("codec_change", func(t *testing.T) {
 			t.Parallel()
 			call, ic := st.CreateInboundCall(t)

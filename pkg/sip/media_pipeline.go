@@ -72,10 +72,13 @@ type mediaPortPipeline struct {
 	conf *MediaPortPipelineConfig // Expected to be owned by caller, not managed
 
 	// Owned by pipeline
-	ctx           context.Context
-	cancel        context.CancelFunc
-	sess          rtp.Session
-	rtpLoopWG     sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	sess      rtp.Session
+	out       rtp.WriteStream // RTP writer of sess, kept across reconfigure
+	rtpLoopWG sync.WaitGroup
+	// hmu stops the read loops while reconfigure replaces the handlers.
+	hmu           sync.RWMutex
 	muxToRoom     atomic.Pointer[rtp.HandlerCloser]
 	dtmfMixer     *mixer.Mixer
 	audioToRoom   rtp.HandlerCloser
@@ -146,15 +149,36 @@ func (p *mediaPortPipeline) init(
 		return fmt.Errorf("failed to setup pipeline session: %w", err)
 	}
 
-	err = p.setupInput(mc, audioToRoom, dtmfToRoom)
+	p.rtpLoopWG.Go(p.rtpLoop)
+	p.out, err = p.sess.OpenWriteStream()
 	if err != nil {
+		return fmt.Errorf("failed to open write stream: %w", err)
+	}
+	return p.setupMedia(mc, audioToRoom, dtmfToRoom, incomingSampleRate)
+}
+
+func (p *mediaPortPipeline) setupMedia(mc *sdp.MediaConfig, audioToRoom msdk.PCM16Writer, dtmfToRoom msdk.WriteCloser[string], incomingSampleRate int) error {
+	if err := p.setupInput(mc, audioToRoom, dtmfToRoom); err != nil {
 		return fmt.Errorf("failed to setup pipeline input: %w", err)
 	}
-	err = p.setupOutput(mc, incomingSampleRate)
-	if err != nil {
+	if err := p.setupOutput(mc, incomingSampleRate); err != nil {
 		return fmt.Errorf("failed to setup pipeline output: %w", err)
 	}
 	return nil
+}
+
+// reconfigure replaces the codec and DTMF handlers for a new media config and
+// keeps the RTP session. A new SRTP session starts with a rollover counter of
+// 0, so it cannot authenticate a peer stream that continues after its sequence
+// number wrapped. Use it only if the SRTP keys do not change.
+func (p *mediaPortPipeline) reconfigure(mc *sdp.MediaConfig, audioToRoom msdk.PCM16Writer, dtmfToRoom msdk.WriteCloser[string], incomingSampleRate int) error {
+	p.cancel() // stop active DTMF digit send
+	p.hmu.Lock()
+	defer p.hmu.Unlock()
+	err := p.closeMedia()
+	p.ctx, p.cancel = context.WithCancel(context.Background())
+	p.lastDTMFEvent.Store(math.MaxUint64)
+	return errors.Join(err, p.setupMedia(mc, audioToRoom, dtmfToRoom, incomingSampleRate))
 }
 
 // Construct the Audio and optionally DTMF pipeline from SIP RTP to LK PCM, in reverse order.
@@ -253,11 +277,7 @@ func (p *mediaPortPipeline) handleEventRTP(h *rtp.Header, payload []byte) error 
 // Construct the Audio and optionally DTMF pipeline from LK PCM to SIP RTP
 // Returns the insulated (nopCloser) connectors, and an error.
 func (p *mediaPortPipeline) setupOutput(mc *sdp.MediaConfig, incomingSampleRate int) error {
-	p.rtpLoopWG.Go(p.rtpLoop)
-	w, err := p.sess.OpenWriteStream()
-	if err != nil {
-		return fmt.Errorf("failed to open write stream: %w", err)
-	}
+	var w rtp.Writer = p.out
 
 	var dtmfInfo sdp.CodecInfo
 	if d := mc.Audio.DTMF; d != nil {
@@ -388,16 +408,14 @@ func (p *mediaPortPipeline) rtpReadLoop(log logger.Logger, r rtp.ReadStream) {
 			continue // ignore partial messages
 		}
 
+		p.hmu.RLock()
 		ptr := p.muxToRoom.Load()
-		if ptr == nil {
+		if ptr == nil || *ptr == nil {
+			p.hmu.RUnlock()
 			p.conf.stats.IgnoredPackets.Add(1)
 			continue
 		}
 		hnd := *ptr
-		if hnd == nil {
-			p.conf.stats.IgnoredPackets.Add(1)
-			continue
-		}
 		payload := buf[:n]
 		if p.conf.opts.EnableJitterBuffer {
 			// The jitter buffer can hold the packet after HandleRTP returns,
@@ -405,6 +423,7 @@ func (p *mediaPortPipeline) rtpReadLoop(log logger.Logger, r rtp.ReadStream) {
 			payload = bytes.Clone(payload)
 		}
 		err = hnd.HandleRTP(&h, payload)
+		p.hmu.RUnlock()
 		if err != nil {
 			log := log.WithValues(
 				"payloadSize", n,
@@ -435,6 +454,14 @@ func (p *mediaPortPipeline) Close() error {
 		errs = append(errs, p.sess.Close())
 		p.rtpLoopWG.Wait()
 	}
+	errs = append(errs, p.closeMedia())
+	return errors.Join(errs...)
+}
+
+// closeMedia closes the codec and DTMF handlers of both directions. The RTP
+// session stays open.
+func (p *mediaPortPipeline) closeMedia() error {
+	var errs []error
 	if closer := p.muxToRoom.Swap(nil); closer != nil {
 		(*closer).Close() // Doesn't propagate onwards
 	}
@@ -453,6 +480,8 @@ func (p *mediaPortPipeline) Close() error {
 	if p.dtmfToPort != nil {
 		errs = append(errs, p.dtmfToPort.Close())
 	}
+	p.audioToRoom, p.dtmfToRoom, p.dtmfHandler = nil, nil, nil
+	p.dtmfMixer, p.audioToPort, p.mixerToPort, p.dtmfToPort = nil, nil, nil, nil
 	return errors.Join(errs...)
 }
 

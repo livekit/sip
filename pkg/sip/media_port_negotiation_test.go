@@ -312,6 +312,47 @@ func TestMediaPortRenegotiation(t *testing.T) {
 	})
 }
 
+// A re-INVITE that keeps the SRTP keys keeps the SRTP session. A new session
+// starts with a rollover counter of 0, and cannot authenticate the stream of a
+// peer whose RTP sequence number already wrapped.
+func TestMediaPortRenegotiationKeepsSRTPSession(t *testing.T) {
+	m1, m2 := newMediaPair(t,
+		&MediaOptions{Encryption: sdp.EncryptionRequire},
+		&MediaOptions{Encryption: sdp.EncryptionRequire},
+		"", RoomSampleRate)
+	recv1 := &recvBuffer{}
+	m1.WriteInboundAudioTo(recv1)
+	recv2 := &recvBuffer{}
+	m2.WriteInboundAudioTo(recv2)
+	requireAudioFlows(t, m2, recv1)
+
+	// Send more packets than the 16-bit sequence space, paced so that the
+	// in-memory pipe does not drop long runs of them.
+	for i := range 1<<16 + 1000 {
+		writeFrames(m2, 1)
+		if i%40 == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	requireAudioFlows(t, m2, recv1)
+
+	// The peer changes only the telephone-event payload type and continues
+	// its audio stream with the same key and SSRC.
+	local, err := m2.GetLocalSDP()
+	require.NoError(t, err)
+	offer := strings.ReplaceAll(string(local), " 101", " 102")
+	offer = strings.ReplaceAll(offer, ":101 ", ":102 ")
+	require.NotEqual(t, string(local), offer)
+	pipeline := m1.pipeline
+	answer, err := m1.GenerateAnswer([]byte(offer))
+	require.NoError(t, err)
+	require.Contains(t, string(answer), "a=rtpmap:102 telephone-event")
+	require.Same(t, pipeline, m1.pipeline, "the pipeline and its SRTP session must stay")
+
+	requireAudioFlows(t, m2, recv1)
+	requireAudioFlows(t, m1, recv2)
+}
+
 // A peer that will not receive (RFC 3264 a=sendonly, or the legacy c=0.0.0.0) stops our
 // media without stopping theirs, and resumes on the next offer.
 func TestMediaPortHold(t *testing.T) {

@@ -997,8 +997,9 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 		p.log.Infow("peer requested hold", "direction", c.PeerDirection.String(), "remote", c.Remote.String())
 	}
 	if changeSetSummary.shouldReconfigure() {
-		// A new codec, DTMF type or SRTP key needs a new pipeline. The socket
-		// and the room-facing switches stay, so the call continues.
+		// A new codec or DTMF type needs new media handlers, and a new SRTP key
+		// needs a new pipeline. The socket and the room-facing switches stay,
+		// so the call continues.
 		if changeSetSummary != changeSetNew {
 			p.log.Infow("renegotiating media",
 				"codec", c.Audio.Codec.Info().SDPName(),
@@ -1006,6 +1007,20 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 				"dtmfChanged", changeSetSummary.includes(changeSetDTMF),
 				"cryptoChanged", changeSetSummary.includes(changeSetCrypto),
 			)
+		}
+		if changeSetSummary != changeSetNew && !changeSetSummary.includes(changeSetCrypto) && p.pipeline != nil {
+			// The keys stay, so the RTP session stays too: a new SRTP session
+			// cannot continue the stream of the peer.
+			audioToPort = nil
+			dtmfToPort = nil
+			if err := p.pipeline.reconfigure(c, p.audioIn, p.dtmfIn, p.audioOut.SampleRate()); err != nil {
+				p.closePipelineLocked()
+				return err
+			}
+			audioToPort, dtmfToPort = p.pipeline.GetConnectors() // These are not propagating Close()
+			p.localSDP = localSDP
+			p.negotiated = c
+			return nil
 		}
 		p.closePipelineLocked()
 		audioToPort = nil

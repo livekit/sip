@@ -230,6 +230,14 @@ func (c *sipInbound) established() bool {
 	return c.invite != nil && c.inviteOk != nil
 }
 
+// lastRemoteCSeq returns the CSeq of the last INVITE or re-INVITE this side
+// accepted from the remote side.
+func (c *sipInbound) lastRemoteCSeq() uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return max(c.inviteCSeq, c.remoteCSeq)
+}
+
 // acceptedReinvite records the CSeq, the SDP and the Contact of a re-INVITE
 // this side accepted from the remote side. A re-INVITE that is not newer
 // than the last one recorded changes nothing: its SDP and its Contact are

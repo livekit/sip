@@ -480,6 +480,21 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 				return nil
 			}
 		}
+		// One re-INVITE at a time, so the CSeq check and the media change
+		// cannot interleave with those of another re-INVITE.
+		existing.reinviteMu.Lock()
+		defer existing.reinviteMu.Unlock()
+		if last := existing.cc.lastRemoteCSeq(); cc.InviteCSeq() <= last {
+			// A late copy of a re-INVITE that a newer one already replaced.
+			// Its SDP must not undo the newer one (RFC 3261 section 12.2.2).
+			existing.log().Infow("ignoring stale reinvite", "cseq", cc.InviteCSeq(), "lastCSeq", last)
+			if cc.InviteCSeq() == last {
+				cc.AcceptAsKeepAlive(existing.cc.OwnSDP())
+			} else {
+				cc.RejectAsKeepAlive(sip.StatusInternalServerError, "Stale CSeq")
+			}
+			return nil
+		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
 		answer, err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req))
 		if err != nil {
@@ -843,6 +858,7 @@ func (cm *callManager) HandleNotify(log *slog.Logger, req *sip.Request, tx sip.S
 }
 
 type inboundCall struct {
+	reinviteMu        sync.Mutex // serializes re-INVITE handling
 	cm                *callManager
 	tid               traceid.ID
 	logPtr            atomic.Pointer[logger.Logger]
