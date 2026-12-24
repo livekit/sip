@@ -131,9 +131,11 @@ func (p *mediaPortPipeline) init(
 	)
 
 	port.SetDst(mc.Remote)
-	if p.conf.opts.IgnoreLocalAddrInSDP && mc.Remote.Addr().IsPrivate() {
-		port.SetSymmetric(true) // Already initialized with opts, turn on for edge case
-	}
+	// Recomputed on every rebuild: the IgnoreLocalAddrInSDP half must not stay
+	// latched from a negotiation that was rolled back or later renegotiated
+	// back to a public address. The SymmetricRTP option is sticky by design.
+	port.SetSymmetric(p.conf.opts.SymmetricRTP ||
+		(p.conf.opts.IgnoreLocalAddrInSDP && mc.Remote.Addr().IsPrivate()))
 	p.lastDTMFEvent.Store(math.MaxUint64)
 
 	var err error

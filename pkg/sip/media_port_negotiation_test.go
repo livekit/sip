@@ -530,3 +530,48 @@ func TestMediaPortRenegotiationFailureRestoresPipeline(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, g711.ALawSDPNameAndRate, answerCodec(t, answer2))
 }
+
+// A rolled-back renegotiation must not leave symmetric RTP latched: the
+// failed rebuild may have seen a private peer address, and the restore
+// rebuild returns the call to its public destination.
+func TestMediaPortRollbackClearsSymmetricRTP(t *testing.T) {
+	const goodKey = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5"
+	const shortSaltKey = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nw=="
+
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
+		IP:                   newIP("127.0.0.1"),
+		Codecs:               testCodecSet(g711.ULawSDPNameOnly, g711.ALawSDPNameOnly),
+		Encryption:           sdp.EncryptionRequire,
+		IgnoreLocalAddrInSDP: true,
+	}, RoomSampleRate)
+
+	offerFrom := func(addr, media, rtpmap, key string) []byte {
+		return []byte(fmt.Sprintf(
+			"v=0\r\no=- 7 1 IN IP4 %[1]s\r\ns=-\r\nc=IN IP4 %[1]s\r\nt=0 0\r\n%[2]s\r\na=rtpmap:%[3]s\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:%[4]s\r\n",
+			addr, media, rtpmap, key))
+	}
+
+	// Established against a public peer: no symmetric RTP.
+	_, err := m.GenerateAnswer(offerFrom("8.8.8.8", "m=audio 5004 RTP/SAVP 0", "0 PCMU/8000", goodKey))
+	require.NoError(t, err)
+	require.False(t, m.port.symmetric.Load(), "public peer must not enable symmetric RTP")
+
+	// A private-address, codec-changing re-INVITE whose rebuild fails: the
+	// rollback restores the public negotiation and clears the latched flag.
+	_, err = m.GenerateAnswer(offerFrom("10.0.0.5", "m=audio 5004 RTP/SAVP 8", "8 PCMA/8000", shortSaltKey))
+	require.Error(t, err, "short SRTP salt must fail the rebuild")
+	require.False(t, m.port.symmetric.Load(), "rollback must not keep symmetric RTP from the failed offer")
+	dst := m.port.dst.Load()
+	require.NotNil(t, dst)
+	require.Equal(t, netip.MustParseAddr("8.8.8.8"), dst.Addr(), "rollback must restore the public destination")
+
+	// Renegotiating to the private peer succeeds and turns symmetric RTP on...
+	_, err = m.GenerateAnswer(offerFrom("10.0.0.5", "m=audio 5004 RTP/SAVP 8", "8 PCMA/8000", goodKey))
+	require.NoError(t, err)
+	require.True(t, m.port.symmetric.Load(), "private peer must enable symmetric RTP")
+
+	// ...and moving back to a public peer turns it off again.
+	_, err = m.GenerateAnswer(offerFrom("8.8.8.8", "m=audio 5004 RTP/SAVP 0", "0 PCMU/8000", goodKey))
+	require.NoError(t, err)
+	require.False(t, m.port.symmetric.Load(), "renegotiation back to a public peer must clear symmetric RTP")
+}
