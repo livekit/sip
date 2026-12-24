@@ -46,7 +46,7 @@ type MediaPortPipelineConfig struct {
 	onPacket  func()
 }
 
-// Builds a pipeline from specs. Requires Start(port) call to launch goroutines.
+// NewMediaPortPipeline builds a pipeline per specs. Requires Start(port) call to launch goroutines.
 func NewMediaPortPipeline(
 	conf *MediaPortPipelineConfig,
 	mc *sdp.MediaConfig,
