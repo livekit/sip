@@ -304,6 +304,7 @@ func TestInboundLateOfferDisabled(t *testing.T) {
 }
 
 func TestInboundLateOffer(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	// Enable late offer at the project level.
 	st.Manager.SetHandler(&TestHandler{FeatureFlags: map[string]string{lateOfferFeatureFlag: "true"}})
@@ -926,6 +927,9 @@ func TestInboundCallStatusCode(t *testing.T) {
 	}
 
 	t.Run("HangupDuringAccept", func(t *testing.T) {
+		// The BYE must land inside the bridge delay: restore it. Not parallel, so nothing else reads it meanwhile.
+		defer func(d time.Duration) { audioBridgeMaxDelay = d }(audioBridgeMaxDelay)
+		audioBridgeMaxDelay = time.Second
 		initTest(t, nil)
 
 		// CreateInboundCall returns once the 200 OK is in, which leaves the call
@@ -1213,6 +1217,7 @@ func TestInboundCallController(t *testing.T) {
 
 // A PIN call takes its project from the dispatch that accepts the PIN.
 func TestInboundCallControllerPINProjectID(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	st.Handler.(*TestHandler).DispatchCallFunc = func(_ context.Context, info *CallInfo) CallDispatch {
 		if info.Pin == "" {

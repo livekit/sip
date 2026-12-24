@@ -393,6 +393,7 @@ func TestReasonCause(t *testing.T) {
 // A PIN call is dispatched twice: once to learn a PIN is needed, and again
 // with the PIN the caller entered. Each dispatch event reports its own rule.
 func TestInboundSignalingEventsPIN(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		accept   bool   // the PIN is right

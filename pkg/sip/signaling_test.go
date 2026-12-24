@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand"
 	"net"
 	"net/netip"
 	"slices"
@@ -462,12 +461,12 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 		}
 	}
 
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 	loopback := netip.MustParseAddr("127.0.0.1")
 
 	conf := &config.Config{
 		NodeID:             "test-node",
-		MaxCpuUtilization:  0.9,
+		MaxCpuUtilization:  1, // healthy before the first CPU sample, a second in
 		SIPPort:            sipPort,
 		SIPPortListen:      sipPort,
 		RTPPort:            rtcconfig.PortRange{Start: testPortRTPMin, End: testPortRTPMax},
@@ -480,13 +479,6 @@ func NewServiceTest(t *testing.T, options *serviceTestConfig) *serviceTest {
 	require.NoError(t, err)
 	require.NoError(t, mon.Start(conf), "start monitor so metrics (e.g. inviteReqRaw) are registered")
 	t.Cleanup(func() { mon.Stop() })
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if mon.Health() == stats.HealthOK {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
 	require.Equal(t, stats.HealthOK, mon.Health(), "monitor should be healthy")
 	log := logger.NewTestLogger(t)
 
@@ -983,6 +975,7 @@ func TestReinvite(t *testing.T) {
 }
 
 func TestTransfer(t *testing.T) {
+	t.Parallel()
 	const referTo = "tel:+15551234567"
 	st := NewServiceTest(t, nil)
 
@@ -1713,6 +1706,7 @@ func TestTransfer(t *testing.T) {
 }
 
 func TestRouteSet(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	// makeRouteSetHeaders creates two Record-Route headers simulating two proxies
 	// in the signaling path. Returns the headers and the expected Route order for
@@ -1915,6 +1909,7 @@ func TestRouteSet(t *testing.T) {
 }
 
 func TestRetransmission(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	// Withhold ACK, expect server-side retransmission of 200
 	t.Run("INVITE-200", func(t *testing.T) {
