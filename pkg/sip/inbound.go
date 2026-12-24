@@ -469,6 +469,11 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	existing := cm.byLocalTag[cc.ID()]
 	cm.cmu.RUnlock()
 	if existing != nil && existing.cc.InviteCSeq() < cc.InviteCSeq() {
+		if last := existing.cc.reinviteCSeq(); cc.InviteCSeq() <= last {
+			existing.log().Warnw("rejecting out of order reinvite", nil, "cseq", cc.InviteCSeq(), "lastCSeq", last)
+			cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
+			return nil
+		}
 		if existing.lateAnswerPending.Load() {
 			existing.log().Infow("rejecting reinvite, late answer pending", "cseq", cc.InviteCSeq())
 			cc.RejectAsKeepAlive(statusRequestPending, "Request Pending")
@@ -502,9 +507,12 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	oc := cm.getActiveCall(cc.ID())
 	newCSeq := cc.InviteCSeq()
 
-	// TODO(alexfish): Reply with an error if the new sequence number is
-	// strictly less than the existing one.
-	if oc != nil && oc.cc.InviteCSeq() < newCSeq {
+	if oc != nil && newCSeq <= oc.cc.InviteCSeq() {
+		oc.log().Warnw("rejecting out of order reinvite", nil, "cseq", newCSeq, "lastCSeq", oc.cc.InviteCSeq())
+		cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
+		return nil
+	}
+	if oc != nil {
 		if oc.sipConf.requireSecure {
 			if !cm.handler.IsSecure(req) {
 				oc.log().Warnw("rejecting reinvite, secure calls must use TLS", nil, "transport", req.Transport(), "cseq", newCSeq)
@@ -2330,9 +2338,9 @@ type sipInbound struct {
 	lastSDP         []byte
 	inviteOk        *sip.Response
 	nextRequestCSeq uint32
-	remoteCSeq      uint32 // highest CSeq of an accepted re-INVITE
-	remoteSDP       []byte // SDP of the last accepted re-INVITE
-	remoteTarget    string // Contact of the last accepted re-INVITE that had one
+	remoteCSeq      atomic.Uint32 // highest CSeq of an accepted re-INVITE; written under mu, read without it
+	remoteSDP       []byte        // SDP of the last accepted re-INVITE
+	remoteTarget    string        // Contact of the last accepted re-INVITE that had one
 	referCseq       uint32
 	ringing         chan struct{}
 	acked           core.Fuse
@@ -2506,6 +2514,10 @@ func (c *sipInbound) SIPCallID() string {
 
 func (c *sipInbound) InviteCSeq() uint32 {
 	return c.inviteCSeq
+}
+
+func (c *sipInbound) reinviteCSeq() uint32 {
+	return c.remoteCSeq.Load()
 }
 
 func (c *sipInbound) Transport() Transport {

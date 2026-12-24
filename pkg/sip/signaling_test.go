@@ -792,6 +792,27 @@ func requireReinviteCodecChange(t *testing.T, st *serviceTest, call *sipUADialog
 	require.Equal(t, initialRemote, getMediaPortRemoteAddr(t, m))
 }
 
+// requireStaleReinviteRejected sends two re-INVITEs out of order: the newer one
+// changes the codec and the address, and the older one, which arrives late, gets
+// a 500 and must not undo them.
+func requireStaleReinviteRejected(t *testing.T, st *serviceTest, call *sipUADialogTest, m MediaPort, inbound bool) {
+	t.Helper()
+	stale, _, err := call.Invite(call.localSDP)
+	require.NoError(t, err)
+	updatedRemote := netip.MustParseAddrPort("9.8.7.6:12345")
+	newer, _, err := call.Invite(incompatibleCodecOffer(t, updatedRemote, m))
+	require.NoError(t, err)
+
+	resp := st.TestUA.TransactionRequest(t, newer, inbound)
+	require.Equal(t, sip.StatusCode(200), resp.StatusCode)
+	newCodec := m.NegotiatedAudio().Info.SDPFullName()
+
+	resp = st.TestUA.TransactionRequest(t, stale, inbound)
+	require.Equal(t, sip.StatusInternalServerError, resp.StatusCode, "an out of order re-INVITE must be rejected")
+	require.Equal(t, newCodec, m.NegotiatedAudio().Info.SDPFullName(), "a stale re-INVITE must not change the codec")
+	require.Equal(t, updatedRemote, getMediaPortRemoteAddr(t, m), "a stale re-INVITE must not change the RTP destination")
+}
+
 // incompatibleCodecOffer builds an SDP offer whose only audio codec is not the
 // one already negotiated on m.
 func incompatibleCodecOffer(t *testing.T, addr netip.AddrPort, m MediaPort) []byte {
@@ -886,6 +907,12 @@ func TestReinvite(t *testing.T) {
 			call, ic := st.CreateInboundCall(t)
 			requireReinviteCodecChange(t, st, call, ic.media, true)
 		})
+
+		t.Run("out_of_order", func(t *testing.T) {
+			t.Parallel()
+			call, ic := st.CreateInboundCall(t)
+			requireStaleReinviteRejected(t, st, call, ic.media, true)
+		})
 	})
 	t.Run("outbound", func(t *testing.T) {
 		t.Parallel()
@@ -959,6 +986,12 @@ func TestReinvite(t *testing.T) {
 			t.Parallel()
 			call, oc, _ := st.CreateOutboundCall(t)
 			requireReinviteCodecChange(t, st, call, oc.media, false)
+		})
+
+		t.Run("out_of_order", func(t *testing.T) {
+			t.Parallel()
+			call, oc, _ := st.CreateOutboundCall(t)
+			requireStaleReinviteRejected(t, st, call, oc.media, false)
 		})
 	})
 }

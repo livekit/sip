@@ -191,7 +191,7 @@ func (c *sipInbound) Dialog() *Dialog {
 		RemoteTag:     string(c.tag),
 		RouteSet:      routeSet(c.invite.GetHeaders("Record-Route"), false),
 		NextLocalCSeq: c.nextRequestCSeq,
-		RemoteCSeq:    max(c.inviteCSeq, c.remoteCSeq),
+		RemoteCSeq:    max(c.inviteCSeq, c.remoteCSeq.Load()),
 		LocalSDP:      slices.Clone(c.lastSDP),
 		RemoteSDP:     slices.Clone(c.invite.Body()),
 	}
@@ -237,10 +237,10 @@ func (c *sipInbound) established() bool {
 func (c *sipInbound) acceptedReinvite(req *sip.Request, cseq uint32, sdp []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if cseq <= c.remoteCSeq {
+	if cseq <= c.remoteCSeq.Load() {
 		return
 	}
-	c.remoteCSeq = cseq
+	c.remoteCSeq.Store(cseq)
 	if len(sdp) != 0 {
 		c.remoteSDP = slices.Clone(sdp)
 	}
