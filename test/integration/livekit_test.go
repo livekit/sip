@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
-	"testing"
 
 	"github.com/ory/dockertest/v3"
 	"github.com/ory/dockertest/v3/docker"
@@ -30,8 +29,7 @@ var debugLKServer = os.Getenv("DEBUG_LK_SERVER") != ""
 
 var redisLast uint32
 
-func createTestNetwork(t testing.TB, name string) *dockertest.Network {
-	t.Helper()
+func createTestNetwork(t lktest.TB, name string) *dockertest.Network {
 	existing, err := Docker.NetworksByName(name)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +52,7 @@ func createTestNetwork(t testing.TB, name string) *dockertest.Network {
 	return network
 }
 
-func runRedis(t testing.TB, network *dockertest.Network) (*redis.RedisConfig, string) {
+func runRedis(t lktest.TB, network *dockertest.Network) (*redis.RedisConfig, string) {
 	name := fmt.Sprintf("%s-%d", dockerRedisPrefix, atomic.AddUint32(&redisLast, 1))
 	if _, ok := Docker.ContainerByName(name); ok {
 		t.Fatal("Redis container already exists:", name)
@@ -88,7 +86,7 @@ type LiveKit struct {
 
 var livekitLast uint32
 
-func runLiveKit(t testing.TB) *LiveKit {
+func runLiveKit(t lktest.TB) *LiveKit {
 	id := atomic.AddUint32(&livekitLast, 1)
 
 	// Shared network so LiveKit reaches Redis by name, avoiding a
@@ -169,8 +167,7 @@ func runLiveKit(t testing.TB) *LiveKit {
 	return lk
 }
 
-func dumpLivekitServerLogs(t testing.TB, containerID string) {
-	t.Helper()
+func dumpLivekitServerLogs(t lktest.TB, containerID string) {
 	var logBuffer bytes.Buffer
 	if err := Docker.Client.Logs(docker.LogsOptions{
 		Container:    containerID,
@@ -183,7 +180,7 @@ func dumpLivekitServerLogs(t testing.TB, containerID string) {
 	livekitServerLogs(t, logBuffer.String(), 40)
 }
 
-func livekitServerLogs(t testing.TB, logs string, maxLines int) {
+func livekitServerLogs(t lktest.TB, logs string, maxLines int) {
 	type lineRecord struct {
 		number int
 		text   string
