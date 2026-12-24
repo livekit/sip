@@ -57,10 +57,6 @@ const (
 
 	stateUpdateTick = 10 * time.Minute
 
-	// audioBridgeMaxDelay delays sending audio for certain time, unless RTP packet is received.
-	// This is done because of audio cutoff at the beginning of calls observed in the wild.
-	audioBridgeMaxDelay = 1 * time.Second
-
 	inviteOkRetryInterval      = 250 * time.Millisecond // 1/2 of T1 for faster recovery
 	inviteOkRetryIntervalMax   = 3 * time.Second
 	inviteOKRetryAttempts      = 5
@@ -68,6 +64,11 @@ const (
 	inviteOkAckLateTimeout     = inviteOkRetryIntervalMax
 	authChallengeTimeout       = 30 * time.Second
 )
+
+// audioBridgeMaxDelay delays sending audio for certain time, unless RTP packet is received.
+// This is done because of audio cutoff at the beginning of calls observed in the wild.
+// A var so tests, whose UA sends no RTP, can shorten it.
+var audioBridgeMaxDelay = 1 * time.Second
 
 var allowHeader = sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, REFER, MESSAGE, OPTIONS, INFO, SUBSCRIBE")
 

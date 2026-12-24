@@ -425,6 +425,7 @@ func TestWatchCancelledInvite(t *testing.T) {
 }
 
 func TestOutboundMaxCallDuration(t *testing.T) {
+	t.Parallel()
 	const maxCallDuration = time.Second
 	const waitSlack = time.Second
 

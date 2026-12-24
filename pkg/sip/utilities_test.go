@@ -1097,7 +1097,7 @@ func NewTestSIP(t testing.TB, cfg TestSIPConfig) *testSIPHarness {
 			ListenIP:          localIP.String(),
 			LocalNet:          localIP.String() + "/24",
 			RTPPort:           rtcconfig.PortRange{Start: 20000, End: 30000},
-			MaxCpuUtilization: 0.99, // Higher threshold for tests to avoid false positives
+			MaxCpuUtilization: 1, // healthy before the first CPU sample, a second in
 			WsUrl:             "ws://localhost:7880",
 			ApiKey:            "test-api-key",
 			ApiSecret:         "test-api-secret-extend-to-32-bytes-minimum",
@@ -1112,15 +1112,6 @@ func NewTestSIP(t testing.TB, cfg TestSIPConfig) *testSIPHarness {
 		// Start the monitor so it reports healthy status
 		if err := cfg.Monitor.Start(cfg.Config); err != nil {
 			t.Fatalf("failed to start monitor: %v", err)
-		}
-		// Wait for CPU stats to initialize and health check to pass
-		// The monitor samples CPU asynchronously, so we need to wait for the first sample
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if cfg.Monitor.Health() == stats.HealthOK {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
 		}
 		t.Cleanup(func() {
 			cfg.Monitor.Stop()

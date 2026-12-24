@@ -416,6 +416,7 @@ var codecConfigMap = map[string]codecConfig{
 }
 
 func TestMediaPortAudioRoundTrip(t *testing.T) {
+	t.Parallel()
 	// Production resampler delay is tiny but not deterministic; checkPCM needs a stable delay.
 	prevOpts := msdk.DefaultResampleOptions
 	msdk.DefaultResampleOptions = []msdk.ResampleOption{
@@ -629,6 +630,7 @@ func pushAudio(t testing.TB, w msdk.PCM16Writer) {
 }
 
 func TestMediaTimeout(t *testing.T) {
+	t.Parallel()
 	const (
 		codec   = "G722/8000"
 		timeout = time.Second / 4
