@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -469,6 +470,17 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	existing := cm.byLocalTag[cc.ID()]
 	cm.cmu.RUnlock()
 	if existing != nil && existing.cc.InviteCSeq() < cc.InviteCSeq() {
+		if !existing.reinviting.CompareAndSwap(false, true) {
+			existing.log().Warnw("rejecting overlapping reinvite", nil, "cseq", cc.InviteCSeq())
+			cc.RejectOverlappingReinvite()
+			return nil
+		}
+		defer existing.reinviting.Store(false)
+		if last := existing.cc.reinviteCSeq(); cc.InviteCSeq() < last { // cseq == last is a retransmission, accept
+			existing.log().Warnw("rejecting out of order reinvite", nil, "cseq", cc.InviteCSeq(), "lastCSeq", last)
+			cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
+			return nil
+		}
 		if existing.lateAnswerPending.Load() {
 			existing.log().Infow("rejecting reinvite, late answer pending", "cseq", cc.InviteCSeq())
 			cc.RejectAsKeepAlive(statusRequestPending, "Request Pending")
@@ -482,12 +494,16 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			}
 		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update inbound call SDP", err)
 			return nil
 		}
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(existing.cc.OwnSDP())
+		if len(answer) == 0 {
+			answer = existing.cc.OwnSDP() // no media yet
+		}
+		existing.cc.SetOwnSDP(answer)
+		cc.AcceptAsKeepAlive(answer)
 		existing.cc.acceptedReinvite(req, cc.InviteCSeq(), sdpBodyFromRequest(req))
 		existing.state.EmitDialog(existing.cc.Dialog())
 		return nil
@@ -498,9 +514,18 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	oc := cm.getActiveCall(cc.ID())
 	newCSeq := cc.InviteCSeq()
 
-	// TODO(alexfish): Reply with an error if the new sequence number is
-	// strictly less than the existing one.
-	if oc != nil && oc.cc.InviteCSeq() < newCSeq {
+	if oc != nil {
+		if !oc.reinviting.CompareAndSwap(false, true) {
+			oc.log().Warnw("rejecting overlapping reinvite", nil, "cseq", newCSeq)
+			cc.RejectOverlappingReinvite()
+			return nil
+		}
+		defer oc.reinviting.Store(false)
+		if newCSeq < oc.cc.InviteCSeq() { // newCSeq == lastCSeq is a retransmission, accept
+			oc.log().Warnw("rejecting out of order reinvite", nil, "cseq", newCSeq, "lastCSeq", oc.cc.InviteCSeq())
+			cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
+			return nil
+		}
 		if oc.sipConf.requireSecure {
 			if !cm.handler.IsSecure(req) {
 				oc.log().Warnw("rejecting reinvite, secure calls must use TLS", nil, "transport", req.Transport(), "cseq", newCSeq)
@@ -515,14 +540,17 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			return nil
 		}
 		oc.log().Infow("accepting reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answer, err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update outbound call SDP", err)
 			return nil
 		}
+		if len(answer) == 0 {
+			answer = localSDP
+		}
 		oc.cc.RecordInvite(newCSeq)
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(localSDP)
-		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), localSDP)
+		cc.AcceptAsKeepAlive(answer)
+		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), answer)
 		oc.state.EmitDialog(oc.cc.Dialog())
 		return nil
 	}
@@ -860,6 +888,7 @@ type inboundCall struct {
 	done              atomic.Bool
 	started           core.Fuse
 	lateAnswerPending atomic.Bool // later offer generated, answer pending
+	reinviting        atomic.Bool // a re-INVITE of the remote side is being answered
 	stats             Stats
 	tsSkip            TimestampSkip
 	sigTs             SignalingTimestamps
@@ -1992,7 +2021,9 @@ func (c *inboundCall) Shutdown(ctx context.Context) {
 	c.closeWithTerm(ctx, stats.ServerError("shutdown"))
 }
 
-func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies a re-INVITE's offer and returns the answer, or
+// nil if the call has no media yet.
+func (c *inboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mmu.Lock()
@@ -2000,10 +2031,9 @@ func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mmu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	return mp.GenerateAnswer(body)
 }
 
 func (c *inboundCall) closeMedia() {
@@ -2322,9 +2352,9 @@ type sipInbound struct {
 	lastSDP         []byte
 	inviteOk        *sip.Response
 	nextRequestCSeq uint32
-	remoteCSeq      uint32 // highest CSeq of an accepted re-INVITE
-	remoteSDP       []byte // SDP of the last accepted re-INVITE
-	remoteTarget    string // Contact of the last accepted re-INVITE that had one
+	remoteCSeq      atomic.Uint32 // highest CSeq of an accepted re-INVITE; written under mu, read without it
+	remoteSDP       []byte        // SDP of the last accepted re-INVITE
+	remoteTarget    string        // Contact of the last accepted re-INVITE that had one
 	referCseq       uint32
 	ringing         chan struct{}
 	acked           core.Fuse
@@ -2412,7 +2442,7 @@ func (c *sipInbound) respond(status sip.StatusCode, reason string) bool {
 	return c.respondWithData(status, reason, "", nil)
 }
 
-func (c *sipInbound) respondWithData(status sip.StatusCode, reason string, contentType string, body []byte) bool {
+func (c *sipInbound) respondWithData(status sip.StatusCode, reason string, contentType string, body []byte, hdrs ...sip.Header) bool {
 	if c.inviteTx == nil {
 		return false
 	}
@@ -2427,6 +2457,9 @@ func (c *sipInbound) respondWithData(status sip.StatusCode, reason string, conte
 	}
 	r.AppendHeader(sip.HeaderClone(allowHeader))
 	r.AppendHeader(c.contact)
+	for _, h := range hdrs {
+		r.AppendHeader(h)
+	}
 	c.addExtraHeaders(r)
 	if err := c.inviteTx.Respond(r); err != nil {
 		return false
@@ -2498,6 +2531,10 @@ func (c *sipInbound) SIPCallID() string {
 
 func (c *sipInbound) InviteCSeq() uint32 {
 	return c.inviteCSeq
+}
+
+func (c *sipInbound) reinviteCSeq() uint32 {
+	return c.remoteCSeq.Load()
 }
 
 func (c *sipInbound) Transport() Transport {
@@ -2611,6 +2648,10 @@ func (c *sipInbound) RejectAsKeepAlive(status sip.StatusCode, reason string) {
 	c.respond(status, reason)
 }
 
+func (c *sipInbound) RejectOverlappingReinvite() {
+	c.respondWithData(sip.StatusInternalServerError, "", "", nil, sip.NewHeader("Retry-After", strconv.Itoa(rand.IntN(11))))
+}
+
 // RejectReinvite replies to a re-INVITE whose SDP could not be applied.
 // An SDPError means the peer offered something we do not support (for example
 // a T.38 m=image offer, or no common codec or SRTP profile). That is expected
@@ -2633,8 +2674,8 @@ func (c *sipInbound) RejectReinvite(log logger.Logger, msg string, err error) {
 	c.RejectAsKeepAlive(sip.StatusNotAcceptableHere, reason)
 }
 
-// TODO(alexfish): Remove this function in favor once re-invites are
-// consistently responded to with the MediaPort's local SDP.
+// OwnSDP is the last SDP we sent: the answer, or the late offer, of the INVITE
+// or of the last accepted re-INVITE.
 func (c *sipInbound) OwnSDP() []byte {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

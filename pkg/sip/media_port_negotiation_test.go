@@ -15,6 +15,7 @@
 package sip
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	psdp "github.com/pion/sdp/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -186,9 +188,9 @@ func TestMediaPortCodecSet(t *testing.T) {
 	})
 }
 
-func TestMediaPortRejectsDifferentCodecOffer(t *testing.T) {
-	t.Skip("renegotiation is disabled: GenerateAnswer returns the prior answer when one already exists")
-	// TODO: change this test to confirm renegotiation when it's enabled
+// A re-INVITE that changes the codec gets a new answer: the same o= session ID,
+// one version higher. One that changes nothing gets the last answer unchanged.
+func TestMediaPortReinviteCodecChange(t *testing.T) {
 	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
 		IP:     newIP("127.0.0.1"),
 		Codecs: testCodecSet(g711.ULawSDPNameOnly, g722.SDPNameOnly),
@@ -196,26 +198,80 @@ func TestMediaPortRejectsDifferentCodecOffer(t *testing.T) {
 
 	sdpA := sdpWithMedia("m=audio 5004 RTP/AVP 0", "a=rtpmap:0 PCMU/8000")
 	sdpB := sdpWithMedia("m=audio 5004 RTP/AVP 9", "a=rtpmap:9 G722/8000")
+	origin := func(answer []byte) psdp.Origin {
+		var d psdp.SessionDescription
+		require.NoError(t, d.Unmarshal(answer))
+		return d.Origin
+	}
 
-	// Offer codec A
-	answer, err := m.GenerateAnswer(sdpA)
+	answerA, err := m.GenerateAnswer(sdpA)
 	require.NoError(t, err)
-	require.Equal(t, g711.ULawSDPNameAndRate, answerCodec(t, answer))
+	require.Equal(t, g711.ULawSDPNameAndRate, answerCodec(t, answerA))
+	first := origin(answerA)
+	pipeline := m.pipeline
 
-	// Attempt to offer only codec B, expect failure
-	answer, err = m.GenerateAnswer(sdpB)
+	// The same offer again, as in a session refresh.
+	again, err := m.GenerateAnswer(sdpA)
+	require.NoError(t, err)
+	require.Equal(t, answerA, again)
+	require.Same(t, pipeline, m.pipeline, "an unchanged offer must not rebuild the pipeline")
+
+	// Only G722: renegotiate.
+	answerB, err := m.GenerateAnswer(sdpB)
+	require.NoError(t, err)
+	require.Equal(t, g722.SDPNameAndRate, answerCodec(t, answerB))
+	require.Equal(t, g722.SDPNameAndRate, m.NegotiatedAudio().Info.SDPFullName())
+	require.NotSame(t, pipeline, m.pipeline, "a codec change must rebuild the pipeline")
+	require.Equal(t, first.SessionID, origin(answerB).SessionID)
+	require.Equal(t, first.SessionVersion+1, origin(answerB).SessionVersion)
+	local, err := m.GetLocalSDP()
+	require.NoError(t, err)
+	require.Equal(t, answerB, local)
+
+	// And back.
+	answerA, err = m.GenerateAnswer(sdpA)
+	require.NoError(t, err)
+	require.Equal(t, g711.ULawSDPNameAndRate, answerCodec(t, answerA))
+	require.Equal(t, first.SessionID, origin(answerA).SessionID)
+	require.Equal(t, first.SessionVersion+2, origin(answerA).SessionVersion)
+
+	// An offer with no common codec is rejected, and the session stays as it was.
+	_, err = m.GenerateAnswer(sdpWithMedia("m=audio 5004 RTP/AVP 8", "a=rtpmap:8 PCMA/8000"))
 	require.ErrorIs(t, err, sdp.ErrNoCommonMedia)
+	require.Equal(t, g711.ULawSDPNameAndRate, m.NegotiatedAudio().Info.SDPFullName())
+}
 
-	// Offer codec A again, expect success
-	answer, err = m.GenerateAnswer(sdpA)
-	require.NoError(t, err)
-	require.Equal(t, g711.ULawSDPNameAndRate, answerCodec(t, answer))
+// With IgnoreLocalAddrInSDP, symmetric RTP follows the address of each SDP, for
+// an address-only change and for one that rebuilds the pipeline alike.
+func TestMediaPortSymmetricFollowsRemote(t *testing.T) {
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
+		IP:                   newIP("127.0.0.1"),
+		Codecs:               testCodecSet(g711.ULawSDPNameOnly, g722.SDPNameOnly),
+		IgnoreLocalAddrInSDP: true,
+	}, RoomSampleRate)
+	ulaw := []string{"m=audio 5004 RTP/AVP 0", "a=rtpmap:0 PCMU/8000"}
+	g722Media := []string{"m=audio 5004 RTP/AVP 9", "a=rtpmap:9 G722/8000"}
+	for _, step := range []struct {
+		addr      string
+		media     []string
+		symmetric bool
+	}{
+		{"203.0.113.5", ulaw, false},
+		{"10.0.0.8", ulaw, true},      // address only
+		{"203.0.113.5", ulaw, false},  // address only
+		{"10.0.0.8", g722Media, true}, // rebuild
+		{"203.0.113.5", g722Media, false},
+	} {
+		offer := bytes.Replace(sdpWithMedia(step.media[0], step.media[1:]...), []byte("c=IN IP4 127.0.0.1"), []byte("c=IN IP4 "+step.addr), 1)
+		_, err := m.GenerateAnswer(offer)
+		require.NoError(t, err)
+		require.Equal(t, step.symmetric, m.port.symmetric.Load(), "remote %s", step.addr)
+	}
 }
 
 // Renegotiation rebuilds the pipeline under the same port and keeps audio flowing,
 // including across a codec change that moves the encoder's sample rate.
 func TestMediaPortRenegotiation(t *testing.T) {
-	t.Skip("renegotiation is disabled: GenerateAnswer returns the prior answer when one already exists")
 	t.Run("repeated", func(t *testing.T) {
 		m1, m2 := newMediaPair(t, nil, nil, "", RoomSampleRate)
 
@@ -268,10 +324,35 @@ func TestMediaPortRenegotiation(t *testing.T) {
 	})
 }
 
+// A renegotiation whose pipeline cannot be built fails, and the call keeps its media.
+func TestMediaPortRenegotiationBuildFailure(t *testing.T) {
+	m1, m2 := newMediaPair(t, nil, nil, g711.ULawSDPNameOnly, RoomSampleRate)
+	recv1 := &recvBuffer{}
+	m1.WriteInboundAudioTo(recv1)
+	recv2 := &recvBuffer{}
+	m2.WriteInboundAudioTo(recv2)
+	requireAudioFlows(t, m1, recv2)
+	requireAudioFlows(t, m2, recv1)
+
+	local, err := m2.GetLocalSDP()
+	require.NoError(t, err)
+	var desc psdp.SessionDescription
+	require.NoError(t, desc.Unmarshal(local))
+
+	// A new payload type with a config the codec rejects: no decoder can be built.
+	mc := *m2.negotiated
+	mc.Audio.Type = 96
+	mc.Audio.Info.CodecConfig.SampleRate = 16000 // G.711 is 8 kHz only
+	require.Error(t, m2.configure(&mc, &desc))
+
+	requireAudioFlows(t, m1, recv2)
+	requireAudioFlows(t, m2, recv1)
+}
+
 // A peer that will not receive (RFC 3264 a=sendonly, or the legacy c=0.0.0.0) stops our
 // media without stopping theirs, and resumes on the next offer.
 func TestMediaPortHold(t *testing.T) {
-	t.Skip("hold requires renegotiation: configure returns without rebuilding when a pipeline already exists")
+	t.Skip("hold is not supported yet (holdEnabled)")
 	cases := []struct {
 		name string
 		hold func(t *testing.T, offer string) string

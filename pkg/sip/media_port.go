@@ -25,6 +25,7 @@ import (
 	"os"
 	"regexp"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -398,6 +399,14 @@ type MediaOptions struct {
 	TimestampSkip *TimestampSkip
 }
 
+// symmetricFor reports whether RTP should go to the source of the peer's RTP
+// rather than to remote. It is recomputed for each remote address: a private
+// address in one re-INVITE must not keep it on after a later one advertises
+// a public address.
+func (o *MediaOptions) symmetricFor(remote netip.AddrPort) bool {
+	return o.SymmetricRTP || (o.IgnoreLocalAddrInSDP && remote.Addr().IsPrivate())
+}
+
 func (o *MediaOptions) ApplyDefaults() {
 	if o.MediaTimeoutInitial <= 0 {
 		o.MediaTimeoutInitial = defaultMediaTimeoutInitial
@@ -552,11 +561,12 @@ type mediaPort struct {
 	encryption       sdp.Encryption
 	localCrypto      []srtp.Profile // our SRTP material, generated once per port
 
-	mu         sync.RWMutex
-	pipeline   *mediaPortPipeline
-	localSDP   []byte
-	offer      *sdp.Offer
-	negotiated *sdp.MediaConfig
+	mu          sync.RWMutex
+	pipeline    *mediaPortPipeline
+	localSDP    []byte
+	localOrigin psdp.Origin
+	offer       *sdp.Offer
+	negotiated  *sdp.MediaConfig
 
 	audioIn  *msdk.WriteCloserSwitch[msdk.PCM16Sample] // SIP RTP -> LK PCM
 	audioOut *msdk.WriteCloserSwitch[msdk.PCM16Sample] // LK PCM -> SIP RTP
@@ -823,15 +833,17 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 		return nil, SDPError{Err: err}
 	}
 
-	answerData, err := answer.SDP.Marshal()
-	if err != nil {
+	p.mu.RLock()
+	if len(p.localSDP) != 0 { // Established session
+		answer.SDP.Origin.SessionID = p.localOrigin.SessionID
+		answer.SDP.Origin.SessionVersion = p.localOrigin.SessionVersion + 1
+	}
+	p.mu.RUnlock()
+
+	if err = p.configure(mc, &answer.SDP); err != nil {
 		return nil, err
 	}
-	err = p.configure(mc, answerData)
-	if err != nil {
-		return nil, err
-	}
-	return answerData, nil
+	return p.GetLocalSDP()
 }
 
 func (p *mediaPort) ProcessAnswer(answerData []byte) error {
@@ -856,12 +868,7 @@ func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 		return SDPError{Err: err}
 	}
 
-	localSDPBytes, err := localSDP.Marshal()
-	if err != nil {
-		return err
-	}
-
-	err = p.configure(mc, localSDPBytes)
+	err = p.configure(mc, localSDP)
 	if err != nil {
 		return err
 	}
@@ -918,13 +925,17 @@ func parseAnswerWith(log logger.Logger, mon *stats.CallMonitor, codecs *msdk.Cod
 
 // Building pipeline
 
-func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
+func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP *psdp.SessionDescription) error {
 	// Map the durable udpConn + WriteCloserSwitch anchors onto a fresh mediaPortPipeline.
 	// Rebuild from scratch under mu: closePipelineLocked (soft-closes the session via udpConn),
 	// Reopen the port, then Configure a new generation and Swap TX leaves into the anchors.
 
 	if c.Audio.Codec == nil {
 		return SDPError{Err: errors.New("no audio codec selected")}
+	}
+	localData, err := localSDP.Marshal()
+	if err != nil {
+		return err
 	}
 
 	p.mu.Lock() // No concurrent rebuilding of the pipeline
@@ -955,6 +966,7 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 			hold = true
 		} else {
 			p.port.SetDst(netip.AddrPortFrom(c.Remote.Addr(), c.Remote.Port()))
+			p.port.SetSymmetric(p.opts.symmetricFor(c.Remote))
 			p.negotiated.Remote = c.Remote
 		}
 	}
@@ -976,17 +988,8 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 	}
 	if changeSetSummary.shouldReconfigure() {
 		if changeSetSummary != changeSetNew {
-			// Explicitly disable renegotiation for now
-			// Compatibility to today's behavior: return 200 OK, but don't reconfigure the pipeline
-			return nil
+			p.log.Infow("renegotiating media", "changes", changeSetSummary.String())
 		}
-
-		p.closePipelineLocked()
-		audioToPort = nil
-		dtmfToPort = nil
-		p.port.stopDiscarding() // Needs readDeadline. Must be ahead of Reopen() and NewMediaPortPipeline()
-		p.port.Reopen()         // Allow reads from socket again
-
 		pipelineConfig := &MediaPortPipelineConfig{
 			log:       p.log,
 			opts:      p.opts,
@@ -998,7 +1001,6 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 		newPipeline, err := NewMediaPortPipeline(
 			pipelineConfig,
 			c,
-			p.port,
 			p.audioIn,
 			p.dtmfIn,
 			p.audioOut.SampleRate(),
@@ -1007,10 +1009,20 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 			return err
 		}
 
-		audioToPort, dtmfToPort = newPipeline.GetConnectors() // These are not propagating Close()
+		// All is well, commit to change
+		p.closePipelineLocked()
+		audioToPort = nil
+		dtmfToPort = nil
+		p.port.stopDiscarding() // Needs readDeadline. Must be ahead of Reopen() and Start()
+		p.port.Reopen()         // Allow reads from socket again after closePipelineLocked()
+		if err = newPipeline.Start(p.port); err != nil {
+			_ = newPipeline.Close()
+			return err
+		}
 		p.pipeline = newPipeline
-
-		p.localSDP = localSDP // TODO: Move to end of function when reconfiguring is supported
+		audioToPort, dtmfToPort = newPipeline.GetConnectors() // These are not propagating Close()
+		p.localSDP = localData
+		p.localOrigin = localSDP.Origin
 	}
 	p.negotiated = c
 	return nil
@@ -1072,6 +1084,18 @@ func NewChangeSetSummary(current, new *sdp.MediaConfig) ChangeSetSummary {
 
 func (c ChangeSetSummary) shouldReconfigure() bool {
 	return c&(changeSetNew|changeSetAudioCodec|changeSetDTMF|changeSetCrypto) != 0
+}
+
+// String lists the changes, for logs.
+func (c ChangeSetSummary) String() string {
+	names := []string{"new", "audio-codec", "dtmf", "crypto", "local-addr", "remote-addr", "peer-direction"}
+	var out []string
+	for i, name := range names {
+		if c&(1<<i) != 0 {
+			out = append(out, name)
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 func (c ChangeSetSummary) includes(feature ChangeSetSummary) bool {
