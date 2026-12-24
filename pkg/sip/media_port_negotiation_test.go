@@ -15,6 +15,7 @@
 package sip
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"strings"
@@ -238,6 +239,34 @@ func TestMediaPortReinviteCodecChange(t *testing.T) {
 	_, err = m.GenerateAnswer(sdpWithMedia("m=audio 5004 RTP/AVP 8", "a=rtpmap:8 PCMA/8000"))
 	require.ErrorIs(t, err, sdp.ErrNoCommonMedia)
 	require.Equal(t, g711.ULawSDPNameAndRate, m.NegotiatedAudio().Info.SDPFullName())
+}
+
+// With IgnoreLocalAddrInSDP, symmetric RTP follows the address of each SDP, for
+// an address-only change and for one that rebuilds the pipeline alike.
+func TestMediaPortSymmetricFollowsRemote(t *testing.T) {
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
+		IP:                   newIP("127.0.0.1"),
+		Codecs:               testCodecSet(g711.ULawSDPNameOnly, g722.SDPNameOnly),
+		IgnoreLocalAddrInSDP: true,
+	}, RoomSampleRate)
+	ulaw := []string{"m=audio 5004 RTP/AVP 0", "a=rtpmap:0 PCMU/8000"}
+	g722Media := []string{"m=audio 5004 RTP/AVP 9", "a=rtpmap:9 G722/8000"}
+	for _, step := range []struct {
+		addr      string
+		media     []string
+		symmetric bool
+	}{
+		{"203.0.113.5", ulaw, false},
+		{"10.0.0.8", ulaw, true},      // address only
+		{"203.0.113.5", ulaw, false},  // address only
+		{"10.0.0.8", g722Media, true}, // rebuild
+		{"203.0.113.5", g722Media, false},
+	} {
+		offer := bytes.Replace(sdpWithMedia(step.media[0], step.media[1:]...), []byte("c=IN IP4 127.0.0.1"), []byte("c=IN IP4 "+step.addr), 1)
+		_, err := m.GenerateAnswer(offer)
+		require.NoError(t, err)
+		require.Equal(t, step.symmetric, m.port.symmetric.Load(), "remote %s", step.addr)
+	}
 }
 
 // Renegotiation rebuilds the pipeline under the same port and keeps audio flowing,

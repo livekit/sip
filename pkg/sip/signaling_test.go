@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -829,6 +830,58 @@ func requireReinviteRetransmitAccepted(t *testing.T, st *serviceTest, call *sipU
 	require.Equal(t, codec, m.NegotiatedAudio().Info.SDPFullName())
 }
 
+// requireOverlappingReinviteRejected sends a re-INVITE while another one is
+// being answered (busy is set), and expects a 500 with a Retry-After of 0 to 10
+// seconds that changes nothing. Once busy clears, the next re-INVITE is answered.
+func requireOverlappingReinviteRejected(t *testing.T, st *serviceTest, call *sipUADialogTest, m MediaPort, inbound bool, busy *atomic.Bool) {
+	t.Helper()
+	codec := m.NegotiatedAudio().Info.SDPFullName()
+	busy.Store(true)
+	req, _, err := call.Invite(incompatibleCodecOffer(t, netip.MustParseAddrPort("9.8.7.6:12345"), m))
+	require.NoError(t, err)
+	resp := st.TestUA.TransactionRequest(t, req, inbound)
+	busy.Store(false)
+	require.Equal(t, sip.StatusInternalServerError, resp.StatusCode, "an overlapping re-INVITE must be rejected")
+	retry := resp.GetHeader("Retry-After")
+	require.NotNil(t, retry, "RFC 3261 section 14.2 asks for a Retry-After")
+	sec, err := strconv.Atoi(retry.Value())
+	require.NoError(t, err)
+	require.True(t, sec >= 0 && sec <= 10, "Retry-After %d is not in 0..10", sec)
+	require.Equal(t, codec, m.NegotiatedAudio().Info.SDPFullName(), "a rejected re-INVITE must not change the codec")
+
+	req, _, err = call.Invite(call.localSDP)
+	require.NoError(t, err)
+	resp = st.TestUA.TransactionRequest(t, req, inbound)
+	require.Equal(t, sip.StatusCode(200), resp.StatusCode)
+}
+
+// requireLateOfferReinvite sends a re-INVITE without an offer. The 200 OK must
+// carry an offer, and the answer in the ACK, which moves the RTP address, must
+// be applied (RFC 3261 section 14.1, RFC 3264).
+func requireLateOfferReinvite(t *testing.T, st *serviceTest, call *sipUADialogTest, m MediaPort) {
+	t.Helper()
+	req := call.NewRequest(sip.INVITE) // no body, no Content-Type
+	tx, err := st.TestUA.Client.TransactionRequest(req)
+	require.NoError(t, err)
+	defer tx.Terminate()
+	resp := getFinalResponseOrFail(t, nil, tx)
+	require.Equal(t, sip.StatusCode(200), resp.StatusCode, "a re-INVITE without an offer should get 200 OK")
+	offer := requireOffer(t, resp)
+
+	updatedRemote := netip.MustParseAddrPort("9.8.7.6:23456")
+	answer, _, err := offer.Answer(updatedRemote.Addr(), int(updatedRemote.Port()), sdp.EncryptionNone)
+	require.NoError(t, err)
+	body, err := answer.SDP.Marshal()
+	require.NoError(t, err)
+	ack := sip.NewAckRequest(req, resp, body)
+	ack.AppendHeader(sip.NewHeader("Content-Type", contentTypeSDP))
+	require.NoError(t, st.TestUA.Client.WriteRequest(ack))
+
+	require.Eventually(t, func() bool {
+		return getMediaPortRemoteAddr(t, m) == updatedRemote
+	}, 2*time.Second, 10*time.Millisecond, "the answer in the ACK must be applied")
+}
+
 // incompatibleCodecOffer builds an SDP offer whose only audio codec is not the
 // one already negotiated on m.
 func incompatibleCodecOffer(t *testing.T, addr netip.AddrPort, m MediaPort) []byte {
@@ -935,6 +988,18 @@ func TestReinvite(t *testing.T) {
 			call, ic := st.CreateInboundCall(t)
 			requireReinviteRetransmitAccepted(t, st, call, ic.media, true)
 		})
+
+		t.Run("late_offer", func(t *testing.T) {
+			t.Parallel()
+			call, ic := st.CreateInboundCall(t)
+			requireLateOfferReinvite(t, st, call, ic.media)
+		})
+
+		t.Run("overlapping", func(t *testing.T) {
+			t.Parallel()
+			call, ic := st.CreateInboundCall(t)
+			requireOverlappingReinviteRejected(t, st, call, ic.media, true, &ic.reinviting)
+		})
 	})
 	t.Run("outbound", func(t *testing.T) {
 		t.Parallel()
@@ -1020,6 +1085,18 @@ func TestReinvite(t *testing.T) {
 			t.Parallel()
 			call, oc, _ := st.CreateOutboundCall(t)
 			requireReinviteRetransmitAccepted(t, st, call, oc.media, false)
+		})
+
+		t.Run("late_offer", func(t *testing.T) {
+			t.Parallel()
+			call, oc, _ := st.CreateOutboundCall(t)
+			requireLateOfferReinvite(t, st, call, oc.media)
+		})
+
+		t.Run("overlapping", func(t *testing.T) {
+			t.Parallel()
+			call, oc, _ := st.CreateOutboundCall(t)
+			requireOverlappingReinviteRejected(t, st, call, oc.media, false, &oc.reinviting)
 		})
 	})
 }

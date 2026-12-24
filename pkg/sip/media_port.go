@@ -399,6 +399,14 @@ type MediaOptions struct {
 	TimestampSkip *TimestampSkip
 }
 
+// symmetricFor reports whether RTP should go to the source of the peer's RTP
+// rather than to remote. It is recomputed for each remote address: a private
+// address in one re-INVITE must not keep it on after a later one advertises
+// a public address.
+func (o *MediaOptions) symmetricFor(remote netip.AddrPort) bool {
+	return o.SymmetricRTP || (o.IgnoreLocalAddrInSDP && remote.Addr().IsPrivate())
+}
+
 func (o *MediaOptions) ApplyDefaults() {
 	if o.MediaTimeoutInitial <= 0 {
 		o.MediaTimeoutInitial = defaultMediaTimeoutInitial
@@ -958,6 +966,7 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP *psdp.SessionDescript
 			hold = true
 		} else {
 			p.port.SetDst(netip.AddrPortFrom(c.Remote.Addr(), c.Remote.Port()))
+			p.port.SetSymmetric(p.opts.symmetricFor(c.Remote))
 			p.negotiated.Remote = c.Remote
 		}
 	}

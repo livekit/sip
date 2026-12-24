@@ -86,6 +86,7 @@ type outboundCall struct {
 	projectID string
 
 	byeReceived atomic.Bool // EventByeReceived was emitted
+	reinviting  atomic.Bool // a re-INVITE of the remote side is being answered
 
 	mu         sync.RWMutex
 	mon        *stats.CallMonitor

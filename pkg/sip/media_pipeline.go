@@ -70,9 +70,7 @@ func NewMediaPortPipeline(
 // of the media config, and reads RTP from the port.
 func (p *mediaPortPipeline) Start(port *udpConn) error {
 	port.SetDst(p.mc.Remote)
-	if p.conf.opts.IgnoreLocalAddrInSDP && p.mc.Remote.Addr().IsPrivate() {
-		port.SetSymmetric(true) // Already initialized with opts, turn on for edge case
-	}
+	port.SetSymmetric(p.conf.opts.symmetricFor(p.mc.Remote))
 	if p.mc.Crypto != nil {
 		sess, err := srtp.NewSession(p.conf.log, port, p.mc.Crypto)
 		if err != nil {

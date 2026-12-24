@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -469,6 +470,12 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	existing := cm.byLocalTag[cc.ID()]
 	cm.cmu.RUnlock()
 	if existing != nil && existing.cc.InviteCSeq() < cc.InviteCSeq() {
+		if !existing.reinviting.CompareAndSwap(false, true) {
+			existing.log().Warnw("rejecting overlapping reinvite", nil, "cseq", cc.InviteCSeq())
+			cc.RejectOverlappingReinvite()
+			return nil
+		}
+		defer existing.reinviting.Store(false)
 		if last := existing.cc.reinviteCSeq(); cc.InviteCSeq() < last { // cseq == last is a retransmission, accept
 			existing.log().Warnw("rejecting out of order reinvite", nil, "cseq", cc.InviteCSeq(), "lastCSeq", last)
 			cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
@@ -507,12 +514,18 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	oc := cm.getActiveCall(cc.ID())
 	newCSeq := cc.InviteCSeq()
 
-	if oc != nil && newCSeq < oc.cc.InviteCSeq() { // newCSeq == lastCSeq is a retransmission, accept
-		oc.log().Warnw("rejecting out of order reinvite", nil, "cseq", newCSeq, "lastCSeq", oc.cc.InviteCSeq())
-		cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
-		return nil
-	}
 	if oc != nil {
+		if !oc.reinviting.CompareAndSwap(false, true) {
+			oc.log().Warnw("rejecting overlapping reinvite", nil, "cseq", newCSeq)
+			cc.RejectOverlappingReinvite()
+			return nil
+		}
+		defer oc.reinviting.Store(false)
+		if newCSeq < oc.cc.InviteCSeq() { // newCSeq == lastCSeq is a retransmission, accept
+			oc.log().Warnw("rejecting out of order reinvite", nil, "cseq", newCSeq, "lastCSeq", oc.cc.InviteCSeq())
+			cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
+			return nil
+		}
 		if oc.sipConf.requireSecure {
 			if !cm.handler.IsSecure(req) {
 				oc.log().Warnw("rejecting reinvite, secure calls must use TLS", nil, "transport", req.Transport(), "cseq", newCSeq)
@@ -875,6 +888,7 @@ type inboundCall struct {
 	done              atomic.Bool
 	started           core.Fuse
 	lateAnswerPending atomic.Bool // later offer generated, answer pending
+	reinviting        atomic.Bool // a re-INVITE of the remote side is being answered
 	stats             Stats
 	tsSkip            TimestampSkip
 	sigTs             SignalingTimestamps
@@ -2428,7 +2442,7 @@ func (c *sipInbound) respond(status sip.StatusCode, reason string) bool {
 	return c.respondWithData(status, reason, "", nil)
 }
 
-func (c *sipInbound) respondWithData(status sip.StatusCode, reason string, contentType string, body []byte) bool {
+func (c *sipInbound) respondWithData(status sip.StatusCode, reason string, contentType string, body []byte, hdrs ...sip.Header) bool {
 	if c.inviteTx == nil {
 		return false
 	}
@@ -2443,6 +2457,9 @@ func (c *sipInbound) respondWithData(status sip.StatusCode, reason string, conte
 	}
 	r.AppendHeader(sip.HeaderClone(allowHeader))
 	r.AppendHeader(c.contact)
+	for _, h := range hdrs {
+		r.AppendHeader(h)
+	}
 	c.addExtraHeaders(r)
 	if err := c.inviteTx.Respond(r); err != nil {
 		return false
@@ -2629,6 +2646,10 @@ func (c *sipInbound) AcceptAsKeepAlive(sdp []byte) {
 
 func (c *sipInbound) RejectAsKeepAlive(status sip.StatusCode, reason string) {
 	c.respond(status, reason)
+}
+
+func (c *sipInbound) RejectOverlappingReinvite() {
+	c.respondWithData(sip.StatusInternalServerError, "", "", nil, sip.NewHeader("Retry-After", strconv.Itoa(rand.IntN(11))))
 }
 
 // RejectReinvite replies to a re-INVITE whose SDP could not be applied.
