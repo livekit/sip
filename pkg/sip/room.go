@@ -209,6 +209,10 @@ type RoomInterface interface {
 	NewTrack() *mixer.Input
 	lksdk.RoomRPCInterface
 
+	// SendData publishes a data packet to the room. It is a no-op before the
+	// room is ready and after it is closed.
+	SendData(data lksdk.DataPacket, opts ...lksdk.DataPublishOption) error
+
 	// WriteOutboundAudioTo tells the room where to send audio to.
 	// Returns the previously-set writer (if one exists).
 	WriteOutboundAudioTo(w msdk.PCM16Writer) msdk.PCM16Writer

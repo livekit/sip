@@ -392,6 +392,17 @@ func (c *outboundCall) EndCall(ctx context.Context, headers map[string]string) e
 	return nil
 }
 
+// SendInfo implements CallInterface.
+func (c *outboundCall) SendInfo(ctx context.Context, opts SendInfoOptions) (*sip.Response, error) {
+	return c.cc.sendInfo(ctx, opts)
+}
+
+// handleInfo answers an in-dialog INFO from the peer and forwards it to the
+// room. The room is always set before the INVITE goes out.
+func (c *outboundCall) handleInfo(req *sip.Request, tx sip.ServerTransaction) {
+	handleInboundInfo(c.log(), c.lkRoom, req, tx)
+}
+
 func (c *outboundCall) printStats() {
 	c.stats.Log(c.log(), c.callStart)
 }
@@ -1056,9 +1067,10 @@ type sipOutbound struct {
 	referCseq        uint32
 	referDone        chan error
 	latestInviteCSeq uint32
-	remoteSDP        []byte // SDP of the last accepted re-INVITE
-	localSDP         []byte // SDP this side answered the last accepted re-INVITE with
-	remoteTarget     string // Contact of the last accepted re-INVITE that had one
+	remoteSDP        []byte   // SDP of the last accepted re-INVITE
+	localSDP         []byte   // SDP this side answered the last accepted re-INVITE with
+	remoteTarget     string   // Contact of the last accepted re-INVITE that had one
+	remoteTargetURI  *sip.Uri // parsed Contact address of the same re-INVITE
 
 	emit        func(SignalingEvent)    // reports signaling events; nil if not set
 	provisional map[sip.StatusCode]bool // 1xx codes already reported
@@ -1605,6 +1617,41 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 	}
 
 	return waitReferResult(ctx, c.log, callDone, c.referDone)
+}
+
+// sendInfo sends an in-dialog INFO on the established call and waits for the
+// peer's final response, which it returns for any status.
+func (c *sipOutbound) sendInfo(ctx context.Context, opts SendInfoOptions) (*sip.Response, error) {
+	c.mu.Lock()
+
+	if c.invite == nil || c.inviteOk == nil {
+		c.mu.Unlock()
+		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "can't send INFO on non established call") // call wasn't established
+	}
+
+	if c.closing.IsBroken() {
+		c.mu.Unlock()
+		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "can't send INFO on hung up call")
+	}
+
+	// The dialog lock is held while the call rings, so the RPC may have expired
+	// during the wait: never send an INFO nobody waits for anymore.
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return nil, psrpc.NewError(psrpc.Canceled, err)
+	}
+
+	headers := opts.Headers
+	if c.getHeaders != nil {
+		headers = c.getHeaders(headers)
+	}
+
+	req := NewInfoRequest(c.invite, c.inviteOk, c.contact, opts.ContentType, opts.Body, headers)
+	applyRemoteTarget(req, c.remoteTargetURI)
+	c.setCSeq(req)
+	c.mu.Unlock()
+
+	return sendInfo(ctx, c, req, c.closing.Watch())
 }
 
 func (c *sipOutbound) handleNotify(req *sip.Request, tx sip.ServerTransaction) error {

@@ -621,6 +621,20 @@ func (cm *callManager) onOutboundNotify(req *sip.Request, tx sip.ServerTransacti
 }
 
 // TODO(alexfish): Move this into manager.go
+func (cm *callManager) onOutboundInfo(req *sip.Request, tx sip.ServerTransaction) bool {
+	tag, _ := GetLocalTagUAS(req)
+	cm.cmu.RLock()
+	call := cm.activeCalls[tag]
+	cm.cmu.RUnlock()
+	if call == nil {
+		return false
+	}
+
+	call.handleInfo(req, tx)
+	return true
+}
+
+// TODO(alexfish): Move this into manager.go
 func (cm *callManager) RegisterOutboundTransferSIPParticipant(sipCallID string, o *outboundCall) error {
 	return cm.handler.RegisterTransferSIPParticipantTopic(sipCallID)
 }

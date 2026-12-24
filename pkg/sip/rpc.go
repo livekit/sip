@@ -3,9 +3,13 @@ package sip
 import (
 	"context"
 	"strings"
+	"unicode"
 
+	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/livekit/roomrpc/siprpc"
+	"github.com/livekit/psrpc"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/livekit/sipgo/sip"
 )
 
 // getHeadersIgnore is a set of header that are filtered out of the participant RPC response.
@@ -73,6 +77,59 @@ func rpcEndCall(ctx context.Context, call CallInterface, r *siprpc.EndCallV1Requ
 	return &siprpc.EndCallV1Response{}, nil
 }
 
+// SendInfoOptions are the agent-provided parameters of the lk.sip.SendInfo RPC.
+type SendInfoOptions struct {
+	ContentType string            // Content-Type of the INFO body; required
+	Body        []byte            // INFO body, at most maxInfoBodySize
+	Headers     map[string]string // extra headers; none of infoReservedHeaders
+}
+
+func rpcSendInfo(ctx context.Context, call CallInterface, r *siprpc.SendInfoV1Request) (*siprpc.SendInfoV1Response, error) {
+	contentType := r.GetContentType()
+	if contentType == "" {
+		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "content_type is required")
+	}
+	if strings.ContainsFunc(contentType, unicode.IsControl) {
+		// The content type goes into a SIP header verbatim; control characters
+		// would allow header injection.
+		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "content_type must not contain control characters")
+	}
+	if len(r.GetBody()) > maxInfoRPCBodySize {
+		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "body must not exceed %d bytes over the room RPC, got %d", maxInfoRPCBodySize, len(r.GetBody()))
+	}
+	for k, v := range r.GetHeaders() {
+		if _, ok := infoReservedHeaders[strings.ToLower(k)]; ok {
+			return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "header %q is managed by the service and cannot be set", k)
+		}
+		if strings.ContainsFunc(k, unicode.IsControl) || strings.ContainsFunc(v, unicode.IsControl) {
+			// Header names and values go into the SIP message verbatim; control
+			// characters would allow header injection.
+			return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "header %q must not contain control characters", k)
+		}
+	}
+	resp, err := call.SendInfo(ctx, SendInfoOptions{
+		ContentType: contentType,
+		Body:        r.GetBody(),
+		Headers:     r.GetHeaders(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Any final status is the peer's answer to the INFO and goes back to the
+	// caller as data, not as an RPC error. The body is truncated to the RPC
+	// limit so the status and reason still reach the agent when the peer's
+	// reply is oversized.
+	body := resp.Body()
+	if len(body) > maxInfoRPCBodySize {
+		body = body[:maxInfoRPCBodySize]
+	}
+	return &siprpc.SendInfoV1Response{
+		StatusCode: livekit.SIPStatusCode(resp.StatusCode),
+		Reason:     resp.Reason,
+		Body:       body,
+	}, nil
+}
+
 func registerSignalingRPC(r RoomInterface, cc Signaling) error {
 	err := lksdk.RegisterRPCMethodJSON(r, "lk.sip.GetRemoteHeaders", func(ctx context.Context, r *siprpc.GetRemoteHeadersV1Request) (*siprpc.GetRemoteHeadersV1Response, error) {
 		return rpcGetHeaders(ctx, cc, r)
@@ -85,6 +142,10 @@ func registerSignalingRPC(r RoomInterface, cc Signaling) error {
 
 type CallInterface interface {
 	EndCall(ctx context.Context, headers map[string]string) error
+	// SendInfo sends an in-dialog INFO and waits for the peer's final
+	// response, which it returns for any status. It fails only if the call
+	// has no established dialog or the INFO got no final response.
+	SendInfo(ctx context.Context, opts SendInfoOptions) (*sip.Response, error)
 }
 
 func registerCallRPC(r RoomInterface, call CallInterface) error {
@@ -94,5 +155,7 @@ func registerCallRPC(r RoomInterface, call CallInterface) error {
 	if err != nil {
 		return err
 	}
-	return nil
+	return lksdk.RegisterRPCMethodJSON(r, "lk.sip.SendInfo", func(ctx context.Context, r *siprpc.SendInfoV1Request) (*siprpc.SendInfoV1Response, error) {
+		return rpcSendInfo(ctx, call, r)
+	})
 }

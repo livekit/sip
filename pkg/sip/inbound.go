@@ -835,6 +835,27 @@ func (cm *callManager) HandleNotify(log *slog.Logger, req *sip.Request, tx sip.S
 	}
 }
 
+// TODO(alexfish): Move this into manager.go
+func (cm *callManager) HandleInfo(log *slog.Logger, req *sip.Request, tx sip.ServerTransaction) {
+	tag, err := GetLocalTagUAS(req)
+	if err != nil {
+		_ = tx.Respond(newResponse(req, sip.StatusBadRequest, "", nil))
+		return
+	}
+
+	cm.cmu.RLock()
+	c := cm.byLocalTag[tag]
+	cm.cmu.RUnlock()
+	if c != nil {
+		c.handleInfo(req, tx)
+		return
+	}
+	if !cm.onOutboundInfo(req, tx) {
+		cm.log.Infow("INFO for non-existent call")
+		_ = tx.Respond(newResponse(req, sip.StatusCallTransactionDoesNotExists, "", nil))
+	}
+}
+
 type inboundCall struct {
 	cm                *callManager
 	tid               traceid.ID
@@ -1774,6 +1795,24 @@ func (c *inboundCall) EndCall(ctx context.Context, headers map[string]string) er
 	return nil
 }
 
+func (c *inboundCall) SendInfo(ctx context.Context, opts SendInfoOptions) (*sip.Response, error) {
+	return c.cc.SendInfo(ctx, opts)
+}
+
+// handleInfo answers an in-dialog INFO from the peer and forwards it to the
+// room. The room may be nil before the participant is created; the INFO is
+// still answered, there is just nowhere to forward it yet.
+func (c *inboundCall) handleInfo(req *sip.Request, tx sip.ServerTransaction) {
+	if c.requireSecure.Load() && !c.cm.handler.IsSecure(req) {
+		// Same policy as re-INVITE: a call that required TLS must not accept
+		// in-dialog requests over a plaintext transport.
+		c.log().Warnw("rejecting INFO, secure calls must use TLS", nil, "transport", req.Transport())
+		_ = tx.Respond(newResponse(req, sip.StatusForbidden, "", nil))
+		return
+	}
+	handleInboundInfo(c.log(), c.lkRoom, req, tx)
+}
+
 // close should only be called from handleInvite.
 func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	termCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) // Do not use ctx cancellation
@@ -2322,9 +2361,10 @@ type sipInbound struct {
 	lastSDP         []byte
 	inviteOk        *sip.Response
 	nextRequestCSeq uint32
-	remoteCSeq      uint32 // highest CSeq of an accepted re-INVITE
-	remoteSDP       []byte // SDP of the last accepted re-INVITE
-	remoteTarget    string // Contact of the last accepted re-INVITE that had one
+	remoteCSeq      uint32   // highest CSeq of an accepted re-INVITE
+	remoteSDP       []byte   // SDP of the last accepted re-INVITE
+	remoteTarget    string   // Contact of the last accepted re-INVITE that had one
+	remoteTargetURI *sip.Uri // parsed Contact address of the same re-INVITE
 	referCseq       uint32
 	ringing         chan struct{}
 	acked           core.Fuse
@@ -2962,6 +3002,36 @@ func (c *sipInbound) TransferCall(ctx context.Context, transferTo string, header
 	}
 
 	return waitReferResult(ctx, c.log, callDone, c.referDone)
+}
+
+// SendInfo sends an in-dialog INFO on the established call and waits for the
+// peer's final response, which it returns for any status.
+func (c *sipInbound) SendInfo(ctx context.Context, opts SendInfoOptions) (*sip.Response, error) {
+	req, err := c.newInfoReq(opts)
+	if err != nil {
+		return nil, err
+	}
+	return sendInfo(ctx, c, req, c.cm.closing.Watch())
+}
+
+func (c *sipInbound) newInfoReq(opts SendInfoOptions) (*sip.Request, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.invite == nil || c.inviteOk == nil {
+		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "can't send INFO on non established call") // call wasn't established
+	}
+
+	headers := c.fillHeaders(opts.Headers)
+
+	// This will effectively redirect future SIP requests to this server instance (if host address is not LB).
+	req := NewInfoRequest(c.invite, c.inviteOk, c.contact, opts.ContentType, opts.Body, headers)
+	c.setCSeq(req)
+	c.swapSrcDst(req)
+	// After swapSrcDst, which defaults the recipient to the original INVITE's
+	// Contact: a refreshed dialog target wins (RFC 3261 §12.2.2).
+	applyRemoteTarget(req, c.remoteTargetURI)
+	return req, nil
 }
 
 func (c *sipInbound) handleNotify(req *sip.Request, tx sip.ServerTransaction) error {
