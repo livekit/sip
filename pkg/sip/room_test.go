@@ -15,7 +15,10 @@
 package sip
 
 import (
+	"context"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -408,4 +411,31 @@ func (s *opusPackets) Close() error    { return nil }
 func (s *opusPackets) WriteSample(p opus.Sample) error {
 	s.got = append(s.got, slices.Clone(p))
 	return nil
+}
+
+// Connect must disconnect the underlying lksdk.Room when JoinWithContextAndToken fails;
+// otherwise the SDK participant's background workers (such as dataTrackSender.run) leak.
+func TestRoomConnectFailureDisconnectsSDKRoom(t *testing.T) {
+	r := NewRoom(logger.NewTestLogger(t), &RoomStats{})
+	defer r.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	err := r.Connect(ctx, &config.Config{}, RoomConfig{
+		WsUrl:    "ws://127.0.0.1:1",
+		Token:    "invalid-token",
+		RoomName: "leak-check-room",
+		Participant: ParticipantConfig{
+			Identity: "sip_leak_test",
+			Name:     "Leak Test",
+		},
+	})
+	require.Error(t, err)
+
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		return !strings.Contains(string(buf[:n]), "dataTrackSender")
+	}, 2*time.Second, 10*time.Millisecond, "failed Room.Connect must not leak SDK dataTrackSender goroutines")
 }
