@@ -813,6 +813,22 @@ func requireStaleReinviteRejected(t *testing.T, st *serviceTest, call *sipUADial
 	require.Equal(t, updatedRemote, getMediaPortRemoteAddr(t, m), "a stale re-INVITE must not change the RTP destination")
 }
 
+// requireReinviteRetransmitAccepted sends the same codec-changing re-INVITE twice,
+// as a peer does when our 200 OK is lost, and expects the same answer both times.
+func requireReinviteRetransmitAccepted(t *testing.T, st *serviceTest, call *sipUADialogTest, m MediaPort, inbound bool) {
+	t.Helper()
+	req, _, err := call.Invite(incompatibleCodecOffer(t, netip.MustParseAddrPort("9.8.7.6:12345"), m))
+	require.NoError(t, err)
+	first := st.TestUA.TransactionRequest(t, req, inbound)
+	require.Equal(t, sip.StatusCode(200), first.StatusCode)
+	codec := m.NegotiatedAudio().Info.SDPFullName()
+
+	again := st.TestUA.TransactionRequest(t, req, inbound)
+	require.Equal(t, sip.StatusCode(200), again.StatusCode, "a retransmitted re-INVITE must be answered again")
+	require.Equal(t, first.Body(), again.Body(), "a retransmission must get the same answer")
+	require.Equal(t, codec, m.NegotiatedAudio().Info.SDPFullName())
+}
+
 // incompatibleCodecOffer builds an SDP offer whose only audio codec is not the
 // one already negotiated on m.
 func incompatibleCodecOffer(t *testing.T, addr netip.AddrPort, m MediaPort) []byte {
@@ -913,6 +929,12 @@ func TestReinvite(t *testing.T) {
 			call, ic := st.CreateInboundCall(t)
 			requireStaleReinviteRejected(t, st, call, ic.media, true)
 		})
+
+		t.Run("retransmission", func(t *testing.T) {
+			t.Parallel()
+			call, ic := st.CreateInboundCall(t)
+			requireReinviteRetransmitAccepted(t, st, call, ic.media, true)
+		})
 	})
 	t.Run("outbound", func(t *testing.T) {
 		t.Parallel()
@@ -992,6 +1014,12 @@ func TestReinvite(t *testing.T) {
 			t.Parallel()
 			call, oc, _ := st.CreateOutboundCall(t)
 			requireStaleReinviteRejected(t, st, call, oc.media, false)
+		})
+
+		t.Run("retransmission", func(t *testing.T) {
+			t.Parallel()
+			call, oc, _ := st.CreateOutboundCall(t)
+			requireReinviteRetransmitAccepted(t, st, call, oc.media, false)
 		})
 	})
 }

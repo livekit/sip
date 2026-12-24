@@ -469,7 +469,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	existing := cm.byLocalTag[cc.ID()]
 	cm.cmu.RUnlock()
 	if existing != nil && existing.cc.InviteCSeq() < cc.InviteCSeq() {
-		if last := existing.cc.reinviteCSeq(); cc.InviteCSeq() <= last {
+		if last := existing.cc.reinviteCSeq(); cc.InviteCSeq() < last { // cseq == last is a retransmission, accept
 			existing.log().Warnw("rejecting out of order reinvite", nil, "cseq", cc.InviteCSeq(), "lastCSeq", last)
 			cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
 			return nil
@@ -507,7 +507,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 	oc := cm.getActiveCall(cc.ID())
 	newCSeq := cc.InviteCSeq()
 
-	if oc != nil && newCSeq <= oc.cc.InviteCSeq() {
+	if oc != nil && newCSeq < oc.cc.InviteCSeq() { // newCSeq == lastCSeq is a retransmission, accept
 		oc.log().Warnw("rejecting out of order reinvite", nil, "cseq", newCSeq, "lastCSeq", oc.cc.InviteCSeq())
 		cc.RejectAsKeepAlive(sip.StatusInternalServerError, "")
 		return nil
