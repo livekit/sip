@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/livekit/roomrpc/siprpc"
 	"github.com/livekit/sipgo/sip"
 	"github.com/stretchr/testify/require"
@@ -134,7 +135,12 @@ func TestRpcSendInfoTruncatesLargeResponseBody(t *testing.T) {
 	call := &recordingCall{infoResp: infoResponse(sip.StatusOK, "OK", make([]byte, maxInfoBodySize+100))}
 	resp, err := rpcSendInfo(t.Context(), call, &siprpc.SendInfoV1Request{ContentType: "application/json"})
 	require.NoError(t, err)
-	require.Len(t, resp.Body, maxInfoBodySize)
+	// The room RPC's JSON encoding caps payloads at 15 KiB, so the body is
+	// truncated to the RPC cap — well below the SIP-level cap — which keeps
+	// the peer's status and reason deliverable to the agent.
+	require.Len(t, resp.Body, maxInfoRPCBodySize)
+	require.Equal(t, livekit.SIPStatusCode(sip.StatusOK), resp.StatusCode, "the peer status must survive truncation")
+	require.Equal(t, "OK", resp.Reason)
 }
 
 func TestMaxInfoBodySize(t *testing.T) {

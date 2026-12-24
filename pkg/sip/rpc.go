@@ -94,12 +94,17 @@ func rpcSendInfo(ctx context.Context, call CallInterface, r *siprpc.SendInfoV1Re
 		// would allow header injection.
 		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "content_type must not contain control characters")
 	}
-	if len(r.GetBody()) > maxInfoBodySize {
-		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "body must not exceed %d bytes, got %d", maxInfoBodySize, len(r.GetBody()))
+	if len(r.GetBody()) > maxInfoRPCBodySize {
+		return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "body must not exceed %d bytes over the room RPC, got %d", maxInfoRPCBodySize, len(r.GetBody()))
 	}
-	for k := range r.GetHeaders() {
+	for k, v := range r.GetHeaders() {
 		if _, ok := infoReservedHeaders[strings.ToLower(k)]; ok {
 			return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "header %q is managed by the service and cannot be set", k)
+		}
+		if strings.ContainsFunc(k, unicode.IsControl) || strings.ContainsFunc(v, unicode.IsControl) {
+			// Header names and values go into the SIP message verbatim; control
+			// characters would allow header injection.
+			return nil, psrpc.NewErrorf(psrpc.InvalidArgument, "header %q must not contain control characters", k)
 		}
 	}
 	resp, err := call.SendInfo(ctx, SendInfoOptions{
@@ -111,10 +116,12 @@ func rpcSendInfo(ctx context.Context, call CallInterface, r *siprpc.SendInfoV1Re
 		return nil, err
 	}
 	// Any final status is the peer's answer to the INFO and goes back to the
-	// caller as data, not as an RPC error.
+	// caller as data, not as an RPC error. The body is truncated to the RPC
+	// limit so the status and reason still reach the agent when the peer's
+	// reply is oversized.
 	body := resp.Body()
-	if len(body) > maxInfoBodySize {
-		body = body[:maxInfoBodySize]
+	if len(body) > maxInfoRPCBodySize {
+		body = body[:maxInfoRPCBodySize]
 	}
 	return &siprpc.SendInfoV1Response{
 		StatusCode: livekit.SIPStatusCode(resp.StatusCode),

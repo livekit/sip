@@ -1067,9 +1067,10 @@ type sipOutbound struct {
 	referCseq        uint32
 	referDone        chan error
 	latestInviteCSeq uint32
-	remoteSDP        []byte // SDP of the last accepted re-INVITE
-	localSDP         []byte // SDP this side answered the last accepted re-INVITE with
-	remoteTarget     string // Contact of the last accepted re-INVITE that had one
+	remoteSDP        []byte   // SDP of the last accepted re-INVITE
+	localSDP         []byte   // SDP this side answered the last accepted re-INVITE with
+	remoteTarget     string   // Contact of the last accepted re-INVITE that had one
+	remoteTargetURI  *sip.Uri // parsed Contact address of the same re-INVITE
 
 	emit        func(SignalingEvent)    // reports signaling events; nil if not set
 	provisional map[sip.StatusCode]bool // 1xx codes already reported
@@ -1633,12 +1634,20 @@ func (c *sipOutbound) sendInfo(ctx context.Context, opts SendInfoOptions) (*sip.
 		return nil, psrpc.NewErrorf(psrpc.FailedPrecondition, "can't send INFO on hung up call")
 	}
 
+	// The dialog lock is held while the call rings, so the RPC may have expired
+	// during the wait: never send an INFO nobody waits for anymore.
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return nil, psrpc.NewError(psrpc.Canceled, err)
+	}
+
 	headers := opts.Headers
 	if c.getHeaders != nil {
 		headers = c.getHeaders(headers)
 	}
 
 	req := NewInfoRequest(c.invite, c.inviteOk, c.contact, opts.ContentType, opts.Body, headers)
+	applyRemoteTarget(req, c.remoteTargetURI)
 	c.setCSeq(req)
 	c.mu.Unlock()
 

@@ -395,6 +395,12 @@ func NewReferRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, c
 // channel; 64 KiB leaves ample room for any realistic INFO package.
 const maxInfoBodySize = 64 << 10
 
+// maxInfoRPCBodySize caps INFO bodies that cross the room RPC. The SDK
+// JSON-encodes the protobuf (base64 for bytes) and rejects payloads over
+// 15 KiB in both directions, so the raw limit keeps an encoded body, plus the
+// status and reason of a reply, under that transport cap.
+const maxInfoRPCBodySize = 10 << 10
+
 // infoReservedHeaders are the headers the service builds itself for an
 // in-dialog request. They are rejected in lk.sip.SendInfo and filtered out of
 // an inbound INFO before it reaches the room.
@@ -415,6 +421,17 @@ var infoReservedHeaders = map[string]struct{}{
 // NewInfoRequest builds an in-dialog INFO (RFC 2976) carrying body as
 // contentType. headers must not contain any of infoReservedHeaders; the caller
 // finishes the request with setCSeq and, inbound, swapSrcDst.
+// applyRemoteTarget points an in-dialog request at the Contact recorded by the
+// last accepted re-INVITE (RFC 3261 §12.2.2). Without a proxy route set the
+// request would otherwise keep going to the original dialog address and miss
+// a peer that moved.
+func applyRemoteTarget(req *sip.Request, target *sip.Uri) {
+	if target == nil {
+		return
+	}
+	req.Recipient = *target.Clone()
+}
+
 func NewInfoRequest(inviteRequest *sip.Request, inviteResponse *sip.Response, contactHeader *sip.ContactHeader, contentType string, body []byte, headers map[string]string) *sip.Request {
 	req := newDialogRequest(inviteRequest, inviteResponse, contactHeader, sip.INFO)
 
@@ -468,6 +485,11 @@ func sendRefer(ctx context.Context, c Signaling, req *sip.Request, stop <-chan s
 func sendInfo(ctx context.Context, c Signaling, req *sip.Request, stop <-chan struct{}) (*sip.Response, error) {
 	ctx, span := Tracer.Start(ctx, "sip.sendInfo")
 	defer span.End()
+	if err := ctx.Err(); err != nil {
+		// The RPC expired while waiting for the dialog: never start a SIP
+		// transaction for a request nobody is waiting on anymore.
+		return nil, psrpc.NewError(psrpc.Canceled, err)
+	}
 	tx, err := c.Transaction(req)
 	if err != nil {
 		return nil, maskDestinationError(err)

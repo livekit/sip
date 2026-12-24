@@ -244,23 +244,25 @@ func (c *sipInbound) acceptedReinvite(req *sip.Request, cseq uint32, sdp []byte)
 	if len(sdp) != 0 {
 		c.remoteSDP = slices.Clone(sdp)
 	}
-	if target := refreshedTarget(req); target != "" {
+	if target, targetURI := refreshedTarget(req); target != "" {
 		c.remoteTarget = target
+		c.remoteTargetURI = targetURI
 	}
 }
 
 // refreshedTarget returns the Contact URI of a re-INVITE, which replaces the
 // remote target of the dialog (RFC 3261 section 12.2.2), or "" without one.
 // A remote side that moved, for example to another of its servers, is only
-// reachable at the new target.
-func refreshedTarget(req *sip.Request) string {
+// reachable at the new target. The parsed Contact address is returned with it
+// so later in-dialog requests can be addressed there without re-parsing.
+func refreshedTarget(req *sip.Request) (string, *sip.Uri) {
 	if req == nil {
-		return ""
+		return "", nil
 	}
 	if h := req.Contact(); h != nil && h.Address.Host != "" {
-		return h.Address.String()
+		return h.Address.String(), h.Address.Clone()
 	}
-	return ""
+	return "", nil
 }
 
 // Dialog returns the dialog of an outbound call, nil before it was answered.
@@ -324,8 +326,9 @@ func (c *sipOutbound) established() bool {
 func (c *sipOutbound) acceptedReinvite(req *sip.Request, remote, local []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if target := refreshedTarget(req); target != "" {
+	if target, targetURI := refreshedTarget(req); target != "" {
 		c.remoteTarget = target
+		c.remoteTargetURI = targetURI
 	}
 	if len(remote) != 0 {
 		c.remoteSDP = slices.Clone(remote)

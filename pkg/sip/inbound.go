@@ -1803,6 +1803,13 @@ func (c *inboundCall) SendInfo(ctx context.Context, opts SendInfoOptions) (*sip.
 // room. The room may be nil before the participant is created; the INFO is
 // still answered, there is just nowhere to forward it yet.
 func (c *inboundCall) handleInfo(req *sip.Request, tx sip.ServerTransaction) {
+	if c.requireSecure.Load() && !c.cm.handler.IsSecure(req) {
+		// Same policy as re-INVITE: a call that required TLS must not accept
+		// in-dialog requests over a plaintext transport.
+		c.log().Warnw("rejecting INFO, secure calls must use TLS", nil, "transport", req.Transport())
+		_ = tx.Respond(newResponse(req, sip.StatusForbidden, "", nil))
+		return
+	}
 	handleInboundInfo(c.log(), c.lkRoom, req, tx)
 }
 
@@ -2354,9 +2361,10 @@ type sipInbound struct {
 	lastSDP         []byte
 	inviteOk        *sip.Response
 	nextRequestCSeq uint32
-	remoteCSeq      uint32 // highest CSeq of an accepted re-INVITE
-	remoteSDP       []byte // SDP of the last accepted re-INVITE
-	remoteTarget    string // Contact of the last accepted re-INVITE that had one
+	remoteCSeq      uint32   // highest CSeq of an accepted re-INVITE
+	remoteSDP       []byte   // SDP of the last accepted re-INVITE
+	remoteTarget    string   // Contact of the last accepted re-INVITE that had one
+	remoteTargetURI *sip.Uri // parsed Contact address of the same re-INVITE
 	referCseq       uint32
 	ringing         chan struct{}
 	acked           core.Fuse
@@ -3020,6 +3028,9 @@ func (c *sipInbound) newInfoReq(opts SendInfoOptions) (*sip.Request, error) {
 	req := NewInfoRequest(c.invite, c.inviteOk, c.contact, opts.ContentType, opts.Body, headers)
 	c.setCSeq(req)
 	c.swapSrcDst(req)
+	// After swapSrcDst, which defaults the recipient to the original INVITE's
+	// Contact: a refreshed dialog target wins (RFC 3261 §12.2.2).
+	applyRemoteTarget(req, c.remoteTargetURI)
 	return req, nil
 }
 

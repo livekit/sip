@@ -1,8 +1,10 @@
 package sip
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -260,4 +262,130 @@ func TestHandleInboundInfoWithoutRoom(t *testing.T) {
 	handleInboundInfo(logger.GetLogger(), nil, req, tx)
 	require.NotNil(t, tx.resp)
 	require.Equal(t, sip.StatusOK, tx.resp.StatusCode)
+}
+
+// Header names and values from the RPC go into the SIP message verbatim, so
+// control characters in either are rejected; bodies are capped at what
+// survives the room RPC's JSON encoding, and an oversized peer reply keeps
+// its status and reason with a truncated body.
+func TestSendInfoRPCValidation(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	_, lkCall := infoTestDirections()["inbound"](t, st)
+
+	t.Run("control characters in a header value are rejected", func(t *testing.T) {
+		done := startSendInfo(t, lkCall, &siprpc.SendInfoV1Request{
+			ContentType: "application/json",
+			Headers:     map[string]string{"X-Test": "a\r\nVia: SIP/2.0/UDP 198.51.100.7:5060"},
+		})
+		res := <-done
+		require.Error(t, res.err)
+		require.Contains(t, res.err.Error(), "control characters")
+	})
+
+	t.Run("control characters in a header name are rejected", func(t *testing.T) {
+		done := startSendInfo(t, lkCall, &siprpc.SendInfoV1Request{
+			ContentType: "application/json",
+			Headers:     map[string]string{"X-T\r\nest": "1"},
+		})
+		res := <-done
+		require.Error(t, res.err)
+		require.Contains(t, res.err.Error(), "control characters")
+	})
+
+	t.Run("oversized request body is rejected", func(t *testing.T) {
+		done := startSendInfo(t, lkCall, &siprpc.SendInfoV1Request{
+			ContentType: "application/json",
+			Body:        bytes.Repeat([]byte("x"), maxInfoRPCBodySize+1),
+		})
+		res := <-done
+		require.Error(t, res.err)
+		require.Contains(t, res.err.Error(), "room RPC")
+	})
+}
+
+// A re-INVITE that carries a new Contact moves the dialog's remote target
+// (RFC 3261 §12.2.2); a later INFO must follow it instead of the address the
+// dialog started with.
+func TestSendInfoFollowsRefreshedTarget(t *testing.T) {
+	st := NewServiceTest(t, nil)
+
+	for direction, setup := range infoTestDirections() {
+		t.Run(direction, func(t *testing.T) {
+			t.Parallel()
+			call, lkCall := setup(t, st)
+
+			// The peer moves: its re-INVITE carries a new Contact.
+			req, _, err := call.Invite(call.localSDP)
+			require.NoError(t, err)
+			contact := req.Contact()
+			require.NotNil(t, contact, "the re-INVITE should carry a Contact")
+			contact.Address.Host = "192.0.2.20"
+			contact.Address.Port = 5070
+			resp := st.TestUA.TransactionRequest(t, req, true)
+			require.Equal(t, sip.StatusCode(200), resp.StatusCode, "the re-INVITE should be accepted")
+
+			infoChan := call.RegisterRequestChannel(string(sip.INFO))
+			t.Cleanup(func() { call.UnregisterRequestChannel(string(sip.INFO)) })
+
+			done := startSendInfo(t, lkCall, &siprpc.SendInfoV1Request{ContentType: "application/json"})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			select {
+			case <-ctx.Done():
+				require.Fail(t, "timeout waiting for the INFO request")
+			case msg := <-infoChan:
+				require.NotNil(t, msg)
+				require.Equal(t, "192.0.2.20", msg.req.Recipient.Host, "INFO must go to the refreshed Contact")
+				require.Equal(t, 5070, msg.req.Recipient.Port)
+				require.NoError(t, msg.tx.Respond(sip.NewResponseFromRequest(msg.req, 200, "OK", nil)))
+			}
+			res := <-done
+			require.NoError(t, res.err)
+		})
+	}
+}
+
+// An expired SendInfo RPC must not start a SIP transaction: the peer should
+// never see an INFO nobody waits for anymore.
+func TestSendInfoExpiredRPC(t *testing.T) {
+	st := NewServiceTest(t, nil)
+
+	for direction, setup := range infoTestDirections() {
+		t.Run(direction, func(t *testing.T) {
+			t.Parallel()
+			call, lkCall := setup(t, st)
+			infoChan := call.RegisterRequestChannel(string(sip.INFO))
+			t.Cleanup(func() { call.UnregisterRequestChannel(string(sip.INFO)) })
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err := lkCall.SendInfo(ctx, SendInfoOptions{ContentType: "application/json"})
+			require.Error(t, err, "an expired RPC must fail instead of sending INFO")
+
+			select {
+			case msg := <-infoChan:
+				require.Fail(t, "an expired RPC must not reach the peer", "got %s", msg.req.Method)
+			case <-time.After(300 * time.Millisecond):
+			}
+		})
+	}
+}
+
+// A call that required TLS rejects in-dialog INFO over a plaintext transport,
+// the same policy re-INVITEs already apply.
+func TestInboundInfoRequiresSecureTransport(t *testing.T) {
+	st := NewServiceTest(t, nil)
+	// The handler field is read by server goroutines, so it is assigned once
+	// before any request and switched through an atomic afterwards.
+	var secure atomic.Bool
+	st.Handler.(*TestHandler).IsSecureFunc = func(sip.Message) bool { return secure.Load() }
+	call, ic := st.CreateInboundCall(t)
+	ic.requireSecure.Store(true)
+
+	resp := sendPeerInfo(t, call, "application/json", []byte("hi"), nil)
+	require.Equal(t, sip.StatusForbidden, resp.StatusCode, "plaintext INFO on a secure call must be rejected")
+
+	secure.Store(true)
+	resp = sendPeerInfo(t, call, "application/json", []byte("hi"), nil)
+	require.Equal(t, sip.StatusCode(200), resp.StatusCode, "INFO over the secure transport must be accepted")
 }
