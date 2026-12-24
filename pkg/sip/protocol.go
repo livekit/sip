@@ -384,7 +384,8 @@ func sendRefer(ctx context.Context, c Signaling, req *sip.Request, stop <-chan s
 	defer span.End()
 	tx, err := c.Transaction(req)
 	if err != nil {
-		return nil, err
+		// TransferSIPParticipant returns this to the caller.
+		return nil, maskDestinationError(err)
 	}
 	defer tx.Terminate()
 

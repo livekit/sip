@@ -144,6 +144,7 @@ func requireFailedPrecondition(t *testing.T, err error) {
 // A secure outbound call is rejected before it is dialed unless its first hop
 // asks for TLS and is a hostname.
 func TestOutboundRequireSecureFirstHop(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		modify func(req *rpc.InternalCreateSIPParticipantRequest)
@@ -423,6 +424,7 @@ func TestInboundRequireSecurePinRejectsInsecureMediaConfig(t *testing.T) {
 // If only the dispatch that accepts the PIN requires a secure call, the call
 // was answered unchecked: it ends instead of joining the room.
 func TestInboundRequireSecureOnlyAfterPin(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	pinDispatch(st, livekit.SIPMediaEncryption_SIP_MEDIA_ENCRYPT_DISABLE, false)
 

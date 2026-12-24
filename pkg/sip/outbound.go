@@ -80,6 +80,7 @@ type outboundCall struct {
 	stopped   core.Fuse
 	closing   core.Fuse
 	stats     Stats
+	tsSkip    TimestampSkip
 	sigTs     SignalingTimestamps
 	jitterBuf bool
 	projectID string
@@ -170,6 +171,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		Codecs:               sipConf.mediaConfig.Codecs,
 		Encryption:           sipConf.mediaConfig.Encryption,
 		DropAudioDuringDTMF:  sipConf.mediaConfig.DropAudioDuringDTMF,
+		TimestampSkip:        &call.tsSkip,
 	}, RoomSampleRate)
 	if err != nil {
 		call.close(ctx, EndCall{
@@ -534,6 +536,8 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 	attrs[livekit.AttrSIPCallStatus] = CallDialing.Attribute()
 	lkNew.Participant.Attributes = attrs
 	lkNew.OnRoomAudio = c.state.roomAudioSent
+	lkNew.TimestampSkip = &c.tsSkip
+	lkNew.OnThreadID = c.state.SetRoomThreadID
 	r := getRoom(c.log(), &c.stats.Room)
 	if err := r.Connect(ctx, c.cm.conf, c.cm.withPreferredRegion(lkNew)); err != nil {
 		_ = r.Close()
@@ -671,6 +675,17 @@ type sipRespFunc func(code sip.StatusCode, hdrs Headers)
 // ErrSIPRequestTimeout), "hangup" (ctx ended otherwise) or "shutdown" (stop).
 func sipResponse(ctx context.Context, tx sip.ClientTransaction, stop <-chan struct{}, onResponse sipRespFunc) (_ *sip.Response, cancelled string, _ error) {
 	cnt := 0
+	// final reports res if it is final, and counts it otherwise.
+	final := func(res *sip.Response) bool {
+		if onResponse != nil {
+			onResponse(res.StatusCode, res.Headers())
+		}
+		if res.StatusCode/100 == 1 {
+			cnt++
+			return false
+		}
+		return true
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -686,20 +701,29 @@ func sipResponse(ctx context.Context, tx sip.ClientTransaction, stop <-chan stru
 			_ = tx.Cancel()
 			return nil, "shutdown", psrpc.NewErrorf(psrpc.Canceled, "service shutting down")
 		case <-tx.Done():
-			return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
+			// A transaction can end right after it passes up its final response (Timer D
+			// is zero over TCP/TLS, and not yet set if the response beats Init), so both
+			// cases can be ready and select may pick this one. Read what was passed up first.
+			for {
+				select {
+				case res := <-tx.Responses():
+					if res == nil {
+						return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
+					}
+					if final(res) {
+						return res, "", nil
+					}
+				default:
+					return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
+				}
+			}
 		case res := <-tx.Responses():
 			if res == nil {
 				return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
 			}
-			status := res.StatusCode
-			if onResponse != nil {
-				onResponse(res.StatusCode, res.Headers())
-			}
-			if status/100 != 1 { // != 1xx
+			if final(res) {
 				return res, "", nil
 			}
-			// continue
-			cnt++
 		}
 	}
 }
@@ -796,7 +820,7 @@ func (c *outboundCall) setStatusWith(v CallStatus, extra map[string]string) {
 }
 
 func (c *outboundCall) setExtraAttrs(hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, cc Signaling, hdrs Headers) {
-	extra := HeadersToAttrs(nil, hdrToAttr, opts, cc, hdrs)
+	extra := headersToAttrs(c.log(), nil, hdrToAttr, opts, cc, hdrs)
 	if c.lkRoom != nil && len(extra) != 0 {
 		room := c.lkRoom.Room()
 		if room != nil {
