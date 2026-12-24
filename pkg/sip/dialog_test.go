@@ -352,6 +352,7 @@ func TestOutboundCallEndsWithoutBye(t *testing.T) {
 
 // The same for an inbound call.
 func TestInboundCallEndsWithoutBye(t *testing.T) {
+	t.Parallel()
 	states := &byeDenier{recordingStateHandler: &recordingStateHandler{}}
 	st := NewServiceTest(t, &serviceTestConfig{GetStateHandler: func(string, *rpc.SIPCallObservability, *livekit.SIPCallInfo) StateHandler { return states }})
 	call, ic := st.CreateInboundCall(t)

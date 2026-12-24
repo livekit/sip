@@ -8,12 +8,12 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/icholy/digest v1.2.1
 	github.com/livekit/mageutil v0.0.0-20250511045019-0f1ff63f7731
-	github.com/livekit/media-sdk v0.1.3-0.20261217230022-d870fc4a6be5
+	github.com/livekit/media-sdk v0.1.3-0.20261223233319-c32cb6c4230d
 	github.com/livekit/mediatransportutil v0.0.0-20261116220501-6af81419a977
-	github.com/livekit/protocol v1.56.0
+	github.com/livekit/protocol v1.56.1-0.20261218160104-e18abd1bee76
 	github.com/livekit/psrpc v0.8.2
 	github.com/livekit/server-sdk-go/v2 v2.20.2-0.20261207180510-6c5eab210086
-	github.com/livekit/sipgo v0.13.2-0.20261130202249-fbb00785cd7b
+	github.com/livekit/sipgo v0.13.2-0.20261222201212-f71ac188e1ab
 	github.com/mjibson/go-dsp v0.0.0-20180508042940-11479a337f12
 	github.com/ory/dockertest/v3 v3.12.0
 	github.com/pion/rtp v1.10.6
@@ -62,7 +62,7 @@ require (
 	github.com/docker/cli v29.2.0+incompatible // indirect
 	github.com/docker/go-connections v0.7.0 // indirect
 	github.com/docker/go-units v0.5.0 // indirect
-	github.com/emiago/sipgo v1.7.4
+	github.com/emiago/sipgo v1.7.5
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/gammazero/deque v1.2.3 // indirect
@@ -84,7 +84,7 @@ require (
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	github.com/lithammer/shortuuid/v4 v4.3.0 // indirect
-	github.com/livekit/amrwb-cgo v0.0.0-20261015123155-b3200ecf335f // indirect
+	github.com/livekit/amrwb-cgo v0.0.0-20261217031153-bc3e1b86f87b // indirect
 	github.com/mackerelio/go-osstat v0.2.8 // indirect
 	github.com/magefile/mage v1.17.2 // indirect
 	github.com/moby/docker-image-spec v1.3.1 // indirect

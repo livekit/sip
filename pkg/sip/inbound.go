@@ -57,10 +57,6 @@ const (
 
 	stateUpdateTick = 10 * time.Minute
 
-	// audioBridgeMaxDelay delays sending audio for certain time, unless RTP packet is received.
-	// This is done because of audio cutoff at the beginning of calls observed in the wild.
-	audioBridgeMaxDelay = 1 * time.Second
-
 	inviteOkRetryInterval      = 250 * time.Millisecond // 1/2 of T1 for faster recovery
 	inviteOkRetryIntervalMax   = 3 * time.Second
 	inviteOKRetryAttempts      = 5
@@ -68,6 +64,11 @@ const (
 	inviteOkAckLateTimeout     = inviteOkRetryIntervalMax
 	authChallengeTimeout       = 30 * time.Second
 )
+
+// audioBridgeMaxDelay delays sending audio for certain time, unless RTP packet is received.
+// This is done because of audio cutoff at the beginning of calls observed in the wild.
+// A var so tests, whose UA sends no RTP, can shorten it.
+var audioBridgeMaxDelay = 1 * time.Second
 
 var allowHeader = sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, REFER, MESSAGE, OPTIONS, INFO, SUBSCRIBE")
 
@@ -860,6 +861,7 @@ type inboundCall struct {
 	started           core.Fuse
 	lateAnswerPending atomic.Bool // later offer generated, answer pending
 	stats             Stats
+	tsSkip            TimestampSkip
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
 	projectID         string
@@ -1025,6 +1027,9 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		c.appendLogValues("sipRule", disp.DispatchRuleID)
 	}
 
+	if disp.Result == DispatchAccept {
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
+	}
 	c.state.Update(func(info *livekit.SIPCallInfo) {
 		info.TrunkId = disp.TrunkID
 		info.DispatchRuleId = disp.DispatchRuleID
@@ -1181,10 +1186,12 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		if !ok {
 			return err // already sent a response. Could be success if user hung up
 		}
+		// The dispatch that accepts the PIN names the thread.
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
 	}
 
 	p := &disp.Room.Participant
-	p.Attributes = HeadersToAttrs(p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
+	p.Attributes = headersToAttrs(c.log(), p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
 	if disp.MaxCallDuration <= 0 || disp.MaxCallDuration > maxCallDuration {
 		disp.MaxCallDuration = maxCallDuration
 	}
@@ -1491,6 +1498,7 @@ func (c *inboundCall) createMediaPort(mconf *sipMediaConfig, conf *config.Config
 		Encryption:           mconf.Encryption,
 		DTMFAudio:            conf.AudioDTMF,
 		DropAudioDuringDTMF:  mconf.DropAudioDuringDTMF,
+		TimestampSkip:        &c.tsSkip,
 	}, RoomSampleRate)
 	if err != nil {
 		return err
@@ -2033,6 +2041,8 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 		partConf.Attributes = make(map[string]string)
 	}
 	rconf.OnRoomAudio = c.state.roomAudioSent
+	rconf.TimestampSkip = &c.tsSkip
+	rconf.OnThreadID = c.state.SetRoomThreadID
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}

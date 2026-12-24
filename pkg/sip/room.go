@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/frostbyte73/core"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
 
 	msdk "github.com/livekit/media-sdk"
 	"github.com/livekit/media-sdk/dtmf"
@@ -255,6 +257,12 @@ type Room struct {
 	stopped        core.Fuse
 	closed         core.Fuse
 	stats          *RoomStats
+	timestampSkip  *TimestampSkip
+	// onThreadID is RoomConfig.OnThreadID. It is set before the SDK room exists.
+	onThreadID func(threadID string)
+	// threadMu makes reading the thread ID attribute and reporting it one
+	// step, so an older value cannot be reported after a newer one.
+	threadMu sync.Mutex
 }
 
 type ParticipantConfig struct {
@@ -275,8 +283,18 @@ type RoomConfig struct {
 	LogSignalChanges bool
 	// OnRoomAudio, if set, is called once per room track, for its first audio
 	// frame that goes to the SIP side.
-	OnRoomAudio     RoomAudioFunc
+	OnRoomAudio RoomAudioFunc
+	// OnThreadID, if set, is called with the thread ID attribute of the SIP
+	// participant when its attributes change. This includes the join and a
+	// new join after a reconnect. The room server sets the attribute. The
+	// project can also set it in the participant attributes of the request,
+	// and the room cannot tell the two apart. It is not called for an empty
+	// ID. It can be called with the same ID more than once. It runs on the
+	// goroutine that reads the room's signal messages, so it must not block.
+	OnThreadID      func(threadID string)
 	PreferredRegion *livekit.RegionInfo
+	// TimestampSkip, if set, is skipped on the participant track. Must be the one given to the media port.
+	TimestampSkip *TimestampSkip
 }
 
 func NewRoom(log logger.Logger, st *RoomStats) *Room {
@@ -397,6 +415,7 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 		Identity: partConf.Identity,
 		Name:     partConf.Name,
 	})
+	r.timestampSkip = rconf.TimestampSkip
 	roomCallback := r.newRoomCallback(conf, rconf)
 
 	if rconf.Token == "" {
@@ -445,7 +464,7 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 	p := r.Participant()
 	r.log = r.log.WithValues("room", room.Name(), "roomID", room.SID(), "participant", p.Identity, "participantID", p.ID)
 	r.log.Infow("SIP participant joined room")
-	room.LocalParticipant.SetAttributes(partConf.Attributes)
+	room.LocalParticipant.SetAttributes(attrsAfterJoin(partConf.Attributes))
 	r.ready.Break()
 	r.subscribe.Store(false) // already false, but keep for visibility
 
@@ -472,9 +491,37 @@ func (r *Room) setParticipantFromRoom() {
 	r.p.Store(&p)
 }
 
+// attrsAfterJoin returns the attributes to send again after the join. The
+// join already carried all of them. The thread ID is left out, because the
+// room server can set its own value at the join, and a second write would
+// replace it.
+func attrsAfterJoin(attrs map[string]string) map[string]string {
+	if _, ok := attrs[livekit.AttrSIPThreadID]; !ok {
+		return attrs
+	}
+	attrs = maps.Clone(attrs)
+	delete(attrs, livekit.AttrSIPThreadID)
+	return attrs
+}
+
+// reportThreadID passes the current thread ID attribute of the local
+// participant to RoomConfig.OnThreadID. A missing or empty attribute is not
+// reported, so the call keeps its last known thread ID.
+func (r *Room) reportThreadID(p *lksdk.LocalParticipant) {
+	if r.onThreadID == nil {
+		return
+	}
+	r.threadMu.Lock()
+	defer r.threadMu.Unlock()
+	if id := p.Attributes()[livekit.AttrSIPThreadID]; id != "" {
+		r.onThreadID(id)
+	}
+}
+
 // newRoomCallback builds the LiveKit room callback for this SIP participant.
 // Separate from Connect so tests can build it without joining a room.
 func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.RoomCallback {
+	r.onThreadID = rconf.OnThreadID
 	// One flag per participant and track name, so a track that is published
 	// again (for example after a reconnect) does not report again.
 	var roomAudio *audioFlags
@@ -494,6 +541,15 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 			r.participantLeft(rp)
 		},
 		ParticipantCallback: lksdk.ParticipantCallback{
+			OnAttributesChanged: func(changed map[string]string, p lksdk.Participant) {
+				if _, ok := changed[livekit.AttrSIPThreadID]; !ok {
+					return
+				}
+				// The thread ID is an attribute of the SIP participant itself.
+				if lp, ok := p.(*lksdk.LocalParticipant); ok {
+					r.reportThreadID(lp)
+				}
+			},
 			OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 				log := r.roomLog.WithValues("participant", rp.Identity(), "participantID", rp.SID(), "trackID", pub.SID(), "trackName", pub.Name())
 				if !r.subscribe.Load() {
@@ -837,11 +893,28 @@ func (r *Room) NewParticipantTrack(sampleRate int) (msdk.WriteCloser[msdk.PCM16S
 	}); err != nil {
 		return nil, err
 	}
-	pw, err := newOpusTrackWriter(msdk.FromSampleWriter[opus.Sample](track, sampleRate, rtp.DefFrameDur, msdk.WithSampleCopy(false)), r.log)
+	sw := &skipSampleWriter{w: track, skip: r.timestampSkip}
+	pw, err := newOpusTrackWriter(msdk.FromSampleWriter[opus.Sample](sw, sampleRate, rtp.DefFrameDur, msdk.WithSampleCopy(false)), r.log)
 	if err != nil {
 		return nil, err
 	}
 	return newMediaWriterCount(pw, &r.stats.PublishedFrames, &r.stats.PublishedSamples), nil
+}
+
+// skipSampleWriter advances the track timestamp by the pending skip before the next frame.
+type skipSampleWriter struct {
+	w    msdk.MediaSampleWriter
+	skip *TimestampSkip
+}
+
+func (w *skipSampleWriter) WriteSample(s media.Sample) error {
+	if d := w.skip.take(); d > 0 {
+		// An empty sample moves the RTP timestamp, but sends no packet and uses no sequence number.
+		if err := w.w.WriteSample(media.Sample{Duration: d}); err != nil {
+			return err
+		}
+	}
+	return w.w.WriteSample(s)
 }
 
 // Opus encodes each write as one packet, so a SIP ptime other than 20 ms is cut into the track's 20 ms frames first.

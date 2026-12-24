@@ -549,8 +549,9 @@ func (lk *LiveKit) ExpectRoomWithParticipants(t TB, ctx context.Context, room st
 		// ListRooms can take seconds to show a new room in LiveKit Cloud, so query the room directly.
 		return lk.ExpectParticipants(t, ctx, room, participants)
 	}
+	// An empty room outlives its participants by the server's departure timeout.
 	filter := func(r *livekit.Room) bool {
-		return r.Name == room
+		return r.Name == room && r.NumParticipants > 0
 	}
 	rooms := lk.waitRooms(t, ctx, true, filter)
 	if len(rooms) == 0 {

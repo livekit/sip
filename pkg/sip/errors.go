@@ -15,6 +15,8 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
+	"github.com/livekit/sipgo/transaction"
+	"github.com/livekit/sipgo/transport"
 
 	"github.com/livekit/sip/pkg/stats"
 )
@@ -250,6 +252,35 @@ func parseLeadingProviderCode(v string) int {
 	return n
 }
 
+// destinationError is a network error with its text replaced, because that
+// text names the address we dialed or our DNS resolver.
+type destinationError struct {
+	msg string
+	err error
+}
+
+func (e destinationError) Error() string { return e.msg }
+func (e destinationError) Unwrap() error { return e.err }
+
+// maskDestinationError replaces the text of a network or transport error, and
+// returns any other error unchanged.
+func maskDestinationError(err error) error {
+	var msg string
+	// A DNS or address error is usually wrapped in an *net.OpError.
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		msg = "cannot resolve the SIP destination"
+	} else if _, ok := errors.AsType[*net.AddrError](err); ok {
+		msg = "invalid SIP destination address"
+	} else if _, ok := errors.AsType[*net.OpError](err); ok {
+		msg = "cannot connect to the SIP destination"
+	} else if errors.Is(err, transaction.ErrTransport) {
+		msg = "cannot send to the SIP destination"
+	} else {
+		return err
+	}
+	return destinationError{msg: msg, err: err}
+}
+
 // classifyInviteError buckets an outbound INVITE error. Self-classifying
 // errors describe themselves; the residual switch covers external types we
 // can't extend (SIPStatus, net.*, context.*) and falls back to
@@ -258,6 +289,8 @@ func classifyInviteError(err error) inviteFailure {
 	if ic, ok := errors.AsType[inviteClassifier](err); ok {
 		return ic.ClassifyInvite()
 	}
+	// Both the API caller and the call info get err, so hide the addresses.
+	err = maskDestinationError(err)
 
 	res := inviteFailure{
 		EndCall: EndCall{
@@ -340,6 +373,12 @@ func classifyInviteError(err error) inviteFailure {
 		res.Status, res.Term, res.Reason = callRejected, stats.ClientError("canceled"), livekit.DisconnectReason_USER_UNAVAILABLE
 		res.Report = nil
 		res.returnErr = psrpc.NewError(psrpc.Canceled, err)
+		return res
+	}
+
+	if errors.Is(err, transport.ErrDestinationRefused) {
+		res.Status, res.Term, res.Reason = callRejected, stats.ClientError("destination-refused"), livekit.DisconnectReason_SIP_TRUNK_FAILURE
+		res.returnErr = psrpc.NewError(psrpc.InvalidArgument, err)
 		return res
 	}
 
