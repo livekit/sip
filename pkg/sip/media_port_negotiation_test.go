@@ -295,6 +295,31 @@ func TestMediaPortRenegotiation(t *testing.T) {
 	})
 }
 
+// A renegotiation whose pipeline cannot be built fails, and the call keeps its media.
+func TestMediaPortRenegotiationBuildFailure(t *testing.T) {
+	m1, m2 := newMediaPair(t, nil, nil, g711.ULawSDPNameOnly, RoomSampleRate)
+	recv1 := &recvBuffer{}
+	m1.WriteInboundAudioTo(recv1)
+	recv2 := &recvBuffer{}
+	m2.WriteInboundAudioTo(recv2)
+	requireAudioFlows(t, m1, recv2)
+	requireAudioFlows(t, m2, recv1)
+
+	local, err := m2.GetLocalSDP()
+	require.NoError(t, err)
+	var desc psdp.SessionDescription
+	require.NoError(t, desc.Unmarshal(local))
+
+	// A new payload type with a config the codec rejects: no decoder can be built.
+	mc := *m2.negotiated
+	mc.Audio.Type = 96
+	mc.Audio.Info.CodecConfig.SampleRate = 16000 // G.711 is 8 kHz only
+	require.Error(t, m2.configure(&mc, &desc))
+
+	requireAudioFlows(t, m1, recv2)
+	requireAudioFlows(t, m2, recv1)
+}
+
 // A peer that will not receive (RFC 3264 a=sendonly, or the legacy c=0.0.0.0) stops our
 // media without stopping theirs, and resumes on the next offer.
 func TestMediaPortHold(t *testing.T) {

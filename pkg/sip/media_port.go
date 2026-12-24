@@ -981,12 +981,6 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP *psdp.SessionDescript
 		if changeSetSummary != changeSetNew {
 			p.log.Infow("renegotiating media", "changes", changeSetSummary.String())
 		}
-		p.closePipelineLocked()
-		audioToPort = nil
-		dtmfToPort = nil
-		p.port.stopDiscarding() // Needs readDeadline. Must be ahead of Reopen() and NewMediaPortPipeline()
-		p.port.Reopen()         // Allow reads from socket again
-
 		pipelineConfig := &MediaPortPipelineConfig{
 			log:       p.log,
 			opts:      p.opts,
@@ -998,7 +992,6 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP *psdp.SessionDescript
 		newPipeline, err := NewMediaPortPipeline(
 			pipelineConfig,
 			c,
-			p.port,
 			p.audioIn,
 			p.dtmfIn,
 			p.audioOut.SampleRate(),
@@ -1007,8 +1000,18 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP *psdp.SessionDescript
 			return err
 		}
 
-		audioToPort, dtmfToPort = newPipeline.GetConnectors() // These are not propagating Close()
+		// All is well, commit to change
+		p.closePipelineLocked()
+		audioToPort = nil
+		dtmfToPort = nil
+		p.port.stopDiscarding() // Needs readDeadline. Must be ahead of Reopen() and Start()
+		p.port.Reopen()         // Allow reads from socket again after closePipelineLocked()
+		if err = newPipeline.Start(p.port); err != nil {
+			_ = newPipeline.Close()
+			return err
+		}
 		p.pipeline = newPipeline
+		audioToPort, dtmfToPort = newPipeline.GetConnectors() // These are not propagating Close()
 		p.localSDP = localData
 		p.localOrigin = localSDP.Origin
 	}
