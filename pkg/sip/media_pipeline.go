@@ -86,7 +86,7 @@ func (p *mediaPortPipeline) Start(port *udpConn) error {
 	if err != nil {
 		return fmt.Errorf("failed to open write stream: %w", err)
 	}
-	p.toPort.w = w
+	p.toPort.w.Store(&w)
 	p.rtpLoopWG.Go(p.rtpLoop)
 	return nil
 }
@@ -467,23 +467,26 @@ func (p *mediaPortPipeline) Close() error {
 }
 
 // pendingWriteStream lets the output chain be built before Start opens the
-// session's write stream. The connectors are handed out only after Start.
+// session's write stream. Like the switches, it drops writes until then: the
+// DTMF mixer starts writing silence as soon as it is built.
 type pendingWriteStream struct {
-	w rtp.WriteStream
+	w atomic.Pointer[rtp.WriteStream]
 }
 
 func (s *pendingWriteStream) String() string {
-	if s.w == nil {
+	w := s.w.Load()
+	if w == nil {
 		return "pending"
 	}
-	return s.w.String()
+	return (*w).String()
 }
 
 func (s *pendingWriteStream) WriteRTP(h *rtp.Header, payload []byte) (int, error) {
-	if s.w == nil {
-		return 0, errors.New("pipeline is not started")
+	w := s.w.Load()
+	if w == nil {
+		return 0, nil
 	}
-	return s.w.WriteRTP(h, payload)
+	return (*w).WriteRTP(h, payload)
 }
 
 func NewSerializedRTPHandler(w rtp.HandlerCloser) rtp.HandlerCloser {
