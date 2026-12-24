@@ -816,6 +816,7 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	}
 	p.mu.RLock()
 	isReinvite := p.negotiated != nil
+	prevSDP := p.localSDP
 	p.mu.RUnlock()
 	p.reportPeerCodecs(offer.MediaDesc, isReinvite)
 	answer, mc, err := offer.Answer(p.externalIP, p.Port(), p.encryption, sdp.WithLocalProfiles(p.localCrypto))
@@ -827,11 +828,39 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isReinvite {
+		answerData, err = continueSession(prevSDP, &answer.SDP, answerData)
+		if err != nil {
+			return nil, err
+		}
+	}
 	err = p.configure(mc, answerData)
 	if err != nil {
 		return nil, err
 	}
 	return answerData, nil
+}
+
+// continueSession makes desc, the answer to a re-INVITE, continue the session
+// of prev, the last SDP that this side sent (RFC 3264 section 8). The answer
+// keeps the o= line of prev. If nothing else changes, it is prev, so a session
+// refresh gets the same bytes as before. If something changes, the version
+// goes up by 1. data is desc as made, for a prev that cannot be parsed.
+func continueSession(prev []byte, desc *psdp.SessionDescription, data []byte) ([]byte, error) {
+	var last psdp.SessionDescription
+	if len(prev) == 0 || last.Unmarshal(prev) != nil {
+		return data, nil
+	}
+	desc.Origin = last.Origin
+	same, err := desc.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(same, prev) {
+		return prev, nil
+	}
+	desc.Origin.SessionVersion++
+	return desc.Marshal()
 }
 
 func (p *mediaPort) ProcessAnswer(answerData []byte) error {
@@ -974,13 +1003,38 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 		p.port.SetDst(netip.AddrPortFrom(zero, c.Remote.Port()))
 		p.log.Infow("peer requested hold", "direction", c.PeerDirection.String(), "remote", c.Remote.String())
 	}
+	if p.opts.IgnoreLocalAddrInSDP && c.Remote.Addr().IsPrivate() {
+		// The peer cannot be reached at a private address: send to the
+		// source of its RTP. This applies to each new SDP, with or without
+		// a new pipeline.
+		p.port.SetSymmetric(true)
+	}
 	if changeSetSummary.shouldReconfigure() {
+		// A new codec or DTMF type needs new media handlers, and a new SRTP key
+		// needs a new pipeline. The socket and the room-facing switches stay,
+		// so the call continues.
 		if changeSetSummary != changeSetNew {
-			// Explicitly disable renegotiation for now
-			// Compatibility to today's behavior: return 200 OK, but don't reconfigure the pipeline
+			p.log.Infow("renegotiating media",
+				"codec", c.Audio.Codec.Info().SDPName(),
+				"codecChanged", changeSetSummary.includes(changeSetAudioCodec),
+				"dtmfChanged", changeSetSummary.includes(changeSetDTMF),
+				"cryptoChanged", changeSetSummary.includes(changeSetCrypto),
+			)
+		}
+		if changeSetSummary != changeSetNew && !changeSetSummary.includes(changeSetCrypto) && p.pipeline != nil {
+			// The keys stay, so the RTP session stays too: a new SRTP session
+			// cannot continue the stream of the peer.
+			audioToPort = nil
+			dtmfToPort = nil
+			if err := p.pipeline.reconfigure(c, p.audioIn, p.dtmfIn, p.audioOut.SampleRate()); err != nil {
+				p.closePipelineLocked()
+				return err
+			}
+			audioToPort, dtmfToPort = p.pipeline.GetConnectors() // These are not propagating Close()
+			p.localSDP = localSDP
+			p.negotiated = c
 			return nil
 		}
-
 		p.closePipelineLocked()
 		audioToPort = nil
 		dtmfToPort = nil
@@ -1009,9 +1063,8 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 
 		audioToPort, dtmfToPort = newPipeline.GetConnectors() // These are not propagating Close()
 		p.pipeline = newPipeline
-
-		p.localSDP = localSDP // TODO: Move to end of function when reconfiguring is supported
 	}
+	p.localSDP = localSDP
 	p.negotiated = c
 	return nil
 }
