@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +44,40 @@ const (
 	testPortRTPMin = 30100
 	testPortRTPMax = 32000
 )
+
+// lastTestSIPPort hands out SIP ports in turn, so parallel tests don't collide.
+// The random start keeps concurrent test processes apart.
+var lastTestSIPPort = func() *atomic.Int32 {
+	var p atomic.Int32
+	p.Store(rand.Int31n(testPortSIPMax - testPortSIPMin))
+	return &p
+}()
+
+// testSIPPort skips ports a longer running test still holds.
+func testSIPPort() int {
+	for range testPortSIPMax - testPortSIPMin {
+		port := testPortSIPMin + int(lastTestSIPPort.Add(1))%(testPortSIPMax-testPortSIPMin)
+		if sipPortFree(port) {
+			return port
+		}
+	}
+	panic("no free test SIP port")
+}
+
+func sipPortFree(port int) bool {
+	addr := fmt.Sprintf(":%d", port)
+	u, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		return false
+	}
+	defer u.Close()
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return false
+	}
+	l.Close()
+	return true
+}
 
 func getResponseOrFail(t *testing.T, tx sip.ClientTransaction) *sip.Response {
 	select {
@@ -185,7 +220,7 @@ func (h TestHandler) OnSessionEnd(ctx context.Context, callIdentifier *CallIdent
 }
 
 func testInvite(t *testing.T, h Handler, hidden bool, from, to string, test func(tx sip.ClientTransaction), serverOpts ...ServerOption) {
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 	localIP, err := config.GetLocalIP()
 	require.NoError(t, err)
 
@@ -362,6 +397,7 @@ func TestService_DispatchInviteTime(t *testing.T) {
 }
 
 func TestService_AuthDrop(t *testing.T) {
+	t.Parallel()
 	const (
 		expectedFromUser = "foo"
 		expectedToUser   = "bar"
@@ -408,7 +444,7 @@ func TestService_RejectedInviteCacheReplay(t *testing.T) {
 		},
 	}
 
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 	localIP, err := config.GetLocalIP()
 	require.NoError(t, err)
 	sipServerAddress := fmt.Sprintf("%s:%d", localIP, sipPort)
@@ -513,7 +549,7 @@ func TestService_OnSessionEnd(t *testing.T) {
 	}
 
 	// Create a new service
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 
 	mon, err := stats.NewMonitor(&config.Config{MaxCpuUtilization: 0.9})
 	require.NoError(t, err)
@@ -612,7 +648,7 @@ func TestService_Interceptors(t *testing.T) {
 
 	recorder := &interceptorRecorder{}
 
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 	localIP, err := config.GetLocalIP()
 	require.NoError(t, err)
 	sipServerAddress := fmt.Sprintf("%s:%d", localIP, sipPort)
@@ -715,7 +751,7 @@ func TestDigestAuthSimultaneousCalls(t *testing.T) {
 	}
 
 	// Create service with authentication enabled
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 	localIP, err := config.GetLocalIP()
 	require.NoError(t, err)
 
@@ -927,7 +963,7 @@ func TestDigestAuthStandardFlow(t *testing.T) {
 	}
 
 	// Create service with authentication enabled
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 	localIP, err := config.GetLocalIP()
 	require.NoError(t, err)
 
@@ -1134,7 +1170,7 @@ func TestSameCallIDForAuthFlow(t *testing.T) {
 	}
 
 	// Create service with authentication enabled
-	sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+	sipPort := testSIPPort()
 	localIP, err := config.GetLocalIP()
 	require.NoError(t, err)
 
@@ -1819,7 +1855,7 @@ func TestService_InboundTelURI(t *testing.T) {
 				},
 			}
 
-			sipPort := rand.Intn(testPortSIPMax-testPortSIPMin) + testPortSIPMin
+			sipPort := testSIPPort()
 			localIP, err := config.GetLocalIP()
 			require.NoError(t, err)
 			sipServerAddress := fmt.Sprintf("%s:%d", localIP, sipPort)
