@@ -482,12 +482,20 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			}
 		}
 		existing.log().Infow("reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answerSDP, err := existing.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update inbound call SDP", err)
 			return nil
 		}
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(existing.cc.OwnSDP())
+		if len(answerSDP) == 0 {
+			// No media port on this call yet: keep answering with the cached SDP.
+			answerSDP = existing.cc.OwnSDP()
+		} else {
+			existing.cc.SetOwnSDP(answerSDP)
+		}
+		// Answer with the freshly negotiated SDP (RFC 3264 §6.1): the cached
+		// answer may describe codecs that are no longer in the offer.
+		cc.AcceptAsKeepAlive(answerSDP)
 		existing.cc.acceptedReinvite(req, cc.InviteCSeq(), sdpBodyFromRequest(req))
 		existing.state.EmitDialog(existing.cc.Dialog())
 		return nil
@@ -515,14 +523,20 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 			return nil
 		}
 		oc.log().Infow("accepting reinvite", "content-length", req.ContentLength(), "cseq", cc.InviteCSeq())
-		if err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req)); err != nil {
+		answerSDP, err := oc.updateRemoteFromSDP(sdpBodyFromRequest(req))
+		if err != nil {
 			cc.RejectReinvite(log, "failed to update outbound call SDP", err)
 			return nil
 		}
+		if len(answerSDP) == 0 {
+			// No media port on this call yet: keep answering with the cached SDP.
+			answerSDP = localSDP
+		}
 		oc.cc.RecordInvite(newCSeq)
-		// TODO(alexfish): Reply with the new SDP.
-		cc.AcceptAsKeepAlive(localSDP)
-		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), localSDP)
+		// Answer with the freshly negotiated SDP (RFC 3264 §6.1): the cached
+		// answer may describe codecs that are no longer in the offer.
+		cc.AcceptAsKeepAlive(answerSDP)
+		oc.cc.acceptedReinvite(req, sdpBodyFromRequest(req), answerSDP)
 		oc.state.EmitDialog(oc.cc.Dialog())
 		return nil
 	}
@@ -1992,7 +2006,10 @@ func (c *inboundCall) Shutdown(ctx context.Context) {
 	c.closeWithTerm(ctx, stats.ServerError("shutdown"))
 }
 
-func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies a re-INVITE offer to the call's media port and
+// returns the SDP answer negotiated from it. An empty answer means the call
+// has no media port yet.
+func (c *inboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mmu.Lock()
@@ -2000,10 +2017,9 @@ func (c *inboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mmu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	return mp.GenerateAnswer(body)
 }
 
 func (c *inboundCall) closeMedia() {
