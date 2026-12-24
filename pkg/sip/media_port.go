@@ -394,6 +394,10 @@ type MediaOptions struct {
 	Encryption           sdp.Encryption
 	DTMFAudio            bool
 	DropAudioDuringDTMF  bool // stop sending audio RTP while DTMF is sent
+	// LastLocalSDP makes the port continue an existing session. It is the
+	// last description that this side sent in that session. The port keeps
+	// its origin (the o= line) and continues from its session version.
+	LastLocalSDP []byte
 	// TimestampSkip, if set, collects the time that is missing from the inbound audio.
 	TimestampSkip *TimestampSkip
 }
@@ -486,6 +490,14 @@ func NewMediaPortWith(log logger.Logger, mon *stats.CallMonitor, conn UDPConn, o
 		opts = &MediaOptions{}
 	}
 	opts.ApplyDefaults()
+	var origin *psdp.Origin
+	if len(opts.LastLocalSDP) != 0 {
+		last, err := sdp.ParseOrigin(opts.LastLocalSDP)
+		if err != nil {
+			return nil, fmt.Errorf("last local SDP: %w", err)
+		}
+		origin = &last
+	}
 	if conn == nil {
 		// use an even RTP port (RFC 3550); some gateways misroute media when offered an odd one
 		c, err := rtp.ListenUDPEvenPortRange(opts.Ports.Start, opts.Ports.End, netip.AddrFrom4([4]byte{0, 0, 0, 0}))
@@ -513,6 +525,7 @@ func NewMediaPortWith(log logger.Logger, mon *stats.CallMonitor, conn UDPConn, o
 		codecs:      opts.Codecs,
 		encryption:  opts.Encryption,
 		localCrypto: localCrypto,
+		origin:      origin,
 	}
 	// Explicitly set sample rate. We manually create resamplers to include in latency
 	p.audioOut = msdk.NewWriteCloserSwitch[msdk.PCM16Sample](targetSampleRate)
@@ -556,6 +569,7 @@ type mediaPort struct {
 	pipeline   *mediaPortPipeline
 	localSDP   []byte
 	offer      *sdp.Offer
+	origin     *psdp.Origin // origin of the last description of this side
 	negotiated *sdp.MediaConfig
 
 	audioIn  *msdk.WriteCloserSwitch[msdk.PCM16Sample] // SIP RTP -> LK PCM
@@ -797,12 +811,24 @@ func (p *mediaPort) GenerateOffer() ([]byte, error) {
 		return p.offer.SDP.Marshal()
 	}
 
-	offer, err := sdp.NewOfferWith(p.codecs, p.externalIP, p.Port(), p.encryption, sdp.WithLocalProfiles(p.localCrypto))
+	offer, err := sdp.NewOfferWith(p.codecs, p.externalIP, p.Port(), p.encryption, p.sdpOptionsLocked()...)
 	if err != nil {
 		return nil, err
 	}
+	p.origin = &offer.SDP.Origin
 	p.offer = offer
 	return offer.SDP.Marshal()
+}
+
+// sdpOptionsLocked returns the options for a new description of this side.
+// After the first description, each one continues from the origin of the
+// one before it (RFC 3264 section 8).
+func (p *mediaPort) sdpOptionsLocked() []sdp.NegotiationOption {
+	opts := []sdp.NegotiationOption{sdp.WithLocalProfiles(p.localCrypto)}
+	if p.origin != nil {
+		opts = append(opts, sdp.WithPreviousOrigin(*p.origin))
+	}
+	return opts
 }
 
 func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
@@ -818,11 +844,15 @@ func (p *mediaPort) GenerateAnswer(offerData []byte) ([]byte, error) {
 	isReinvite := p.negotiated != nil
 	p.mu.RUnlock()
 	p.reportPeerCodecs(offer.MediaDesc, isReinvite)
-	answer, mc, err := offer.Answer(p.externalIP, p.Port(), p.encryption, sdp.WithLocalProfiles(p.localCrypto))
+	p.mu.Lock()
+	answer, mc, err := offer.Answer(p.externalIP, p.Port(), p.encryption, p.sdpOptionsLocked()...)
+	if err == nil {
+		p.origin = &answer.SDP.Origin
+	}
+	p.mu.Unlock()
 	if err != nil {
 		return nil, SDPError{Err: err}
 	}
-
 	answerData, err := answer.SDP.Marshal()
 	if err != nil {
 		return nil, err
@@ -851,7 +881,12 @@ func (p *mediaPort) ProcessAnswer(answerData []byte) error {
 	if err != nil {
 		return SDPError{Err: err}
 	}
-	mc, localSDP, err := answer.ApplyWithLocal(offer, p.encryption)
+	p.mu.Lock()
+	mc, localSDP, err := answer.ApplyWithLocal(offer, p.encryption, p.sdpOptionsLocked()...)
+	if err == nil {
+		p.origin = &localSDP.Origin
+	}
+	p.mu.Unlock()
 	if err != nil {
 		return SDPError{Err: err}
 	}
