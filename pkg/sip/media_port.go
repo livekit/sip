@@ -996,6 +996,12 @@ func (p *mediaPort) configure(c *sdp.MediaConfig, localSDP []byte) error {
 		p.port.SetDst(netip.AddrPortFrom(zero, c.Remote.Port()))
 		p.log.Infow("peer requested hold", "direction", c.PeerDirection.String(), "remote", c.Remote.String())
 	}
+	if p.opts.IgnoreLocalAddrInSDP && c.Remote.Addr().IsPrivate() {
+		// The peer cannot be reached at a private address: send to the
+		// source of its RTP. This applies to each new SDP, with or without
+		// a new pipeline.
+		p.port.SetSymmetric(true)
+	}
 	if changeSetSummary.shouldReconfigure() {
 		// A new codec or DTMF type needs new media handlers, and a new SRTP key
 		// needs a new pipeline. The socket and the room-facing switches stay,

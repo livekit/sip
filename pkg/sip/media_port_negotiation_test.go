@@ -353,6 +353,65 @@ func TestMediaPortRenegotiationKeepsSRTPSession(t *testing.T) {
 	requireAudioFlows(t, m1, recv2)
 }
 
+// A re-INVITE that moves the peer to a private address turns on symmetric RTP,
+// also when the pipeline is not rebuilt.
+func TestMediaPortRenegotiationPrivateAddr(t *testing.T) {
+	m := newTestPort(t, logger.NewTestLogger(t), newTestConn(1), &MediaOptions{
+		IP:                   newIP("127.0.0.1"),
+		Codecs:               testCodecSet(g711.ULawSDPNameOnly, g722.SDPNameOnly),
+		IgnoreLocalAddrInSDP: true,
+	}, RoomSampleRate)
+
+	public := "v=0\r\no=- 0 0 IN IP4 9.8.7.6\r\ns=-\r\nc=IN IP4 9.8.7.6\r\nt=0 0\r\nm=audio 5004 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"
+	_, err := m.GenerateAnswer([]byte(public))
+	require.NoError(t, err)
+	require.False(t, m.port.symmetric.Load())
+
+	private := strings.ReplaceAll(public, "9.8.7.6", "10.0.0.8")
+	private = strings.ReplaceAll(private, "RTP/AVP 0\r\na=rtpmap:0 PCMU/8000", "RTP/AVP 9\r\na=rtpmap:9 G722/8000")
+	pipeline := m.pipeline
+	_, err = m.GenerateAnswer([]byte(private))
+	require.NoError(t, err)
+	require.Same(t, pipeline, m.pipeline)
+	require.True(t, m.port.symmetric.Load(), "private address must turn on symmetric RTP")
+}
+
+type failingRTPHandler struct{}
+
+func (failingRTPHandler) String() string { return "failing" }
+func (failingRTPHandler) HandleRTP(*rtp.Header, []byte) error {
+	return errors.New("cannot decode")
+}
+func (failingRTPHandler) Close() {}
+
+// A reader that stopped decoding after too many errors starts again when a
+// re-INVITE installs new handlers on the same RTP session.
+func TestMediaPortRenegotiationRevivesReader(t *testing.T) {
+	m1, m2 := newMediaPair(t, nil, nil, "", RoomSampleRate)
+	recv1 := &recvBuffer{}
+	m1.WriteInboundAudioTo(recv1)
+	requireAudioFlows(t, m2, recv1)
+
+	// Make the stream fail until its reader gives up.
+	var bad rtp.HandlerCloser = failingRTPHandler{}
+	m1.pipeline.muxToRoom.Store(&bad)
+	failed := m1.stats.FailedPackets.Load()
+	require.Eventually(t, func() bool {
+		writeFrames(m2, 5)
+		return m1.stats.FailedPackets.Load()-failed >= 50 && m1.stats.IgnoredPackets.Load() > 0
+	}, 5*time.Second, 20*time.Millisecond)
+
+	local, err := m2.GetLocalSDP()
+	require.NoError(t, err)
+	offer := strings.ReplaceAll(string(local), " 101", " 102")
+	offer = strings.ReplaceAll(offer, ":101 ", ":102 ")
+	require.NotEqual(t, string(local), offer)
+	_, err = m1.GenerateAnswer([]byte(offer))
+	require.NoError(t, err)
+
+	requireAudioFlows(t, m2, recv1)
+}
+
 // A peer that will not receive (RFC 3264 a=sendonly, or the legacy c=0.0.0.0) stops our
 // media without stopping theirs, and resumes on the next offer.
 func TestMediaPortHold(t *testing.T) {

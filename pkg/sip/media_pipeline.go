@@ -77,6 +77,9 @@ type mediaPortPipeline struct {
 	sess      rtp.Session
 	out       rtp.WriteStream // RTP writer of sess, kept across reconfigure
 	rtpLoopWG sync.WaitGroup
+	// gen counts the handler sets. A reader that stopped decoding on errors
+	// starts again when it changes.
+	gen atomic.Uint64
 	// hmu stops the read loops while reconfigure replaces the handlers.
 	hmu           sync.RWMutex
 	muxToRoom     atomic.Pointer[rtp.HandlerCloser]
@@ -178,6 +181,7 @@ func (p *mediaPortPipeline) reconfigure(mc *sdp.MediaConfig, audioToRoom msdk.PC
 	err := p.closeMedia()
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.lastDTMFEvent.Store(math.MaxUint64)
+	p.gen.Add(1)
 	return errors.Join(err, p.setupMedia(mc, audioToRoom, dtmfToRoom, incomingSampleRate))
 }
 
@@ -385,6 +389,8 @@ func (p *mediaPortPipeline) rtpReadLoop(log logger.Logger, r rtp.ReadStream) {
 	var (
 		h        rtp.Header
 		errorCnt int
+		failed   bool   // too many errors: read and drop packets
+		failGen  uint64 // handler set that failed
 	)
 	for {
 		h = rtp.Header{}
@@ -399,6 +405,15 @@ func (p *mediaPortPipeline) rtpReadLoop(log logger.Logger, r rtp.ReadStream) {
 			p.conf.onPacket()
 		}
 		p.conf.stats.Packets.Add(1)
+		if failed {
+			// The session keeps the stream of this SSRC, so no other reader
+			// can take it. Stay on it for a new handler set.
+			if p.gen.Load() == failGen {
+				p.conf.stats.IgnoredPackets.Add(1)
+				continue
+			}
+			failed, errorCnt = false, 0
+		}
 		if n > rtp.MTUSize {
 			if !overflow {
 				overflow = true
@@ -435,8 +450,8 @@ func (p *mediaPortPipeline) rtpReadLoop(log logger.Logger, r rtp.ReadStream) {
 			errorCnt++
 			p.conf.stats.FailedPackets.Add(1)
 			if errorCnt >= maxErrors {
-				log.Errorw("killing RTP loop due to persisted errors", err)
-				return
+				log.Errorw("dropping RTP stream due to persisted errors", err)
+				failed, failGen = true, p.gen.Load()
 			}
 			continue
 		}
