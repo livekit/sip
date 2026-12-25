@@ -138,7 +138,11 @@ func NewCallManager(region string, conf *config.Config, log logger.Logger, mon *
 	if sealer == nil {
 		return nil, errors.New("no sealer provided")
 	}
-	return newCallManager(nil, nil, region, conf, nil, log, mon, sealer, getStateHandler, options...), nil
+	cm := newCallManager(nil, nil, region, conf, nil, log, mon, sealer, getStateHandler, options...)
+	if err := cm.initHoldAudio(); err != nil {
+		return nil, err
+	}
+	return cm, nil
 }
 
 func newCallManager(tr SIPTransport, cli *Client, region string, conf *config.Config, sconf *ServiceConfig, log logger.Logger, mon *stats.Monitor, sealer sealer.Sealer, getStateHandler GetStateHandler, options ...CallManagerOption) *callManager {
