@@ -96,8 +96,9 @@ The config file can be added to a mounted volume with its location passed in the
 >
 > A call that was answered for hold audio ends if no agent worker takes the job, if the agent that got the job does not
 > publish an audio track within 30s, or if no one picks up within the ringing timeout of the inbound trunk. Once a
-> person or an agent took the call, the application has to end it. Hold audio does not end calls that were answered for
-> another reason, for example to ask for a PIN. After a PIN, `after` is the time without hold audio.
+> person or an agent took the call, the application has to end it. The same goes while anyone else has an audio track in
+> the room, even if they are silent: a call without hold audio is answered for them too. Hold audio does not end calls
+> that were answered for another reason, for example to ask for a PIN. After a PIN, `after` is the time without hold audio.
 
 ### Using the SIP service
 
