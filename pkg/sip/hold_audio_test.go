@@ -706,6 +706,23 @@ func TestInboundHoldAudio(t *testing.T) {
 		require.False(t, ic.done.Load(), "the call should go on")
 	})
 
+	t.Run("counts the time that the call rang during the setup", func(t *testing.T) {
+		const setup = 700 * time.Millisecond
+		st, _, rooms := newHoldCallTest(t, time.Minute)
+		st.Manager.conf.HoldAudio.After = time.Second
+		handler := st.Handler.(*TestHandler)
+		dispatch := handler.DispatchCallFunc
+		handler.DispatchCallFunc = func(ctx context.Context, info *CallInfo) CallDispatch {
+			time.Sleep(setup)
+			return dispatch(ctx, info)
+		}
+		setStatusOnJoin(t, rooms, agentJobWaiting)
+		start := time.Now()
+		st.CreateInboundCall(t)
+		require.GreaterOrEqual(t, time.Since(start), time.Second)
+		require.Less(t, time.Since(start), time.Second+setup)
+	})
+
 	t.Run("ends the call when no one picks up", func(t *testing.T) {
 		const ringingTimeout = 2 * time.Second
 		st, states, rooms := newHoldCallTest(t, ringingTimeout)
@@ -770,6 +787,8 @@ func TestInboundHoldAudio(t *testing.T) {
 			return dispatch(ctx, info)
 		}
 		_, ic := st.CreateInboundCall(t)
+		time.Sleep(testHoldAfter) // the time to enter the PIN does not count
+		entered := time.Now()
 		sendPin(ic, "12")
 		playing := func() bool {
 			ic.hold.mu.Lock()
@@ -779,6 +798,7 @@ func TestInboundHoldAudio(t *testing.T) {
 		require.Eventually(t, ic.started.IsBroken, 5*time.Second, time.Millisecond)
 		require.False(t, playing())
 		require.Eventually(t, playing, 5*time.Second, 10*time.Millisecond)
+		require.GreaterOrEqual(t, time.Since(entered), testHoldAfter)
 		// it was not answered for hold audio, so it has no ringing timeout
 		time.Sleep(1500 * time.Millisecond)
 		require.False(t, ic.done.Load())

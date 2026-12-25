@@ -1260,7 +1260,11 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	c.lkRoom.Subscribe()
 	tsub()
 
-	c.hold.Start(c.cm.conf.HoldAudio.After)
+	holdAfter := c.cm.conf.HoldAudio.After
+	if !pinPrompt && !c.sigTs.RingingTime.IsZero() {
+		holdAfter -= time.Since(c.sigTs.RingingTime) // the setup counts too
+	}
+	c.hold.Start(holdAfter)
 	if !pinPrompt {
 		c.log().Infow("Waiting for track subscription(s)")
 		ringingDeadline := time.Now().Add(disp.RingingTimeout)
