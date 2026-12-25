@@ -860,6 +860,7 @@ type inboundCall struct {
 	done              atomic.Bool
 	started           core.Fuse
 	lateAnswerPending atomic.Bool // later offer generated, answer pending
+	hold              *holdAudio  // nil if not configured
 	stats             Stats
 	tsSkip            TimestampSkip
 	sigTs             SignalingTimestamps
@@ -1211,6 +1212,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		status = CallActive
 	}
 
+	c.hold = newHoldAudio(c.log, c.cm.res.hold, c.lkRoom.NewTrack, c.stats.Room.Recovering.Load)
 	if err := c.joinRoom(ctx, disp.Room, status); err != nil {
 		return fmt.Errorf("failed joining room: %w", err)
 	}
@@ -1258,12 +1260,21 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	c.lkRoom.Subscribe()
 	tsub()
 
+	c.hold.Start(c.cm.conf.HoldAudio.After)
 	if !pinPrompt {
 		c.log().Infow("Waiting for track subscription(s)")
+		ringingDeadline := time.Now().Add(disp.RingingTimeout)
 		// For dispatches without pin, we first wait for LK participant to become available,
 		// and also for at least one track subscription. In the meantime we keep ringing.
 		if ok, err := c.waitSubscribe(ctx, disp.RingingTimeout, timeoutStatus); !ok {
 			return err // already sent a response. Could be success if caller hung up
+		}
+		select {
+		case <-c.lkRoom.Subscribed():
+			c.hold.TrackExpected()
+		default:
+			// Answered to play hold audio. Someone still has to pick up in time.
+			c.hold.EndAt(ringingDeadline)
 		}
 		if ok, ackTimeout, err = c.acceptCallAndWaitForMedia(ctx, disp, sdpBody, mconf.MediaTimeout, expectingLateAnswer); !ok {
 			return err // already sent a response. Could be success if caller hung up
@@ -1286,6 +1297,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	c.ctl.setAnswered()
 	c.started.Break()
+	go c.playHoldAudio(ctx)
 
 	if !expectingLateAnswer && !conf.Experimental.InboundWaitACK {
 		ackReceived = c.cc.InviteACK()
@@ -1406,7 +1418,7 @@ func (c *inboundCall) waitForCallEnd(ctx context.Context, ackReceived <-chan str
 			return nil
 		case end := <-c.endCall:
 			c.close(ctx, end)
-			return nil
+			return end.Report
 		case <-c.lkRoom.Closed():
 			roomReason := c.lkRoom.ClosedReason()
 			c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
@@ -1647,6 +1659,26 @@ func (c *inboundCall) waitSubscribe(ctx context.Context, timeout time.Duration, 
 		return false, psrpc.NewErrorf(psrpc.DeadlineExceeded, "room subscription timed out")
 	case <-c.lkRoom.Subscribed():
 		return true, nil
+	case <-c.hold.Ready():
+		c.log().Infow("room waits for an agent, answering with hold audio")
+		return true, nil
+	}
+}
+
+// playHoldAudio plays hold audio on an answered call while the room waits for an
+// agent. It ends the call if no one picks up. It runs next to waitForCallEnd,
+// which handles everything else that can end the call and then cancels ctx.
+func (c *inboundCall) playHoldAudio(ctx context.Context) {
+	if !c.hold.Run(ctx) {
+		return
+	}
+	select {
+	case c.endCall <- EndCall{
+		Report: psrpc.NewErrorf(psrpc.DeadlineExceeded, "no agent picked up"),
+		Status: callDropped,
+		Term:   stats.ServerError("no-agent"),
+	}:
+	default: // already ending
 	}
 }
 
@@ -2043,6 +2075,10 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 	rconf.OnRoomAudio = c.state.roomAudioSent
 	rconf.TimestampSkip = &c.tsSkip
 	rconf.OnThreadID = c.state.SetRoomThreadID
+	if c.hold != nil {
+		rconf.OnAgentJobStatus = c.hold.SetStatus
+		rconf.OnRoomTrack = c.hold.RoomTrack
+	}
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}
@@ -2163,6 +2199,7 @@ func (c *inboundCall) transferCall(ctx context.Context, transferTo string, heade
 	var err error
 
 	transferID = c.state.StartTransfer(transferTo)
+	defer c.hold.Transfer()()
 	defer func() {
 		c.state.EndTransfer(transferID, retErr)
 	}()

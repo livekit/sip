@@ -260,9 +260,10 @@ type Room struct {
 	timestampSkip  *TimestampSkip
 	// onThreadID is RoomConfig.OnThreadID. It is set before the SDK room exists.
 	onThreadID func(threadID string)
-	// threadMu makes reading the thread ID attribute and reporting it one
-	// step, so an older value cannot be reported after a newer one.
-	threadMu sync.Mutex
+	roomTracks atomic.Uint64 // makes the ids for RoomConfig.OnRoomTrack unique
+	// attrMu makes reading an attribute of the local participant and reporting it
+	// one step, so an older value cannot be reported after a newer one.
+	attrMu sync.Mutex
 }
 
 type ParticipantConfig struct {
@@ -291,7 +292,16 @@ type RoomConfig struct {
 	// and the room cannot tell the two apart. It is not called for an empty
 	// ID. It can be called with the same ID more than once. It runs on the
 	// goroutine that reads the room's signal messages, so it must not block.
-	OnThreadID      func(threadID string)
+	OnThreadID func(threadID string)
+	// OnAgentJobStatus, if set, is called with the agent job status attribute of
+	// the SIP participant when it changes, see attrAgentJobStatus. The status is
+	// empty if the attribute was removed. It must not block, like OnThreadID.
+	OnAgentJobStatus func(status string)
+	// OnRoomTrack, if set, is called for each audio track of the room. It runs
+	// before an audible frame goes to the SIP side, so it must not block. A track
+	// has a new id each time that it is subscribed, because the end of the old
+	// subscription may be reported after the start of the new one.
+	OnRoomTrack     func(id string, kind livekit.ParticipantInfo_Kind, event RoomTrackEvent)
 	PreferredRegion *livekit.RegionInfo
 	// TimestampSkip, if set, is skipped on the participant track. Must be the one given to the media port.
 	TimestampSkip *TimestampSkip
@@ -511,8 +521,8 @@ func (r *Room) reportThreadID(p *lksdk.LocalParticipant) {
 	if r.onThreadID == nil {
 		return
 	}
-	r.threadMu.Lock()
-	defer r.threadMu.Unlock()
+	r.attrMu.Lock()
+	defer r.attrMu.Unlock()
 	if id := p.Attributes()[livekit.AttrSIPThreadID]; id != "" {
 		r.onThreadID(id)
 	}
@@ -542,6 +552,13 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 		},
 		ParticipantCallback: lksdk.ParticipantCallback{
 			OnAttributesChanged: func(changed map[string]string, p lksdk.Participant) {
+				if _, ok := changed[attrAgentJobStatus]; ok && rconf.OnAgentJobStatus != nil {
+					if lp, ok := p.(*lksdk.LocalParticipant); ok {
+						r.attrMu.Lock()
+						rconf.OnAgentJobStatus(lp.Attributes()[attrAgentJobStatus])
+						r.attrMu.Unlock()
+					}
+				}
 				if _, ok := changed[livekit.AttrSIPThreadID]; !ok {
 					return
 				}
@@ -601,6 +618,21 @@ func (r *Room) newRoomCallback(conf *config.Config, rconf RoomConfig) *lksdk.Roo
 							// the mixer drops the audio, so the caller hears nothing of it.
 							func() bool { return r.outboundAudio.Get() != nil },
 							func(t time.Time) { rconf.OnRoomAudio(t, tr) })
+					}
+
+					if rconf.OnRoomTrack != nil {
+						kind := livekit.ParticipantInfo_Kind(rp.Kind())
+						id := fmt.Sprintf("%s/%d", pub.SID(), r.roomTracks.Add(1))
+						rconf.OnRoomTrack(id, kind, RoomTrackStarted)
+						defer rconf.OnRoomTrack(id, kind, RoomTrackEnded)
+						out = &voiceNotifier{next: out, onVoice: func() {
+							event := RoomTrackVoice
+							switch rp.Attributes()[livekit.AttrSIPCallStatus] {
+							case CallDialing.Attribute(), CallRinging.Attribute():
+								event = RoomTrackRinging
+							}
+							rconf.OnRoomTrack(id, kind, event)
+						}}
 					}
 
 					codec := track.Codec()
