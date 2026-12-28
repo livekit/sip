@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,7 +50,9 @@ type SIPServer struct {
 	Host    string
 }
 
-func runSIPServer(t testing.TB, lk *LiveKit) *SIPServer {
+var sipServerLast atomic.Int32
+
+func runSIPServer(t lktest.TB, lk *LiveKit) *SIPServer {
 	rc, err := redis.GetRedisClient(lk.Redis)
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +62,7 @@ func runSIPServer(t testing.TB, lk *LiveKit) *SIPServer {
 	})
 
 	sipPort := 5060 + rand.Intn(1000)
+	rtpStart := 20000 + 1000*int(sipServerLast.Add(1)-1) // disjoint per server
 	local, err := config.GetLocalIP()
 	require.NoError(t, err)
 	conf := &config.Config{
@@ -73,9 +77,9 @@ func runSIPServer(t testing.TB, lk *LiveKit) *SIPServer {
 		SIPPortListen:      sipPort,
 		ListenIP:           local.String(),
 		LocalNet:           local.String() + "/24",
-		RTPPort:            rtcconfig.PortRange{Start: 20000, End: 20010},
+		RTPPort:            rtcconfig.PortRange{Start: rtpStart, End: rtpStart + 999},
 		UseExternalIP:      false,
-		MaxCpuUtilization:  0.9,
+		MaxCpuUtilization:  1, // healthy before the first CPU sample, a second in
 		Logging:            logger.Config{Level: "debug"},
 		EnableJitterBuffer: true,
 		JaegerURL:          os.Getenv("JAEGER_URL"),
@@ -83,7 +87,7 @@ func runSIPServer(t testing.TB, lk *LiveKit) *SIPServer {
 	_ = conf.InitLogger()
 	log := logger.NewTestLogger(t)
 	if conf.JaegerURL != "" {
-		jaeger.Configure(t.Context(), conf.JaegerURL, conf.ServiceName)
+		jaeger.Configure(context.Background(), conf.JaegerURL, conf.ServiceName)
 	}
 
 	bus := redisbus.New(rc, conf.PSRPC.BusOptions()...)
@@ -129,8 +133,6 @@ func runSIPServer(t testing.TB, lk *LiveKit) *SIPServer {
 			t.Fatal(err)
 		}
 	}()
-	time.Sleep(time.Second * 2)
-
 	// TODO: If we try to dial localhost here, the first packet will go to 127.0.0.1, while the server will
 	//       respond from an IP that was selected above. This breaks the SIP client because it uses net.DialUDP,
 	//       which in turn only accepts UDP from the address used in DialUDP.
@@ -163,6 +165,7 @@ func (s *SIPServer) CreateTrunkOut(t testing.TB, trunk *livekit.SIPOutboundTrunk
 		t.Fatal(err)
 	}
 	t.Log("New trunk (outbound):", tr.SipTrunkId)
+	t.Cleanup(func() { s.DeleteTrunk(t, tr.SipTrunkId) })
 	return tr.SipTrunkId
 }
 
@@ -175,6 +178,7 @@ func (s *SIPServer) CreateTrunkIn(t testing.TB, trunk *livekit.SIPInboundTrunkIn
 		t.Fatal(err)
 	}
 	t.Log("New trunk (inbound):", tr.SipTrunkId)
+	t.Cleanup(func() { s.DeleteTrunk(t, tr.SipTrunkId) })
 	return tr.SipTrunkId
 }
 
@@ -190,7 +194,7 @@ func (s *SIPServer) DeleteTrunk(t testing.TB, id string) {
 
 func (s *SIPServer) CreateTrunkAndDirect(t testing.TB, trunk *livekit.SIPInboundTrunkInfo, room, pin string, meta string, attrs map[string]string) *NumberConfig {
 	trunkID := s.CreateTrunkIn(t, trunk)
-	ruleID := s.CreateDirectDispatch(t, room, pin, meta, attrs)
+	ruleID := s.CreateDirectDispatch(t, trunkID, room, pin, meta, attrs)
 	return &NumberConfig{
 		SIP:     s,
 		TrunkID: trunkID, RuleID: ruleID,
@@ -200,7 +204,7 @@ func (s *SIPServer) CreateTrunkAndDirect(t testing.TB, trunk *livekit.SIPInbound
 
 func (s *SIPServer) CreateTrunkAndIndividual(t testing.TB, trunk *livekit.SIPInboundTrunkInfo, room, pin string, meta string, attrs map[string]string) *NumberConfig {
 	trunkID := s.CreateTrunkIn(t, trunk)
-	ruleID := s.CreateIndividualDispatch(t, room, pin, meta, attrs)
+	ruleID := s.CreateIndividualDispatch(t, trunkID, room, pin, meta, attrs)
 	return &NumberConfig{
 		SIP:     s,
 		TrunkID: trunkID, RuleID: ruleID,
@@ -208,10 +212,12 @@ func (s *SIPServer) CreateTrunkAndIndividual(t testing.TB, trunk *livekit.SIPInb
 	}
 }
 
-func (s *SIPServer) CreateDirectDispatch(t testing.TB, room, pin string, meta string, attrs map[string]string) string {
+// CreateDirectDispatch makes a rule for the trunk only: a rule for all trunks would take calls of other tests.
+func (s *SIPServer) CreateDirectDispatch(t testing.TB, trunkID, room, pin string, meta string, attrs map[string]string) string {
 	ctx := context.Background()
 	dr, err := s.Client.CreateSIPDispatchRule(ctx, &livekit.CreateSIPDispatchRuleRequest{
 		Name:       room,
+		TrunkIds:   []string{trunkID},
 		Metadata:   meta,
 		Attributes: attrs,
 		Rule: &livekit.SIPDispatchRule{
@@ -226,12 +232,15 @@ func (s *SIPServer) CreateDirectDispatch(t testing.TB, room, pin string, meta st
 		t.Fatal(err)
 	}
 	t.Log("New dispatch rule (direct):", dr.SipDispatchRuleId)
+	t.Cleanup(func() { s.DeleteDispatch(t, dr.SipDispatchRuleId) })
 	return dr.SipDispatchRuleId
 }
 
-func (s *SIPServer) CreateIndividualDispatch(t testing.TB, pref, pin string, meta string, attrs map[string]string) string {
+// CreateIndividualDispatch makes a rule for the trunk only, like CreateDirectDispatch.
+func (s *SIPServer) CreateIndividualDispatch(t testing.TB, trunkID, pref, pin string, meta string, attrs map[string]string) string {
 	ctx := context.Background()
 	dr, err := s.Client.CreateSIPDispatchRule(ctx, &livekit.CreateSIPDispatchRuleRequest{
+		TrunkIds:   []string{trunkID},
 		Metadata:   meta,
 		Attributes: attrs,
 		Rule: &livekit.SIPDispatchRule{
@@ -246,6 +255,7 @@ func (s *SIPServer) CreateIndividualDispatch(t testing.TB, pref, pin string, met
 		t.Fatal(err)
 	}
 	t.Log("Dispatch (individual):", dr.SipDispatchRuleId)
+	t.Cleanup(func() { s.DeleteDispatch(t, dr.SipDispatchRuleId) })
 	return dr.SipDispatchRuleId
 }
 
@@ -303,8 +313,6 @@ func runClientWithCodec(t testing.TB, conf *NumberConfig, ip netip.Addr, id, num
 }
 
 const (
-	serverNumber                   = "+000000000"
-	clientNumber                   = "+111111111"
 	transferNumber                 = "+222222222"
 	participantsJoinTimeout        = 5 * time.Second
 	participantsJoinWithPinTimeout = participantsJoinTimeout + 5*time.Second
@@ -314,7 +322,11 @@ const (
 )
 
 func TestSIPJoinOpenRoom(t *testing.T) {
-	lk := runLiveKit(t)
+	t.Parallel()
+	srv := srvIn
+	lk := srv.LiveKit
+	serverNumber, clientNumber := uniqNumber(), uniqNumber()
+	roomName := uniqName("test-open")
 	var (
 		dmu          sync.Mutex
 		dtmfOut      string
@@ -323,7 +335,6 @@ func TestSIPJoinOpenRoom(t *testing.T) {
 	)
 	const (
 		clientID   = "test-cli"
-		roomName   = "test-open"
 		meta       = `{"test":true}`
 		customAttr = "my.attr"
 		customVal  = "custom"
@@ -340,7 +351,6 @@ func TestSIPJoinOpenRoom(t *testing.T) {
 			},
 		},
 	})
-	srv := runSIPServer(t, lk)
 
 	nc := srv.CreateTrunkAndDirect(t, &livekit.SIPInboundTrunkInfo{
 		Numbers: []string{serverNumber},
@@ -481,7 +491,11 @@ func TestSIPJoinOpenRoom(t *testing.T) {
 }
 
 func TestSIPJoinPinRoom(t *testing.T) {
-	lk := runLiveKit(t)
+	t.Parallel()
+	srv := srvIn
+	lk := srv.LiveKit
+	serverNumber, clientNumber := uniqNumber(), uniqNumber()
+	roomName := uniqName("test-priv")
 	var (
 		dmu          sync.Mutex
 		dtmf         string
@@ -489,7 +503,6 @@ func TestSIPJoinPinRoom(t *testing.T) {
 	)
 	const (
 		clientID   = "test-cli"
-		roomName   = "test-priv"
 		meta       = `{"test":true}`
 		customAttr = "my.attr"
 		customVal  = "custom"
@@ -506,7 +519,6 @@ func TestSIPJoinPinRoom(t *testing.T) {
 			},
 		},
 	})
-	srv := runSIPServer(t, lk)
 
 	nc := srv.CreateTrunkAndDirect(t, &livekit.SIPInboundTrunkInfo{
 		Numbers: []string{serverNumber},
@@ -587,7 +599,7 @@ func TestSIPJoinPinRoom(t *testing.T) {
 	go func() {
 		// TransferSIPParticipant is synchronous
 		_, err = lk.SIP.TransferSIPParticipant(context.Background(), &livekit.TransferSIPParticipantRequest{
-			RoomName:            "test-priv",
+			RoomName:            roomName,
 			ParticipantIdentity: "sip_" + clientNumber,
 			TransferTo:          "tel:" + transferNumber,
 		})
@@ -650,12 +662,14 @@ func TestSIPJoinPinRoom(t *testing.T) {
 }
 
 func TestSIPJoinOpenRoomWithPin(t *testing.T) {
-	lk := runLiveKit(t)
-	srv := runSIPServer(t, lk)
+	t.Parallel()
+	srv := srvIn
+	lk := srv.LiveKit
+	serverNumber, clientNumber := uniqNumber(), uniqNumber()
+	roomName := uniqName("test-open")
 
 	const (
 		clientID   = "test-cli"
-		roomName   = "test-open"
 		meta       = `{"test":true}`
 		customAttr = "my.attr"
 		customVal  = "custom"
@@ -665,7 +679,7 @@ func TestSIPJoinOpenRoomWithPin(t *testing.T) {
 	}, roomName, "", meta, map[string]string{
 		customAttr: customVal,
 	})
-	srv.CreateDirectDispatch(t, "test-priv", "1234", "", nil)
+	srv.CreateDirectDispatch(t, nc.TrunkID, uniqName("test-priv"), "1234", "", nil)
 
 	cli := runClient(t, nc, srv.IP, clientID, clientNumber, true, nil, nil, nil, nil)
 
@@ -698,12 +712,14 @@ func TestSIPJoinOpenRoomWithPin(t *testing.T) {
 }
 
 func TestSIPJoinRoomIndividual(t *testing.T) {
-	lk := runLiveKit(t)
-	srv := runSIPServer(t, lk)
+	t.Parallel()
+	srv := srvIn
+	lk := srv.LiveKit
+	serverNumber, clientNumber := uniqNumber(), uniqNumber()
+	roomPref := uniqName("test-pref")
 
 	const (
 		clientID   = "test-cli"
-		roomPref   = "test-pref"
 		meta       = `{"test":true}`
 		customAttr = "my.attr"
 		customVal  = "custom"
@@ -768,20 +784,24 @@ func TestSIPJoinRoomIndividual(t *testing.T) {
 }
 
 func TestSIPAudio(t *testing.T) {
+	t.Parallel()
 	for _, codec := range []string{
 		g711.ULawSDPNameOnly,
 		g722.SDPNameOnly,
 	} {
 		codec := codec
 		t.Run(codec, func(t *testing.T) {
+			t.Parallel()
 			for _, N := range []int{2, 3} {
 				N := N
 				t.Run(fmt.Sprintf("%d clients", N), func(t *testing.T) {
-					lk := runLiveKit(t)
-					srv := runSIPServer(t, lk)
+					t.Parallel()
+					srv := srvIn
+					lk := srv.LiveKit
+					serverNumber := uniqNumber()
+					roomName := uniqName("test-open")
 
 					const (
-						roomName   = "test-open"
 						meta       = `{"test":true}`
 						customAttr = "my.attr"
 						customVal  = "custom"
@@ -869,14 +889,11 @@ func TestSIPAudio(t *testing.T) {
 }
 
 func TestSIPOutbound(t *testing.T) {
-	// Run two LK and SIP servers and make a SIP call from one to the other.
-	lkOut := runLiveKit(t)
-	lkIn := runLiveKit(t)
-	srvOut := runSIPServer(t, lkOut)
-	srvIn := runSIPServer(t, lkIn)
+	// Make a SIP call from one LK and SIP server to the other.
+	t.Parallel()
+	lkOut, lkIn := srvOut.LiveKit, srvIn.LiveKit
 
 	const (
-		roomIn   = "inbound"
 		userName = "test-user"
 		userPass = "test-pass"
 		roomPin  = "*1234"
@@ -888,12 +905,16 @@ func TestSIPOutbound(t *testing.T) {
 		livekit.SIPTransport_SIP_TRANSPORT_TCP,
 	} {
 		t.Run(tr.String(), func(t *testing.T) {
+			t.Parallel()
 			for _, withPin := range []bool{true, false} {
 				name := "pin"
 				if !withPin {
 					name = "open"
 				}
 				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					serverNumber, clientNumber := uniqNumber(), uniqNumber()
+					roomIn, roomOut := uniqName("inbound"), uniqName("outbound")
 					headersIn := map[string]string{
 						"X-LK-From-1": "inbound",
 					}
@@ -915,13 +936,7 @@ func TestSIPOutbound(t *testing.T) {
 							"X-LK-From-2": "test.lk.from",
 						},
 					})
-					t.Cleanup(func() {
-						srvIn.DeleteTrunk(t, trunkIn)
-					})
-					ruleIn := srvIn.CreateDirectDispatch(t, roomIn, roomPin, meta, nil)
-					t.Cleanup(func() {
-						srvIn.DeleteDispatch(t, ruleIn)
-					})
+					ruleIn := srvIn.CreateDirectDispatch(t, trunkIn, roomIn, roomPin, meta, nil)
 
 					// Configure Trunk for outbound server and make a SIP call.
 					trunkOut := srvOut.CreateTrunkOut(t, &livekit.SIPOutboundTrunkInfo{
@@ -937,9 +952,6 @@ func TestSIPOutbound(t *testing.T) {
 						HeadersToAttributes: map[string]string{
 							"X-LK-From-1": "test.lk.from",
 						},
-					})
-					t.Cleanup(func() {
-						srvOut.DeleteTrunk(t, trunkOut)
 					})
 
 					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -960,7 +972,7 @@ func TestSIPOutbound(t *testing.T) {
 						t.Run(fmt.Sprintf("run %d", i+1), func(t *testing.T) {
 							lktest.TestSIPOutbound(t, ctx, lkOut.LiveKit, lkIn.LiveKit, lktest.SIPOutboundTestParams{
 								TrunkOut: trunkOut,
-								RoomOut:  "outbound",
+								RoomOut:  roomOut,
 								TrunkIn:  trunkIn,
 								RuleIn:   ruleIn,
 								AttrsIn:  expAttrsIn,
@@ -978,14 +990,12 @@ func TestSIPOutboundRouteHeader(t *testing.T) {
 	// Test that when a Route header is specified in CreateSIPParticipant request,
 	// the SIP message is sent to the route header target instead of the request URI.
 
-	// Set up two LiveKit servers and SIP servers
-	lkOut := runLiveKit(t)
-	lkIn := runLiveKit(t)
-	srvOut := runSIPServer(t, lkOut)
-	srvIn := runSIPServer(t, lkIn)
+	t.Parallel()
+	lkOut := srvOut.LiveKit
+	serverNumber, clientNumber := uniqNumber(), uniqNumber()
+	roomIn := uniqName("inbound")
 
 	const (
-		roomIn   = "inbound"
 		userName = "test-user"
 		userPass = "test-pass"
 		meta     = `{"test":true}`
@@ -998,24 +1008,17 @@ func TestSIPOutboundRouteHeader(t *testing.T) {
 		AuthUsername: userName,
 		AuthPassword: userPass,
 	})
-	t.Cleanup(func() {
-		srvIn.DeleteTrunk(t, trunkIn)
-	})
 
-	ruleIn := srvIn.CreateDirectDispatch(t, roomIn, "", meta, nil)
-	t.Cleanup(func() {
-		srvIn.DeleteDispatch(t, ruleIn)
-	})
+	srvIn.CreateDirectDispatch(t, trunkIn, roomIn, "", meta, nil)
 
 	// Create a mock SIP server that will receive the route header target
 	// This server should be different from the request URI
-	routeTarget := "127.0.0.1:5061" // Different from srvIn.Address
-
 	// Set up a mock SIP server to capture the route header target
 	// We'll create a simple UDP server that can receive and log the SIP message
-	routeServer, err := net.ListenPacket("udp", routeTarget)
+	routeServer, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer routeServer.Close()
+	routeTarget := routeServer.LocalAddr().String() // Different from srvIn.Address
 
 	// Channel to capture received messages
 	receivedMessages := make(chan string, 10)
@@ -1043,9 +1046,6 @@ func TestSIPOutboundRouteHeader(t *testing.T) {
 		AuthUsername: userName,
 		AuthPassword: userPass,
 	})
-	t.Cleanup(func() {
-		srvOut.DeleteTrunk(t, trunkOut)
-	})
 
 	// Create the outbound SIP participant with a Route header
 	// The Route header should point to a different destination than the request URI
@@ -1066,7 +1066,7 @@ func TestSIPOutboundRouteHeader(t *testing.T) {
 	r := lkOut.CreateSIPParticipant(t, &livekit.CreateSIPParticipantRequest{
 		SipTrunkId:          trunkOut,
 		SipCallTo:           serverNumber,
-		RoomName:            "outbound",
+		RoomName:            uniqName("outbound"),
 		ParticipantIdentity: "siptest_outbound",
 		ParticipantName:     "Outbound Call",
 		ParticipantMetadata: `{"test":true, "dir": "out"}`,

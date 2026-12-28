@@ -57,10 +57,6 @@ const (
 
 	stateUpdateTick = 10 * time.Minute
 
-	// audioBridgeMaxDelay delays sending audio for certain time, unless RTP packet is received.
-	// This is done because of audio cutoff at the beginning of calls observed in the wild.
-	audioBridgeMaxDelay = 1 * time.Second
-
 	inviteOkRetryInterval      = 250 * time.Millisecond // 1/2 of T1 for faster recovery
 	inviteOkRetryIntervalMax   = 3 * time.Second
 	inviteOKRetryAttempts      = 5
@@ -68,6 +64,11 @@ const (
 	inviteOkAckLateTimeout     = inviteOkRetryIntervalMax
 	authChallengeTimeout       = 30 * time.Second
 )
+
+// audioBridgeMaxDelay delays sending audio for certain time, unless RTP packet is received.
+// This is done because of audio cutoff at the beginning of calls observed in the wild.
+// A var so tests, whose UA sends no RTP, can shorten it.
+var audioBridgeMaxDelay = 1 * time.Second
 
 var allowHeader = sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, NOTIFY, REFER, MESSAGE, OPTIONS, INFO, SUBSCRIBE")
 
@@ -867,6 +868,7 @@ type inboundCall struct {
 	started           core.Fuse
 	lateAnswerPending atomic.Bool // later offer generated, answer pending
 	stats             Stats
+	tsSkip            TimestampSkip
 	sigTs             SignalingTimestamps
 	jitterBuf         bool
 	projectID         string
@@ -1013,7 +1015,7 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 	if disp.MediaConfig == nil {
 		disp.MediaConfig = &livekit.SIPMediaConfig{}
 	}
-	mconf, err := newMediaConfig(disp.MediaConfig, c.cm.conf.MediaTimeout)
+	mconf, err := newMediaConfig(disp.MediaConfig, c.cm.conf.MediaTimeout, disp.FeatureFlags)
 	if err != nil {
 		c.log().Errorw("Cannot create media config", err)
 		c.cc.RespondAndDrop(sip.StatusInternalServerError, "")
@@ -1032,6 +1034,9 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		c.appendLogValues("sipRule", disp.DispatchRuleID)
 	}
 
+	if disp.Result == DispatchAccept {
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
+	}
 	c.state.Update(func(info *livekit.SIPCallInfo) {
 		info.TrunkId = disp.TrunkID
 		info.DispatchRuleId = disp.DispatchRuleID
@@ -1188,10 +1193,12 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 		if !ok {
 			return err // already sent a response. Could be success if user hung up
 		}
+		// The dispatch that accepts the PIN names the thread.
+		c.state.SetDispatchThreadID(dispatchThreadID(disp.Room.RoomConfig))
 	}
 
 	p := &disp.Room.Participant
-	p.Attributes = HeadersToAttrs(p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
+	p.Attributes = headersToAttrs(c.log(), p.Attributes, disp.HeadersToAttributes, disp.IncludeHeaders, c.cc, nil)
 	if disp.MaxCallDuration <= 0 || disp.MaxCallDuration > maxCallDuration {
 		disp.MaxCallDuration = maxCallDuration
 	}
@@ -1498,6 +1505,7 @@ func (c *inboundCall) createMediaPort(mconf *sipMediaConfig, conf *config.Config
 		Encryption:           mconf.Encryption,
 		DTMFAudio:            conf.AudioDTMF,
 		DropAudioDuringDTMF:  mconf.DropAudioDuringDTMF,
+		TimestampSkip:        &c.tsSkip,
 	}, RoomSampleRate)
 	if err != nil {
 		return err
@@ -1766,6 +1774,7 @@ func (c *inboundCall) EndCall(ctx context.Context, headers map[string]string) er
 	case c.endCall <- EndCall{
 		Status:  CallHangup,
 		Term:    stats.Success("rpc"),
+		Reason:  livekit.DisconnectReason_CLIENT_INITIATED,
 		Headers: headers,
 	}:
 	}
@@ -1855,7 +1864,18 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	// BYE and blocks until the remote side responds to it, or until the BYE
 	// transaction times out if the remote side is unreachable.
 	endedAt := time.Now()
-	c.cc.CloseWithStatus(ctx, result, end.Headers)
+	if end.Reason != livekit.DisconnectReason_UNKNOWN_REASON {
+		c.state.DeferUpdate(func(info *livekit.SIPCallInfo) {
+			info.DisconnectReason = end.Reason
+		})
+	}
+	if c.cc.established() && !c.state.AllowBye(ctx) {
+		// The dialog continues on another user agent: end this side only.
+		log.Infow("ending the call without BYE")
+		c.cc.Drop()
+	} else {
+		c.cc.CloseWithStatus(ctx, result, end.Headers)
+	}
 	// Emitted after CloseWithStatus so the status includes the final response it may send.
 	c.state.EmitSignalingEvent(callEndedEvent(endedAt, end.Term, c.cc.lastStatusCode()))
 	c.closeMedia()
@@ -2028,6 +2048,8 @@ func (c *inboundCall) createLiveKitParticipant(ctx context.Context, rconf RoomCo
 		partConf.Attributes = make(map[string]string)
 	}
 	rconf.OnRoomAudio = c.state.roomAudioSent
+	rconf.TimestampSkip = &c.tsSkip
+	rconf.OnThreadID = c.state.SetRoomThreadID
 	for k, v := range c.extraAttrs {
 		partConf.Attributes[k] = v
 	}
@@ -2603,11 +2625,11 @@ func (c *sipInbound) RejectAsKeepAlive(status sip.StatusCode, reason string) {
 // and log at Error.
 func (c *sipInbound) RejectReinvite(log logger.Logger, msg string, err error) {
 	if e := (SDPError{}); !errors.As(err, &e) {
-		log.Errorw(msg, err)
+		log.Errorw(msg, redactErr(err))
 		c.RejectAsKeepAlive(sip.StatusInternalServerError, "Internal Server Error")
 		return
 	}
-	log.Warnw(msg, err)
+	log.Warnw(msg, redactErr(err))
 	reason := "Invalid SDP"
 	switch {
 	case errors.Is(err, sdp.ErrNoCommonMedia):

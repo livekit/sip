@@ -17,12 +17,15 @@ package sip
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/media-sdk/dtmf"
@@ -50,6 +53,25 @@ func TestSDPBodyFromRequest(t *testing.T) {
 	req := sip.NewRequest(sip.INVITE, sip.Uri{User: "+15550111", Host: "sip.example.com"})
 	req.SetBody([]byte("offer"))
 	require.Equal(t, "offer", string(sdpBodyFromRequest(req)))
+}
+
+// The parser quotes a malformed a=crypto value in its error. The log of a
+// rejected re-INVITE must not have the key.
+func TestRejectReinviteRedactsKey(t *testing.T) {
+	const key = "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"
+	parseErr := fmt.Errorf("cannot parse crypto key %q: invalid lifetime", "inline:"+key+"|2^x")
+	for name, err := range map[string]error{
+		"sdp error":   SDPError{Err: parseErr},
+		"other error": parseErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged strings.Builder
+			log := logger.LogRLogger(funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{}))
+			(&sipInbound{}).RejectReinvite(log, "failed to update call SDP", err)
+			require.Contains(t, logged.String(), "inline:REDACTED")
+			require.NotContains(t, logged.String(), key)
+		})
+	}
 }
 
 func TestProviderLabel(t *testing.T) {
@@ -301,6 +323,7 @@ func TestInboundLateOfferDisabled(t *testing.T) {
 }
 
 func TestInboundLateOffer(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	// Enable late offer at the project level.
 	st.Manager.SetHandler(&TestHandler{FeatureFlags: map[string]string{lateOfferFeatureFlag: "true"}})
@@ -923,6 +946,9 @@ func TestInboundCallStatusCode(t *testing.T) {
 	}
 
 	t.Run("HangupDuringAccept", func(t *testing.T) {
+		// The BYE must land inside the bridge delay: restore it. Not parallel, so nothing else reads it meanwhile.
+		defer func(d time.Duration) { audioBridgeMaxDelay = d }(audioBridgeMaxDelay)
+		audioBridgeMaxDelay = time.Second
 		initTest(t, nil)
 
 		// CreateInboundCall returns once the 200 OK is in, which leaves the call
@@ -1210,6 +1236,7 @@ func TestInboundCallController(t *testing.T) {
 
 // A PIN call takes its project from the dispatch that accepts the PIN.
 func TestInboundCallControllerPINProjectID(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	st.Handler.(*TestHandler).DispatchCallFunc = func(_ context.Context, info *CallInfo) CallDispatch {
 		if info.Pin == "" {

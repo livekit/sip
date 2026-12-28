@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/ory/dockertest/v3"
+
+	"github.com/livekit/sip/test/lktest"
 )
 
 var Docker *dockertest.Pool
@@ -34,11 +36,11 @@ func TestMain(m *testing.M) {
 	Docker = pool
 	requireNoLeftoverSIPTestDocker()
 
-	code := m.Run()
+	code := runWithPlatform(m)
 	os.Exit(code)
 }
 
-func waitTCPPort(t testing.TB, addr string) {
+func waitTCPPort(t lktest.TB, addr string) {
 	if err := Docker.Retry(func() error {
 		conn, err := net.Dial("tcp", addr)
 		if err != nil {

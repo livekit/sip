@@ -15,9 +15,12 @@
 package sip
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"sync/atomic"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/sipgo/sip"
@@ -96,6 +99,34 @@ var dialogVersion atomic.Uint64
 // the same CallState. The Dialog is a copy the handler may keep.
 type DialogHandler interface {
 	HandleDialog(d *Dialog)
+}
+
+// ByeHandler is an optional extension of StateHandler. A call asks it before
+// it sends the BYE that ends an established dialog. If AllowBye returns
+// false, the call ends on this side only: it releases its media and its
+// room, and sends nothing to the remote side.
+//
+// A user agent needs this when the dialog moved to another user agent, for
+// example with a re-INVITE that carried a new Contact: its BYE would end a
+// session that continues elsewhere.
+//
+// info is a copy of the call's state, with the disconnect reason. The end
+// of the call waits for AllowBye.
+type ByeHandler interface {
+	AllowBye(ctx context.Context, info *livekit.SIPCallInfo) bool
+}
+
+// AllowBye asks the handler whether the call may send its BYE. Without a
+// handler that decides, it may.
+func (s *CallState) AllowBye(ctx context.Context) bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	h, ok := s.handler.(ByeHandler)
+	info := proto.CloneOf(s.callInfo)
+	s.mu.Unlock()
+	return !ok || h.AllowBye(ctx, info)
 }
 
 // EmitDialog sends the dialog to the handler, if it takes dialogs. A nil
@@ -191,6 +222,14 @@ func (c *sipInbound) Dialog() *Dialog {
 	return d
 }
 
+// established reports if this side accepted the INVITE and the dialog has
+// not ended. drop clears both fields when the dialog ends.
+func (c *sipInbound) established() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.invite != nil && c.inviteOk != nil
+}
+
 // acceptedReinvite records the CSeq, the SDP and the Contact of a re-INVITE
 // this side accepted from the remote side. A re-INVITE that is not newer
 // than the last one recorded changes nothing: its SDP and its Contact are
@@ -269,6 +308,14 @@ func (c *sipOutbound) Dialog() *Dialog {
 		d.RemoteTarget = c.uri.String()
 	}
 	return d
+}
+
+// established reports if the remote side accepted the INVITE and the dialog
+// has not ended. drop clears both fields when the dialog ends.
+func (c *sipOutbound) established() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.invite != nil && c.inviteOk != nil
 }
 
 // acceptedReinvite records the SDPs and the Contact of a re-INVITE this side

@@ -17,6 +17,7 @@ package sip
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strings"
@@ -561,6 +562,7 @@ var (
 )
 
 func TestMediaPipelinePermutations(t *testing.T) {
+	t.Parallel()
 	for _, spec := range pipelineTestCodecs {
 		t.Run(spec.SDPName(), func(t *testing.T) {
 			pt := testAudioPT(spec)
@@ -656,6 +658,7 @@ func TestMediaPipelineConcurrentSSRCPump(t *testing.T) {
 }
 
 func TestMediaPipelineReuseUDPConn(t *testing.T) {
+	t.Parallel()
 	const rate = 48000
 	d := pipelineTestDTMF[1] // event-only
 
@@ -713,6 +716,7 @@ func dropPackets(t *testing.T, dropType string, packets []*rtp.Packet) []*rtp.Pa
 }
 
 func TestMediaPipelineDTMF(t *testing.T) {
+	t.Parallel()
 	// Multi-digit test, including correct handling of lost packets
 	digitCases := []string{"1", "12", "123"}
 	lossCases := []string{"none", "first", "last", "middle"}
@@ -804,7 +808,80 @@ func TestJitterStatsAccumulateAcrossBuffers(t *testing.T) {
 	require.Equal(t, uint64(7), duplicate.Load())
 }
 
+// seqReadStream returns one packet for each sequence number, then io.EOF.
+// Every byte of a payload is the low byte of its sequence number.
+type seqReadStream struct {
+	seqs []uint16
+}
+
+func (r *seqReadStream) ReadRTP(h *rtp.Header, payload []byte) (int, error) {
+	if len(r.seqs) == 0 {
+		return 0, io.EOF
+	}
+	seq := r.seqs[0]
+	r.seqs = r.seqs[1:]
+	*h = rtp.Header{Version: 2, SSRC: 1, SequenceNumber: seq, Timestamp: uint32(seq) * 160}
+	const size = 160
+	for i := range payload[:size] {
+		payload[i] = byte(seq)
+	}
+	return size, nil
+}
+
+// The read loop reads every packet into one buffer. A packet that the jitter
+// buffer holds must keep its own payload when the loop reads the next packet.
+func TestRTPReadLoopJitterKeepsPayload(t *testing.T) {
+	cases := []struct {
+		name string
+		recv []uint16
+		exp  []uint16
+	}{
+		{name: "in order", recv: []uint16{1, 2, 3, 4}, exp: []uint16{1, 2, 3, 4}},
+		{name: "reorder", recv: []uint16{1, 3, 2, 4}, exp: []uint16{1, 2, 3, 4}},
+		// Packet 2 never arrives. The buffer holds 3, 4 and 5 until its timer fires.
+		{name: "loss", recv: []uint16{1, 3, 4, 5}, exp: []uint16{1, 3, 4, 5}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var (
+				mu      sync.Mutex
+				seqs    []uint16
+				payload []byte
+			)
+			hnd := msrtp.HandleJitter(msrtp.NewNopCloser(msrtp.HandlerFunc(func(h *rtp.Header, p []byte) error {
+				mu.Lock()
+				defer mu.Unlock()
+				seqs = append(seqs, h.SequenceNumber)
+				payload = append(payload, p[0])
+				return nil
+			})))
+			defer hnd.Close()
+
+			p := &mediaPortPipeline{conf: &MediaPortPipelineConfig{
+				opts:  &MediaOptions{EnableJitterBuffer: true},
+				stats: &PortStats{},
+			}}
+			p.muxToRoom.Store(&hnd)
+			p.rtpReadLoop(logger.NewTestLogger(t), &seqReadStream{seqs: slices.Clone(c.recv)})
+
+			require.Eventually(t, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(seqs) == len(c.exp)
+			}, time.Second, 5*time.Millisecond)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, c.exp, seqs)
+			for i, seq := range seqs {
+				require.Equal(t, byte(seq), payload[i], "packet %d has the payload of another packet", seq)
+			}
+		})
+	}
+}
+
 func TestDTMFOutWriterDropsAudio(t *testing.T) {
+	t.Parallel()
 	const rate = 8000
 	port := &pcmCollector{sampleRate: rate}
 	audioSwitch := msdk.NewWriteCloserSwitch[msdk.PCM16Sample](rate)
@@ -833,6 +910,7 @@ func TestDTMFOutWriterDropsAudio(t *testing.T) {
 }
 
 func TestDTMFOutWriterUppercase(t *testing.T) {
+	t.Parallel()
 	const rate, eventsPT = 8000, 101
 	var buf msrtp.Buffer
 	sw := msrtp.NewSeqWriter(&buf, rate)

@@ -15,6 +15,7 @@
 package sip
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -181,11 +182,12 @@ func (p *mediaPortPipeline) setupInput(mc *sdp.MediaConfig, audioToRoom msdk.PCM
 		return err
 	}
 
-	// SilenceFiller injects silence after decoding, but it needs access to RTP headers
-	// And these are only available before decoding, hence it wraps both audioHandler & sink
-	audioHandler = newSilenceFiller(audioHandler, sink, codecInfo.RTPClockRate, codecInfo.SampleRate, p.conf.log)
+	if p.conf.opts.TimestampSkip != nil {
+		// Record clock audio skew, in order to later preserve the emission behavior
+		audioHandler = newTimestampSkipper(audioHandler, codecInfo.RTPClockRate, p.conf.opts.TimestampSkip, &p.conf.stats.TimestampSkip)
+	}
 
-	audioHandler = NewSerializedRTPHandler(audioHandler) // SilenceFiller/Codecs are not thread-safe
+	audioHandler = NewSerializedRTPHandler(audioHandler) // TimestampSkipper/Codecs are not thread-safe
 
 	mux := rtp.NewMux(nil)
 	mux.SetDefault(newRTPStatsHandler(p.conf.mon, "", nil))
@@ -397,7 +399,13 @@ func (p *mediaPortPipeline) rtpReadLoop(log logger.Logger, r rtp.ReadStream) {
 			p.conf.stats.IgnoredPackets.Add(1)
 			continue
 		}
-		err = hnd.HandleRTP(&h, buf[:n])
+		payload := buf[:n]
+		if p.conf.opts.EnableJitterBuffer {
+			// The jitter buffer can hold the packet after HandleRTP returns,
+			// and the next read overwrites buf. Give the packet its own copy.
+			payload = bytes.Clone(payload)
+		}
+		err = hnd.HandleRTP(&h, payload)
 		if err != nil {
 			log := log.WithValues(
 				"payloadSize", n,
