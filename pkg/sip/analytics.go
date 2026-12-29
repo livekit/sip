@@ -129,17 +129,14 @@ type CallState struct {
 	roomThreadID string
 }
 
-func (s *CallState) Info() *livekit.SIPCallInfo {
-	if s == nil {
-		return nil
-	}
-	return s.callInfo
-}
-
+// CloneInfo returns a copy of the call info, taken under the lock so it
+// cannot race with the updates.
 func (s *CallState) CloneInfo() *livekit.SIPCallInfo {
 	if s == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return proto.CloneOf(s.callInfo)
 }
 
