@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	esip "github.com/emiago/sipgo/sip"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/protocol/livekit"
@@ -261,6 +262,21 @@ func refreshedTarget(req *sip.Request) string {
 		return h.Address.String()
 	}
 	return ""
+}
+
+// useRefreshedTarget makes target, the Contact of the last accepted re-INVITE,
+// the Request-URI of a request in the dialog (RFC 3261 section 12.2.1.1). It
+// does not change where the request is sent: that is the first route of the
+// route set, or without one the next hop of the call setup.
+func useRefreshedTarget(req *sip.Request, target string) {
+	if target == "" {
+		return
+	}
+	var u sip.Uri
+	if err := esip.ParseUri(target, &u); err != nil || u.Host == "" {
+		return
+	}
+	req.Recipient = u
 }
 
 // Dialog returns the dialog of an outbound call, nil before it was answered.
