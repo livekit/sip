@@ -80,6 +80,7 @@ type outboundCall struct {
 	stopped   core.Fuse
 	closing   core.Fuse
 	stats     Stats
+	tsSkip    TimestampSkip
 	sigTs     SignalingTimestamps
 	jitterBuf bool
 	projectID string
@@ -151,7 +152,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 	call.cc.preferSRV = featureFlagEnabled(sipConf.featureFlags, outboundPreferSRVFeatureFlag)
 
 	call.mon = cm.mon.NewCall(stats.Outbound, sipConf.from.Address.Host, sipConf.to.Address.Host)
-	call.mon.SetProvider(providerLabel(state.Info().GetProviderInfo()))
+	call.mon.SetProvider(providerLabel(state.CloneInfo().GetProviderInfo()))
 	var err error
 
 	call.media, err = NewMediaPort(log, call.mon, &MediaOptions{
@@ -170,6 +171,7 @@ func (cm *callManager) newCall(ctx context.Context, tid traceid.ID, conf *config
 		Codecs:               sipConf.mediaConfig.Codecs,
 		Encryption:           sipConf.mediaConfig.Encryption,
 		DropAudioDuringDTMF:  sipConf.mediaConfig.DropAudioDuringDTMF,
+		TimestampSkip:        &call.tsSkip,
 	}, RoomSampleRate)
 	if err != nil {
 		call.close(ctx, EndCall{
@@ -471,7 +473,7 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 		// Call the handler asynchronously to avoid blocking
 		if c.cm.handler != nil {
 			state := c.state
-			callID := state.Info().CallId
+			callID := state.CloneInfo().CallId
 			go func(tid traceid.ID) {
 				ctx := context.WithoutCancel(ctx)
 				ctx, span := Tracer.Start(ctx, "sip.outbound.OnSessionEnd")
@@ -534,6 +536,8 @@ func (c *outboundCall) connectToRoom(ctx context.Context, lkNew RoomConfig, getR
 	attrs[livekit.AttrSIPCallStatus] = CallDialing.Attribute()
 	lkNew.Participant.Attributes = attrs
 	lkNew.OnRoomAudio = c.state.roomAudioSent
+	lkNew.TimestampSkip = &c.tsSkip
+	lkNew.OnThreadID = c.state.SetRoomThreadID
 	r := getRoom(c.log(), &c.stats.Room)
 	if err := r.Connect(ctx, c.cm.conf, c.cm.withPreferredRegion(lkNew)); err != nil {
 		_ = r.Close()
@@ -672,6 +676,17 @@ type sipRespFunc func(code sip.StatusCode, hdrs Headers)
 // ErrSIPRequestTimeout), "hangup" (ctx ended otherwise) or "shutdown" (stop).
 func sipResponse(ctx context.Context, tx sip.ClientTransaction, stop <-chan struct{}, onResponse sipRespFunc) (_ *sip.Response, cancelled string, _ error) {
 	cnt := 0
+	// final reports res if it is final, and counts it otherwise.
+	final := func(res *sip.Response) bool {
+		if onResponse != nil {
+			onResponse(res.StatusCode, res.Headers())
+		}
+		if res.StatusCode/100 == 1 {
+			cnt++
+			return false
+		}
+		return true
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -687,20 +702,29 @@ func sipResponse(ctx context.Context, tx sip.ClientTransaction, stop <-chan stru
 			_ = tx.Cancel()
 			return nil, "shutdown", psrpc.NewErrorf(psrpc.Canceled, "service shutting down")
 		case <-tx.Done():
-			return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
+			// A transaction can end right after it passes up its final response (Timer D
+			// is zero over TCP/TLS, and not yet set if the response beats Init), so both
+			// cases can be ready and select may pick this one. Read what was passed up first.
+			for {
+				select {
+				case res := <-tx.Responses():
+					if res == nil {
+						return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
+					}
+					if final(res) {
+						return res, "", nil
+					}
+				default:
+					return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
+				}
+			}
 		case res := <-tx.Responses():
 			if res == nil {
 				return nil, "", psrpc.NewError(psrpc.Canceled, transactionTimeoutError{responses: cnt})
 			}
-			status := res.StatusCode
-			if onResponse != nil {
-				onResponse(res.StatusCode, res.Headers())
-			}
-			if status/100 != 1 { // != 1xx
+			if final(res) {
 				return res, "", nil
 			}
-			// continue
-			cnt++
 		}
 	}
 }
@@ -797,7 +821,7 @@ func (c *outboundCall) setStatusWith(v CallStatus, extra map[string]string) {
 }
 
 func (c *outboundCall) setExtraAttrs(hdrToAttr map[string]string, opts livekit.SIPHeaderOptions, cc Signaling, hdrs Headers) {
-	extra := HeadersToAttrs(nil, hdrToAttr, opts, cc, hdrs)
+	extra := headersToAttrs(c.log(), nil, hdrToAttr, opts, cc, hdrs)
 	if c.lkRoom != nil && len(extra) != 0 {
 		room := c.lkRoom.Room()
 		if room != nil {
@@ -1484,6 +1508,7 @@ func (c *sipOutbound) sendBye(ctx context.Context, headers map[string]string) {
 	ctx, span := Tracer.Start(ctx, "sip.outbound.sendBye")
 	defer span.End()
 	r := sip.NewByeRequest(c.invite, c.inviteOk, nil)
+	useRefreshedTarget(r, c.remoteTarget)
 	r.AppendHeader(sip.NewHeader("User-Agent", "LiveKit"))
 	if c.getHeaders != nil {
 		for k, v := range c.getHeaders(nil) {
@@ -1564,6 +1589,7 @@ func (c *sipOutbound) transferCall(ctx context.Context, transferTo string, heade
 	}
 
 	req := NewReferRequest(c.invite, c.inviteOk, c.contact, transferTo, headers)
+	useRefreshedTarget(req, c.remoteTarget)
 	c.setCSeq(req)
 	cseq := req.CSeq()
 

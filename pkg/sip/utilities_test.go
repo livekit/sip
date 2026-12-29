@@ -230,6 +230,21 @@ type testRoom struct {
 	inboundAudio *audioCapture
 	// inboundDTMFOpts is the opts the call passed to GetInboundDTMFWriter.
 	inboundDTMFOpts func() []lksdk.DataPublishOption
+	// onThreadID is the RoomConfig.OnThreadID the call passed to Connect.
+	onThreadID func(threadID string)
+}
+
+// reportThreadID calls the RoomConfig.OnThreadID of the call, as the room does
+// for a thread ID attribute. It reports whether the call set one.
+func (r *testRoom) reportThreadID(id string) bool {
+	r.mu.Lock()
+	fn := r.onThreadID
+	r.mu.Unlock()
+	if fn == nil {
+		return false
+	}
+	fn(id)
+	return true
 }
 
 var _ RoomInterface = (*testRoom)(nil)
@@ -315,6 +330,9 @@ func newTestRoomWithConfig(log logger.Logger, st *RoomStats, cfg *testRoomConfig
 
 // Connect overrides Room.Connect to skip actual LiveKit connection
 func (r *testRoom) Connect(_ context.Context, conf *config.Config, rconf RoomConfig) error {
+	r.mu.Lock()
+	r.onThreadID = rconf.OnThreadID
+	r.mu.Unlock()
 	// Update participant info from config
 	partConf := rconf.Participant
 	r.room.p.Store(&ParticipantInfo{
@@ -1079,7 +1097,7 @@ func NewTestSIP(t testing.TB, cfg TestSIPConfig) *testSIPHarness {
 			ListenIP:          localIP.String(),
 			LocalNet:          localIP.String() + "/24",
 			RTPPort:           rtcconfig.PortRange{Start: 20000, End: 30000},
-			MaxCpuUtilization: 0.99, // Higher threshold for tests to avoid false positives
+			MaxCpuUtilization: 1, // healthy before the first CPU sample, a second in
 			WsUrl:             "ws://localhost:7880",
 			ApiKey:            "test-api-key",
 			ApiSecret:         "test-api-secret-extend-to-32-bytes-minimum",
@@ -1094,15 +1112,6 @@ func NewTestSIP(t testing.TB, cfg TestSIPConfig) *testSIPHarness {
 		// Start the monitor so it reports healthy status
 		if err := cfg.Monitor.Start(cfg.Config); err != nil {
 			t.Fatalf("failed to start monitor: %v", err)
-		}
-		// Wait for CPU stats to initialize and health check to pass
-		// The monitor samples CPU asynchronously, so we need to wait for the first sample
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if cfg.Monitor.Health() == stats.HealthOK {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
 		}
 		t.Cleanup(func() {
 			cfg.Monitor.Stop()

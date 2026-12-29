@@ -144,6 +144,12 @@ type Config struct {
 	// AddRecordRoute forces SIP to add Record-Route headers to the responses.
 	AddRecordRoute bool `yaml:"add_record_route"`
 
+	// AllowPrivateDestinations permits SIP requests to be made to private,
+	// loopback and other non-public addresses.
+	//
+	// Defaults to false.
+	AllowPrivateDestinations bool `yaml:"allow_private_destinations"`
+
 	// AudioDTMF forces SIP to generate audio DTMF tones in addition to digital.
 	AudioDTMF              bool    `yaml:"audio_dtmf"`
 	EnableJitterBuffer     bool    `yaml:"enable_jitter_buffer"`

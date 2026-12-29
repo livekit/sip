@@ -114,6 +114,7 @@ var testCases = []testCase{
 }
 
 func TestDrainPort(t *testing.T) {
+	t.Parallel()
 	interval := time.Millisecond
 	fuzz := 2500 * time.Microsecond
 	maxLate := 25 * time.Millisecond

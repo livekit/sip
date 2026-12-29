@@ -36,6 +36,25 @@ import (
 	"github.com/livekit/sipgo/sip"
 )
 
+// An offer is found when its Content-Type has another case or a parameter.
+func TestSDPBodyFromRequest(t *testing.T) {
+	for value, want := range map[string]string{
+		"application/sdp":                "offer",
+		"application/SDP":                "offer",
+		"application/sdp; charset=utf-8": "offer",
+		"text/plain":                     "",
+	} {
+		req := sip.NewRequest(sip.INVITE, sip.Uri{User: "+15550111", Host: "sip.example.com"})
+		req.AppendHeader(sip.NewHeader("Content-Type", value))
+		req.SetBody([]byte("offer"))
+		require.Equal(t, want, string(sdpBodyFromRequest(req)), value)
+	}
+	// Without a Content-Type, the body counts as the offer.
+	req := sip.NewRequest(sip.INVITE, sip.Uri{User: "+15550111", Host: "sip.example.com"})
+	req.SetBody([]byte("offer"))
+	require.Equal(t, "offer", string(sdpBodyFromRequest(req)))
+}
+
 // The parser quotes a malformed a=crypto value in its error. The log of a
 // rejected re-INVITE must not have the key.
 func TestRejectReinviteRedactsKey(t *testing.T) {
@@ -304,6 +323,7 @@ func TestInboundLateOfferDisabled(t *testing.T) {
 }
 
 func TestInboundLateOffer(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	// Enable late offer at the project level.
 	st.Manager.SetHandler(&TestHandler{FeatureFlags: map[string]string{lateOfferFeatureFlag: "true"}})
@@ -926,6 +946,9 @@ func TestInboundCallStatusCode(t *testing.T) {
 	}
 
 	t.Run("HangupDuringAccept", func(t *testing.T) {
+		// The BYE must land inside the bridge delay: restore it. Not parallel, so nothing else reads it meanwhile.
+		defer func(d time.Duration) { audioBridgeMaxDelay = d }(audioBridgeMaxDelay)
+		audioBridgeMaxDelay = time.Second
 		initTest(t, nil)
 
 		// CreateInboundCall returns once the 200 OK is in, which leaves the call
@@ -1213,6 +1236,7 @@ func TestInboundCallController(t *testing.T) {
 
 // A PIN call takes its project from the dispatch that accepts the PIN.
 func TestInboundCallControllerPINProjectID(t *testing.T) {
+	t.Parallel()
 	st := NewServiceTest(t, nil)
 	st.Handler.(*TestHandler).DispatchCallFunc = func(_ context.Context, info *CallInfo) CallDispatch {
 		if info.Pin == "" {

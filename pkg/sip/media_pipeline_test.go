@@ -562,6 +562,7 @@ var (
 )
 
 func TestMediaPipelinePermutations(t *testing.T) {
+	t.Parallel()
 	for _, spec := range pipelineTestCodecs {
 		t.Run(spec.SDPName(), func(t *testing.T) {
 			pt := testAudioPT(spec)
@@ -657,6 +658,7 @@ func TestMediaPipelineConcurrentSSRCPump(t *testing.T) {
 }
 
 func TestMediaPipelineReuseUDPConn(t *testing.T) {
+	t.Parallel()
 	const rate = 48000
 	d := pipelineTestDTMF[1] // event-only
 
@@ -714,6 +716,7 @@ func dropPackets(t *testing.T, dropType string, packets []*rtp.Packet) []*rtp.Pa
 }
 
 func TestMediaPipelineDTMF(t *testing.T) {
+	t.Parallel()
 	// Multi-digit test, including correct handling of lost packets
 	digitCases := []string{"1", "12", "123"}
 	lossCases := []string{"none", "first", "last", "middle"}
@@ -878,6 +881,7 @@ func TestRTPReadLoopJitterKeepsPayload(t *testing.T) {
 }
 
 func TestDTMFOutWriterDropsAudio(t *testing.T) {
+	t.Parallel()
 	const rate = 8000
 	port := &pcmCollector{sampleRate: rate}
 	audioSwitch := msdk.NewWriteCloserSwitch[msdk.PCM16Sample](rate)
@@ -906,6 +910,7 @@ func TestDTMFOutWriterDropsAudio(t *testing.T) {
 }
 
 func TestDTMFOutWriterUppercase(t *testing.T) {
+	t.Parallel()
 	const rate, eventsPT = 8000, 101
 	var buf msrtp.Buffer
 	sw := msrtp.NewSeqWriter(&buf, rate)

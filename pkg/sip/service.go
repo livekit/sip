@@ -561,7 +561,7 @@ func (cm *callManager) rejectTransfer(dir stats.CallDir, err error) error {
 
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) validateCallProvider(state *CallState, transferTo string) error {
-	info := state.Info()
+	info := state.CloneInfo()
 	if state == nil || info == nil || info.ProviderInfo == nil {
 		return nil // No provider info to validate
 	}

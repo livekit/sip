@@ -308,6 +308,7 @@ func TestHandleReferNotify(t *testing.T) {
 }
 
 func TestWaitReferResult(t *testing.T) {
+	t.Parallel()
 	log := logger.GetLogger()
 
 	closedChan := func() chan struct{} {
