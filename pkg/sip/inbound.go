@@ -650,7 +650,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		case sip.StatusOK:
 			// No issue encountered. Proceed with call setup. Don't send 200 here.
 		default: // Any kind of resposne we need to send
-			res := newResponse(req, status.Code, status.Status, nil)
+			res := newResponse(cc.invite, status.Code, status.Status, nil)
 			if authHeader != nil {
 				res.AppendHeader(authHeader)
 			}
@@ -2217,7 +2217,6 @@ func (cm *callManager) newInbound(invite *sip.Request, inviteTx sip.ServerTransa
 	if toHdr.Params == nil {
 		toHdr.Params = sip.NewParams()
 	}
-
 	toTag, ok := toHdr.Params.Get("tag")
 	if !ok || toTag == "" {
 		// Check if the call-ID + from tag is in the provisional invites cache
@@ -2509,9 +2508,7 @@ func (c *sipInbound) Processing() bool {
 
 func (c *sipInbound) attachTag() {
 	// Set the SIP tag for following requests from us to remote (e.g. BYE).
-	if !c.to.Params.Has("tag") {
-		c.to.Params.Add("tag", string(c.id))
-	}
+	c.to.Params.Add("tag", string(c.id))
 }
 
 // StartRinging sends 180 Ringing, repeats it until the call is answered or

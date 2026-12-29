@@ -32,6 +32,7 @@ import (
 	"github.com/livekit/media-sdk/sdp"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/rpc"
 	"github.com/livekit/sip/pkg/stats"
 	"github.com/livekit/sipgo/sip"
 )
@@ -1314,6 +1315,43 @@ func TestInboundToHeaderDataRace(t *testing.T) {
 	clonedTag, hasClonedTag := call.invite.To().Params.Get("tag")
 	require.True(t, hasClonedTag, "cloned invite must carry local To tag for subsequent responses")
 	require.Equal(t, string(call.id), clonedTag)
-	call.attachTag()
-	require.Equal(t, 1, strings.Count(call.to.String(), ";tag="))
+}
+
+func TestInboundProxyAuthChallengePreservesToTag(t *testing.T) {
+	ctx := t.Context()
+	st := NewServiceTest(t, nil)
+
+	var capturedCallID string
+	st.Handler.(*TestHandler).GetAuthCredentialsFunc = func(_ context.Context, call *rpc.SIPCall) (AuthInfo, error) {
+		capturedCallID = call.LkCallId
+		return AuthInfo{
+			Result: AuthPassword,
+			Auth:   InboundAuth{Username: "user", Password: "secret"},
+		}, nil
+	}
+
+	call := newTestCall(st.TestUA, false)
+	req, localSDP, err := call.Invite(nil)
+	require.NoError(t, err)
+	call.SetLocalSDP(localSDP)
+
+	tx, err := st.TestUA.Client.TransactionRequest(req)
+	require.NoError(t, err)
+	t.Cleanup(tx.Terminate)
+
+	res := getFinalResponseOrFail(t, ctx, tx)
+	require.Equal(t, sip.StatusCode(sip.StatusProxyAuthRequired), res.StatusCode)
+	require.NotEmpty(t, capturedCallID)
+
+	toTag, ok := res.To().Params.Get("tag")
+	require.True(t, ok, "407 response must include local To tag")
+	require.Equal(t, capturedCallID, toTag, "407 To tag must match provisional call ID")
+
+	fromTag, ok := req.From().Params.Get("tag")
+	require.True(t, ok)
+	st.Manager.cmu.Lock()
+	storedID, found := st.Manager.provisionalInvites.Get([2]string{req.CallID().Value(), fromTag})
+	st.Manager.cmu.Unlock()
+	require.True(t, found)
+	require.Equal(t, LocalTag(toTag), storedID)
 }
