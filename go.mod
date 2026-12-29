@@ -8,12 +8,12 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/icholy/digest v1.2.1
 	github.com/livekit/mageutil v0.0.0-20250511045019-0f1ff63f7731
-	github.com/livekit/media-sdk v0.1.3-0.20261223233319-c32cb6c4230d
+	github.com/livekit/media-sdk v0.1.3-0.20261224055803-f4ff9a46ad40
 	github.com/livekit/mediatransportutil v0.0.0-20261116220501-6af81419a977
 	github.com/livekit/protocol v1.56.1-0.20261218160104-e18abd1bee76
 	github.com/livekit/psrpc v0.8.2
 	github.com/livekit/server-sdk-go/v2 v2.20.2-0.20261207180510-6c5eab210086
-	github.com/livekit/sipgo v0.13.2-0.20261222201212-f71ac188e1ab
+	github.com/livekit/sipgo v0.13.2-0.20261224005827-3a08ec67dfe6
 	github.com/mjibson/go-dsp v0.0.0-20180508042940-11479a337f12
 	github.com/ory/dockertest/v3 v3.12.0
 	github.com/pion/rtp v1.10.6

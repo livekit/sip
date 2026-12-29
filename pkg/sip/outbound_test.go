@@ -455,7 +455,7 @@ func TestOutboundMaxCallDuration(t *testing.T) {
 
 			clientCfg := TestSIPConfig{Handler: &TestHandler{
 				OnSessionEndFunc: func(_ context.Context, _ *CallIdentifier, state *CallState, reason string) {
-					ended <- sessionEnd{reason: reason, info: state.Info()}
+					ended <- sessionEnd{reason: reason, info: state.CloneInfo()}
 				},
 			}}
 
