@@ -1246,7 +1246,7 @@ authLoop:
 			authHeaderName = "Proxy-Authenticate"
 			authHeaderRespName = "Proxy-Authorization"
 		}
-		c.log.Infow("auth requested", "status", resp.StatusCode, "body", string(resp.Body()))
+		c.log.Infow("auth requested", "status", resp.StatusCode)
 		// auth required
 		if user == "" || pass == "" {
 			return nil, authError(ErrAuthMissingCreds, resp)

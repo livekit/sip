@@ -1124,7 +1124,6 @@ func (c *inboundCall) handleInvite(ctx context.Context, req *sip.Request, trunkI
 
 	rejectMedia := func(err error) error {
 		sipReason, reasonPhrase := sip.StatusInternalServerError, ""
-		log := log.WithValues("sdp", redactSDP(sdpOffer))
 		status, term := callDropped, stats.ServerError("media-failed")
 		if errors.Is(err, sdp.ErrNoCommonMedia) {
 			status, term = callMediaFailed, stats.ClientError("no-common-codec")
