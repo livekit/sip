@@ -490,10 +490,10 @@ func (cm *callManager) getOrCreatePendingTransfer(callID string, transferTo stri
 
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) processParticipantTransfer(ctx context.Context, callID string, transferTo string, headers map[string]string, dialtone livekit.SIPDialtone) transferOutcome {
-	// Look for call both in client (outbound) and server (inbound)
-	cm.cmu.RLock()
-	out := cm.activeCalls[LocalTag(callID)]
-	cm.cmu.RUnlock()
+	out, in, ended := cm.lookupTransferCall(LocalTag(callID))
+	if ended {
+		return transferOutcome{Err: psrpc.NewError(psrpc.Aborted, errTransferCallEnded)}
+	}
 
 	if out != nil {
 		cm.mon.TransferStarted(stats.Outbound)
@@ -505,10 +505,6 @@ func (cm *callManager) processParticipantTransfer(ctx context.Context, callID st
 		cm.mon.TransferSucceeded(stats.Outbound)
 		return transferOutcome{TransferID: transferID}
 	}
-
-	cm.cmu.RLock()
-	in := cm.byLocalTag[LocalTag(callID)]
-	cm.cmu.RUnlock()
 
 	if in != nil {
 		cm.mon.TransferStarted(stats.Inbound)
@@ -528,18 +524,14 @@ func (cm *callManager) processParticipantTransfer(ctx context.Context, callID st
 
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) checkInternalProviderRequest(ctx context.Context, callID, transferTo string) error {
-	// Look for call both in client (outbound) and server (inbound)
-	cm.cmu.RLock()
-	out := cm.activeCalls[LocalTag(callID)]
-	cm.cmu.RUnlock()
+	out, in, ended := cm.lookupTransferCall(LocalTag(callID))
+	if ended {
+		return psrpc.NewError(psrpc.Aborted, errTransferCallEnded)
+	}
 
 	if out != nil {
 		return cm.rejectTransfer(stats.Outbound, cm.validateCallProvider(out.state, transferTo))
 	}
-
-	cm.cmu.RLock()
-	in := cm.byLocalTag[LocalTag(callID)]
-	cm.cmu.RUnlock()
 
 	if in != nil {
 		return cm.rejectTransfer(stats.Inbound, cm.validateCallProvider(in.state, transferTo))

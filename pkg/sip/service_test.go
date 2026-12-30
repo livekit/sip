@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -1899,6 +1900,57 @@ func TestService_InboundTelURI(t *testing.T) {
 			require.Equal(t, toURI.Raw(), res.To().Address.Raw())
 			require.Equal(t, fromURI.Scheme, res.From().Address.Scheme)
 			require.Equal(t, fromURI.Raw(), res.From().Address.Raw())
+		})
+	}
+}
+
+func TestTransferDuringCallRemoval(t *testing.T) {
+	for _, dir := range []stats.CallDir{stats.Inbound, stats.Outbound} {
+		t.Run(dir.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cm := newServiceForAffinity(&config.Config{}).cm()
+				cm.log = logger.GetLogger()
+				const id = "SCL_test"
+				const target = "tel:+15551234567"
+				add := func() {
+					if dir == stats.Inbound {
+						cm.byLocalTag[id] = &inboundCall{}
+					} else {
+						cm.activeCalls[id] = &outboundCall{}
+					}
+				}
+				transfer := func() error {
+					_, err := cm.TransferSIPParticipant(t.Context(), &rpc.InternalTransferSIPParticipantRequest{SipCallId: id, TransferTo: target})
+					return err
+				}
+				requireEnded := func(err error) {
+					t.Helper()
+					require.ErrorIs(t, err, psrpc.Aborted)
+					require.Equal(t, livekit.SIPTransferReason_STR_CALL_ENDED, livekit.SIPTransferErrorFrom(err).GetReason())
+				}
+				require.ErrorIs(t, transfer(), psrpc.NotFound)
+				add()
+				require.NoError(t, cm.checkInternalProviderRequest(t.Context(), id, target))
+				cm.removeCall(id, dir)
+				// The call closed after provider validation but before transfer.
+				outcome := cm.processParticipantTransfer(t.Context(), id, target, nil, 0)
+				requireEnded(transferError(outcome))
+				// A new request can reach the node before route deregistration.
+				requireEnded(transfer())
+				time.Sleep(2 * time.Second)
+				add()
+				require.NoError(t, cm.checkInternalProviderRequest(t.Context(), id, target))
+				cm.removeCall(id, dir)
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				requireEnded(transfer()) // The first timer must not erase the second close.
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Empty(t, cm.recentlyEnded)
+				err := transfer()
+				require.ErrorIs(t, err, psrpc.NotFound)
+				require.Equal(t, livekit.SIPTransferReason_STR_UNSPECIFIED, livekit.SIPTransferErrorFrom(err).GetReason())
+			})
 		})
 	}
 }

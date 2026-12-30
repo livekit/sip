@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/frostbyte73/core"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -81,6 +82,7 @@ type callManager struct {
 	cmu                sync.RWMutex
 	byLocalTag         map[LocalTag]*inboundCall
 	activeCalls        map[LocalTag]*outboundCall
+	recentlyEnded      map[LocalTag]*time.Timer
 	provisionalInvites *expirable.LRU[[2]string, LocalTag]
 	rejectedInvites    *expirable.LRU[[2]string, rejectedInviteResponse]
 
@@ -226,4 +228,43 @@ func (cm *callManager) Stop() {
 	for _, c := range calls {
 		c.Shutdown(ctx)
 	}
+}
+
+// removeCall records the end before releasing cmu so an in-flight transfer
+// cannot see a gap between the active call and its end. Keep only the ID.
+func (cm *callManager) removeCall(id LocalTag, dir stats.CallDir) {
+	cm.cmu.Lock()
+	defer cm.cmu.Unlock()
+	if dir == stats.Inbound {
+		if cm.byLocalTag[id] == nil {
+			return
+		}
+		delete(cm.byLocalTag, id)
+	} else {
+		if cm.activeCalls[id] == nil {
+			return
+		}
+		delete(cm.activeCalls, id)
+	}
+	if cm.recentlyEnded == nil {
+		cm.recentlyEnded = make(map[LocalTag]*time.Timer)
+	}
+	// Match the grace period for the Cloud SIP transfer route.
+	var timer *time.Timer
+	timer = time.AfterFunc(3*time.Second, func() {
+		cm.cmu.Lock()
+		defer cm.cmu.Unlock()
+		if cm.recentlyEnded[id] == timer {
+			delete(cm.recentlyEnded, id)
+		}
+	})
+	cm.recentlyEnded[id] = timer
+}
+
+// Read all three maps together at both provider validation and transfer time.
+func (cm *callManager) lookupTransferCall(id LocalTag) (*outboundCall, *inboundCall, bool) {
+	cm.cmu.RLock()
+	defer cm.cmu.RUnlock()
+	out, in := cm.activeCalls[id], cm.byLocalTag[id]
+	return out, in, out == nil && in == nil && cm.recentlyEnded[id] != nil
 }

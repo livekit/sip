@@ -1835,9 +1835,7 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	if callDurFn := c.callDur; callDurFn != nil {
 		callDurFn()
 	}
-	c.cm.cmu.Lock()
-	delete(c.cm.byLocalTag, c.cc.ID())
-	c.cm.cmu.Unlock()
+	c.cm.removeCall(c.cc.ID(), stats.Inbound)
 
 	c.cm.DeregisterTransferSIPParticipant(c.cc.ID())
 

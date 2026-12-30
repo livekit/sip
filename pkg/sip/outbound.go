@@ -462,9 +462,7 @@ func (c *outboundCall) close(ctx context.Context, end EndCall) bool {
 		}
 		c.lkRoomIn = nil
 
-		c.cm.cmu.Lock()
-		delete(c.cm.activeCalls, c.cc.ID())
-		c.cm.cmu.Unlock()
+		c.cm.removeCall(c.cc.ID(), stats.Outbound)
 
 		c.cm.DeregisterOutboundTransferSIPParticipant(string(c.cc.ID()))
 
