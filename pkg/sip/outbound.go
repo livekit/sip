@@ -86,6 +86,7 @@ type outboundCall struct {
 	projectID string
 
 	byeReceived atomic.Bool // EventByeReceived was emitted
+	reinviting  atomic.Bool // a re-INVITE of the remote side is being answered
 
 	mu         sync.RWMutex
 	mon        *stats.CallMonitor
@@ -613,7 +614,9 @@ func (c *outboundCall) dialSIP(ctx context.Context) error {
 	return nil
 }
 
-func (c *outboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies a re-INVITE's offer and returns the answer, or
+// nil if the call has no media yet.
+func (c *outboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mu.Lock()
@@ -621,10 +624,9 @@ func (c *outboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	return mp.GenerateAnswer(body)
 }
 
 func (c *outboundCall) connectMedia() {

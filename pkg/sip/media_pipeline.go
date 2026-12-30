@@ -46,18 +46,19 @@ type MediaPortPipelineConfig struct {
 	onPacket  func()
 }
 
+// NewMediaPortPipeline builds a pipeline per specs. Requires Start(port) call to launch goroutines.
 func NewMediaPortPipeline(
 	conf *MediaPortPipelineConfig,
 	mc *sdp.MediaConfig,
-	port *udpConn,
 	audioToRoom msdk.PCM16Writer,
 	dtmfToRoom msdk.WriteCloser[string],
 	incomingSampleRate int,
 ) (*mediaPortPipeline, error) {
 	p := &mediaPortPipeline{
 		conf: conf,
+		mc:   mc,
 	}
-	err := p.init(mc, port, audioToRoom, dtmfToRoom, incomingSampleRate)
+	err := p.init(mc, audioToRoom, dtmfToRoom, incomingSampleRate)
 	if err != nil {
 		p.Close()
 		return nil, err
@@ -65,16 +66,41 @@ func NewMediaPortPipeline(
 	return p, nil
 }
 
+// Start connects the pipeline to the port: it sends RTP to the remote address
+// of the media config, and reads RTP from the port.
+func (p *mediaPortPipeline) Start(port *udpConn) error {
+	port.SetDst(p.mc.Remote)
+	port.SetSymmetric(p.conf.opts.symmetricFor(p.mc.Remote))
+	if p.mc.Crypto != nil {
+		sess, err := srtp.NewSession(p.conf.log, port, p.mc.Crypto)
+		if err != nil {
+			return fmt.Errorf("failed to setup pipeline session: %w", err)
+		}
+		p.sess = sess
+	} else {
+		p.sess = rtp.NewSession(p.conf.log, port)
+	}
+	w, err := p.sess.OpenWriteStream()
+	if err != nil {
+		return fmt.Errorf("failed to open write stream: %w", err)
+	}
+	p.toPort.w.Store(&w)
+	p.rtpLoopWG.Go(p.rtpLoop)
+	return nil
+}
+
 // A data structure owning the implementation of everything between a udpConn and two output Switches
 // Has two directions, with both audio and optionally DTMF for each.
 // Constructed once per negotiation, possibly N times in the lifetime of udpConn/Switch anchors.
 type mediaPortPipeline struct {
 	conf *MediaPortPipelineConfig // Expected to be owned by caller, not managed
+	mc   *sdp.MediaConfig
 
 	// Owned by pipeline
 	ctx           context.Context
 	cancel        context.CancelFunc
-	sess          rtp.Session
+	sess          rtp.Session // Set by Start
+	toPort        pendingWriteStream
 	rtpLoopWG     sync.WaitGroup
 	muxToRoom     atomic.Pointer[rtp.HandlerCloser]
 	dtmfMixer     *mixer.Mixer
@@ -108,7 +134,6 @@ func (p *mediaPortPipeline) GetConnectors() (msdk.PCM16Writer, msdk.WriteCloser[
 // - onPacket
 func (p *mediaPortPipeline) init(
 	mc *sdp.MediaConfig,
-	port *udpConn,
 	audioToRoom msdk.PCM16Writer,
 	dtmfToRoom msdk.WriteCloser[string],
 	incomingSampleRate int,
@@ -130,23 +155,9 @@ func (p *mediaPortPipeline) init(
 		"srtp", crypto,
 	)
 
-	port.SetDst(mc.Remote)
-	if p.conf.opts.IgnoreLocalAddrInSDP && mc.Remote.Addr().IsPrivate() {
-		port.SetSymmetric(true) // Already initialized with opts, turn on for edge case
-	}
 	p.lastDTMFEvent.Store(math.MaxUint64)
 
-	var err error
-	if mc.Crypto != nil {
-		p.sess, err = srtp.NewSession(p.conf.log, port, mc.Crypto)
-	} else {
-		p.sess = rtp.NewSession(p.conf.log, port)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to setup pipeline session: %w", err)
-	}
-
-	err = p.setupInput(mc, audioToRoom, dtmfToRoom)
+	err := p.setupInput(mc, audioToRoom, dtmfToRoom)
 	if err != nil {
 		return fmt.Errorf("failed to setup pipeline input: %w", err)
 	}
@@ -254,11 +265,7 @@ func (p *mediaPortPipeline) handleEventRTP(h *rtp.Header, payload []byte) error 
 // Construct the Audio and optionally DTMF pipeline from LK PCM to SIP RTP
 // Returns the insulated (nopCloser) connectors, and an error.
 func (p *mediaPortPipeline) setupOutput(mc *sdp.MediaConfig, incomingSampleRate int) error {
-	p.rtpLoopWG.Go(p.rtpLoop)
-	w, err := p.sess.OpenWriteStream()
-	if err != nil {
-		return fmt.Errorf("failed to open write stream: %w", err)
-	}
+	var w rtp.WriteStream = &p.toPort
 
 	var dtmfInfo sdp.CodecInfo
 	if d := mc.Audio.DTMF; d != nil {
@@ -455,6 +462,29 @@ func (p *mediaPortPipeline) Close() error {
 		errs = append(errs, p.dtmfToPort.Close())
 	}
 	return errors.Join(errs...)
+}
+
+// pendingWriteStream lets the output chain be built before Start opens the
+// session's write stream. Like the switches, it drops writes until then: the
+// DTMF mixer starts writing silence as soon as it is built.
+type pendingWriteStream struct {
+	w atomic.Pointer[rtp.WriteStream]
+}
+
+func (s *pendingWriteStream) String() string {
+	w := s.w.Load()
+	if w == nil {
+		return "pending"
+	}
+	return (*w).String()
+}
+
+func (s *pendingWriteStream) WriteRTP(h *rtp.Header, payload []byte) (int, error) {
+	w := s.w.Load()
+	if w == nil {
+		return 0, nil
+	}
+	return (*w).WriteRTP(h, payload)
 }
 
 func NewSerializedRTPHandler(w rtp.HandlerCloser) rtp.HandlerCloser {

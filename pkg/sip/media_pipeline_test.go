@@ -304,8 +304,9 @@ func (h *pipelineHarness) configure(info msdk.CodecInfo, codec msdk.CodecType, a
 	h.dtmf = dtmfCodec(nil, dtmfPT, info.RTPClockRate, 0)
 	h.conf.opts = &MediaOptions{DTMFAudio: dtmfAudio}
 
-	pipe, err := NewMediaPortPipeline(h.conf, h.mediaConfig(), h.port, h.audioIn, h.dtmfIn, h.audioIn.SampleRate())
+	pipe, err := NewMediaPortPipeline(h.conf, h.mediaConfig(), h.audioIn, h.dtmfIn, h.audioIn.SampleRate())
 	require.NoError(h.t, err)
+	require.NoError(h.t, pipe.Start(h.port))
 	audioToPort, dtmfToPort := pipe.GetConnectors()
 	h.pipeline = pipe
 	if old := h.audioOut.Swap(audioToPort); old != nil {
@@ -959,8 +960,9 @@ func TestMediaPipelineDropAudioDuringDTMF(t *testing.T) {
 
 			h.dtmf = dtmfCodec(nil, testDTMFPT, c.dtmfRate, 0)
 			h.conf.opts = &MediaOptions{DropAudioDuringDTMF: c.drop}
-			pipe, err := NewMediaPortPipeline(h.conf, h.mediaConfig(), h.port, h.audioIn, h.dtmfIn, h.audioIn.SampleRate())
+			pipe, err := NewMediaPortPipeline(h.conf, h.mediaConfig(), h.audioIn, h.dtmfIn, h.audioIn.SampleRate())
 			require.NoError(t, err)
+			require.NoError(t, pipe.Start(h.port))
 			h.pipeline = pipe
 
 			w := pipe.dtmfToPort.(*dtmfOutWriter)
