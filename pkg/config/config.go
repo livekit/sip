@@ -87,6 +87,20 @@ type TCPConfig struct {
 	DialPort rtcconfig.PortRange `yaml:"dial_port"`
 }
 
+// DefaultHoldAudioAfter is how long an inbound call rings before hold audio starts.
+const DefaultHoldAudioAfter = 5 * time.Second
+
+// HoldAudioConfig configures the audio that inbound callers hear while all agent
+// workers are busy and their call waits for one. The room server must support it.
+type HoldAudioConfig struct {
+	// File is an Ogg Vorbis file, 48kHz mono, that is played in a loop. Hold
+	// audio is off when empty.
+	File string `yaml:"file"`
+	// After is how long a call rings before it is answered with hold audio. 0 or not set: 5s.
+	// If the call was answered to ask for a PIN, it is the time until hold audio starts.
+	After time.Duration `yaml:"after"`
+}
+
 type Config struct {
 	Redis     *redis.RedisConfig `yaml:"redis"`      // required
 	ApiKey    string             `yaml:"api_key"`    // required (env LIVEKIT_API_KEY)
@@ -149,6 +163,9 @@ type Config struct {
 	//
 	// Defaults to false.
 	AllowPrivateDestinations bool `yaml:"allow_private_destinations"`
+
+	// HoldAudio plays audio to inbound callers that wait for an agent.
+	HoldAudio HoldAudioConfig `yaml:"hold_audio"`
 
 	// AudioDTMF forces SIP to generate audio DTMF tones in addition to digital.
 	AudioDTMF              bool    `yaml:"audio_dtmf"`
@@ -223,6 +240,9 @@ func (c *Config) Init() error {
 		c.RTPDrainingDuration = DefaultRTPDrainingDuration
 	} else if c.RTPDrainingDuration < 0 {
 		c.RTPDrainingDuration = 0 // disabled
+	}
+	if c.HoldAudio.After <= 0 {
+		c.HoldAudio.After = DefaultHoldAudioAfter
 	}
 	if c.MaxCpuUtilization <= 0 || c.MaxCpuUtilization > 1 {
 		c.MaxCpuUtilization = 0.9

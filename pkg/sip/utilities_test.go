@@ -232,6 +232,15 @@ type testRoom struct {
 	inboundDTMFOpts func() []lksdk.DataPublishOption
 	// onThreadID is the RoomConfig.OnThreadID the call passed to Connect.
 	onThreadID func(threadID string)
+	// conf is the RoomConfig the call passed to Connect.
+	conf RoomConfig
+}
+
+// connectConfig returns the RoomConfig that the call passed to Connect.
+func (r *testRoom) connectConfig() RoomConfig {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conf
 }
 
 // reportThreadID calls the RoomConfig.OnThreadID of the call, as the room does
@@ -332,6 +341,7 @@ func newTestRoomWithConfig(log logger.Logger, st *RoomStats, cfg *testRoomConfig
 func (r *testRoom) Connect(_ context.Context, conf *config.Config, rconf RoomConfig) error {
 	r.mu.Lock()
 	r.onThreadID = rconf.OnThreadID
+	r.conf = rconf
 	r.mu.Unlock()
 	// Update participant info from config
 	partConf := rconf.Participant

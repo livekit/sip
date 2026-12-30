@@ -63,6 +63,9 @@ log_level: debug, info, warn, or error (default info)
 sip_port: port to listen and send SIP traffic (default 5060)
 rtp_port: port to listen and send RTP traffic (default 10000-20000)
 allow_private_destinations: allow SIP requests to private and loopback addresses. Required if SIP peers are on a private network (default false)
+hold_audio: # optional, plays audio to inbound callers while all agent workers are busy, see below
+  file: path to an Ogg Vorbis file, 48kHz mono, that is played in a loop. Hold audio is off if not set
+  after: how long the call rings before it is answered with hold audio (0 or not set: 5s)
 psrpc: # optional gzip compression of psrpc bus payloads, see the compatibility note below
   compression:
     quality: gzip level 1-9. 0, the default, disables compression
@@ -84,6 +87,18 @@ The config file can be added to a mounted volume with its location passed in the
 >
 > The remaining `psrpc` keys (`max_attempts`, `timeout`, `backoff`, `buffer_size`) are accepted for config
 > parity with LiveKit server, but SIP does not read them.
+
+> **Note on `hold_audio`**
+>
+> It needs a LiveKit server that sets the participant attribute `lk.agent.job_status`. Hold audio stops when
+> someone in the room is heard, or 5s after an agent published an audio track, so that an agent can let the caller speak
+> first. It starts again only if an agent is still awaited when no one has an audio track in the room anymore.
+>
+> A call that was answered for hold audio ends if no agent worker takes the job, if the agent that got the job does not
+> publish an audio track within 30s, or if no one picks up within the ringing timeout of the inbound trunk. Once a
+> person or an agent took the call, the application has to end it. The same goes while anyone else has an audio track in
+> the room, even if they are silent: a call without hold audio is answered for them too. Hold audio does not end calls
+> that were answered for another reason, for example to ask for a PIN. After a PIN, `after` is the time without hold audio.
 
 ### Using the SIP service
 
