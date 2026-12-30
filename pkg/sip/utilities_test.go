@@ -232,6 +232,8 @@ type testRoom struct {
 	inboundDTMFOpts func() []lksdk.DataPublishOption
 	// onThreadID is the RoomConfig.OnThreadID the call passed to Connect.
 	onThreadID func(threadID string)
+	// dataPackets records what the call published with SendData.
+	dataPackets []lksdk.DataPacket
 }
 
 // reportThreadID calls the RoomConfig.OnThreadID of the call, as the room does
@@ -457,6 +459,22 @@ func (r *testRoom) getInboundDTMFOpts() func() []lksdk.DataPublishOption {
 
 func (r *testRoom) NewTrack() *mixer.Input {
 	return r.room.NewTrack()
+}
+
+// SendData records the packet instead of publishing it: the fake room has no
+// connection to publish through.
+func (r *testRoom) SendData(data lksdk.DataPacket, opts ...lksdk.DataPublishOption) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dataPackets = append(r.dataPackets, data)
+	return nil
+}
+
+// sentDataPackets returns the packets the call published with SendData.
+func (r *testRoom) sentDataPackets() []lksdk.DataPacket {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]lksdk.DataPacket(nil), r.dataPackets...)
 }
 
 func (r *testRoom) RegisterRpcCtxMethod(method string, handler lksdk.RpcHandlerCtxFunc) error {
