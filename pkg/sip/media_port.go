@@ -1085,7 +1085,7 @@ func (c ChangeSetSummary) includes(feature ChangeSetSummary) bool {
 //   - a=key-mgmt MIKEY payloads (RFC 4567, optional space after the colon),
 //     which can carry keys.
 var (
-	sdesKeyRe = regexp.MustCompile(`(?i)inline:[A-Za-z0-9+/=]+`)
+	sdesKeyRe = regexp.MustCompile(`(?i)inline:[^ \t\r\n|;"]+`)
 	kLineRe   = regexp.MustCompile(`(?im)^(k=[a-z0-9-]+:)[^\r\n]*`)
 	keyMgmtRe = regexp.MustCompile(`(?im)^(a=key-mgmt: ?[^ \r\n]+ )[^\r\n]*`)
 )
@@ -1103,6 +1103,9 @@ func redactSDP(sdp []byte) string {
 func redactErr(err error) error {
 	if err == nil {
 		return nil
+	}
+	if sdpErr, ok := errors.AsType[SDPError](err); ok {
+		return errors.New(sdpErr.Error())
 	}
 	return errors.New(redactSDP([]byte(err.Error())))
 }

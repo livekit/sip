@@ -57,13 +57,90 @@ type SDPError struct {
 
 var _ inviteClassifier = SDPError{}
 
-func (e SDPError) Error() string { return e.Err.Error() }
-func (e SDPError) Unwrap() error { return e.Err }
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeSDPErrorMessage replaces raw SDP parser error text with a bounded,
+// diagnostic message so malformed media attributes, addresses, or key material
+// do not leak into logs, call state, or RPC errors.
+func sanitizeSDPErrorMessage(err error) string {
+	if err == nil {
+		return "invalid SDP"
+	}
+	switch {
+	case errors.Is(err, sdp.ErrNoCommonMedia):
+		return sdp.ErrNoCommonMedia.Error()
+	case errors.Is(err, sdp.ErrNoCommonCrypto):
+		return sdp.ErrNoCommonCrypto.Error()
+	}
+	msg := err.Error()
+	switch msg {
+	case "no audio in sdp",
+		"no destination address in sdp",
+		"no audio codec selected",
+		"received INVITE without offer, late offer disabled",
+		"invalid SDP":
+		return msg
+	}
+	lower := strings.ToLower(msg)
+	switch {
+	case hasAnyPrefix(lower,
+		"cannot parse srtp profile ",
+		"cannot parse crypto key ",
+		"invalid lifetime ",
+		"lifetime must be positive",
+		"invalid mki ",
+		"mki must be in format ",
+		"supported mki length ",
+		"parsed key length is greater than key buffer size",
+		"invalid exponent in 2^",
+		"exponent too large: 2^",
+	):
+		return "invalid SDP crypto attribute"
+	case hasAnyPrefix(lower,
+		"invalid destination address ",
+		"invalid audio address ",
+	):
+		return "invalid SDP media address"
+	case strings.HasPrefix(lower, "sdp: invalid port value"):
+		return "invalid SDP media port"
+	case strings.HasPrefix(lower, "sdp: invalid numeric value"):
+		return "invalid SDP numeric value"
+	case hasAnyPrefix(lower,
+		"sdp: invalid syntax",
+		"sdp: invalid value",
+		"sdp: syntax error",
+		"syntaxerror:",
+	):
+		return "invalid SDP syntax"
+	default:
+		return "invalid SDP"
+	}
+}
+
+func (e SDPError) Error() string { return sanitizeSDPErrorMessage(e.Err) }
+
+func (e SDPError) Unwrap() error {
+	switch {
+	case errors.Is(e.Err, sdp.ErrNoCommonMedia):
+		return sdp.ErrNoCommonMedia
+	case errors.Is(e.Err, sdp.ErrNoCommonCrypto):
+		return sdp.ErrNoCommonCrypto
+	default:
+		return nil
+	}
+}
 
 // GRPCStatus lets psrpc.GetErrorCode (and any gRPC-aware caller) extract the
 // failed-precondition code without manual psrpc.NewError wrapping.
 func (e SDPError) GRPCStatus() *status.Status {
-	return status.New(codes.FailedPrecondition, e.Err.Error())
+	return status.New(codes.FailedPrecondition, e.Error())
 }
 
 func (e SDPError) ClassifyInvite() inviteFailure {
@@ -71,7 +148,7 @@ func (e SDPError) ClassifyInvite() inviteFailure {
 		EndCall: EndCall{
 			Status: callRejected,
 			Reason: livekit.DisconnectReason_USER_REJECTED,
-			Report: e.Err,
+			Report: e,
 		},
 		returnErr: e,
 	}

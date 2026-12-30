@@ -61,15 +61,18 @@ func TestSDPBodyFromRequest(t *testing.T) {
 func TestRejectReinviteRedactsKey(t *testing.T) {
 	const key = "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"
 	parseErr := fmt.Errorf("cannot parse crypto key %q: invalid lifetime", "inline:"+key+"|2^x")
-	for name, err := range map[string]error{
-		"sdp error":   SDPError{Err: parseErr},
-		"other error": parseErr,
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"sdp error":   {err: SDPError{Err: parseErr}, want: "invalid SDP crypto attribute"},
+		"other error": {err: parseErr, want: "inline:REDACTED"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logged strings.Builder
 			log := logger.LogRLogger(funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{}))
-			(&sipInbound{}).RejectReinvite(log, "failed to update call SDP", err)
-			require.Contains(t, logged.String(), "inline:REDACTED")
+			(&sipInbound{}).RejectReinvite(log, "failed to update call SDP", tc.err)
+			require.Contains(t, logged.String(), tc.want)
 			require.NotContains(t, logged.String(), key)
 		})
 	}
