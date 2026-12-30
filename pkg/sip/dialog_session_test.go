@@ -16,10 +16,16 @@ package sip
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
+	psdp "github.com/pion/sdp/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/livekit/protocol/livekit"
@@ -49,9 +55,17 @@ func testDialog() *Dialog {
 	}
 }
 
+// testOnOffer answers each offer with the same description.
+func testOnOffer([]byte) ([]byte, error) { return []byte("test-answer"), nil }
+
+// newTestDialogSession creates a session; without OnOffer in opts it gets
+// testOnOffer.
 func newTestDialogSession(t *testing.T, d *Dialog, opts DialogSessionOptions) (*testSIPHarness, *DialogSession) {
 	t.Helper()
 	h := NewTestSIP(t, TestSIPConfig{})
+	if opts.OnOffer == nil {
+		opts.OnOffer = testOnOffer
+	}
 	s, err := NewDialogSession(h.Client, d, opts)
 	require.NoError(t, err)
 	return h, s
@@ -117,7 +131,7 @@ func sessionRequest(t *testing.T, h *testSIPHarness, s *DialogSession) *sip.Requ
 }
 
 // remoteRequest builds a request of the remote side within the test dialog.
-func remoteRequest(method sip.RequestMethod, cseq uint32) *sip.Request {
+func remoteRequest(method sip.RequestMethod, cseq uint32, body string) *sip.Request {
 	req := sip.NewRequest(method, sip.Uri{User: "+15550111", Host: "192.0.2.1", Port: 5060})
 	from := &sip.FromHeader{Address: sip.Uri{User: "+15550100", Host: "carrier.example.com"}, Params: sip.NewParams()}
 	from.Params.Add("tag", "remote-tag")
@@ -131,6 +145,10 @@ func remoteRequest(method sip.RequestMethod, cseq uint32) *sip.Request {
 	req.AppendHeader(to)
 	req.AppendHeader(&callID)
 	req.AppendHeader(&sip.CSeqHeader{SeqNo: cseq, MethodName: method})
+	if body != "" {
+		req.AppendHeader(sip.NewHeader("Content-Type", contentTypeSDP))
+		req.SetBody([]byte(body))
+	}
 	req.SetSource(testSIPSource)
 	req.SetDestination(testSIPSource)
 	return req
@@ -150,7 +168,7 @@ func newTestServerTx(h *testSIPHarness, req *sip.Request) *testSIPServerTransact
 
 func TestNewDialogSessionValidates(t *testing.T) {
 	h := NewTestSIP(t, TestSIPConfig{})
-	opts := DialogSessionOptions{}
+	opts := DialogSessionOptions{OnOffer: testOnOffer}
 	for name, change := range map[string]func(d *Dialog){
 		"no state":       func(d *Dialog) { d.State = "" },
 		"no call id":     func(d *Dialog) { d.CallID = "" },
@@ -173,6 +191,9 @@ func TestNewDialogSessionValidates(t *testing.T) {
 	_, err := NewDialogSession(nil, testDialog(), opts)
 	require.Error(t, err)
 	_, err = NewDialogSession(h.Client, nil, opts)
+	require.Error(t, err)
+	// A session without OnOffer could not answer an offer.
+	_, err = NewDialogSession(h.Client, testDialog(), DialogSessionOptions{})
 	require.Error(t, err)
 	_, err = NewDialogSession(h.Client, testDialog(), opts)
 	require.NoError(t, err)
@@ -269,7 +290,7 @@ func TestDialogSessionByeResults(t *testing.T) {
 
 // A request fails when the client is not started.
 func TestDialogSessionClientNotStarted(t *testing.T) {
-	s, err := NewDialogSession(&Client{log: logger.NewTestLogger(t)}, testDialog(), DialogSessionOptions{})
+	s, err := NewDialogSession(&Client{log: logger.NewTestLogger(t)}, testDialog(), DialogSessionOptions{OnOffer: testOnOffer})
 	require.NoError(t, err)
 	// Invite fails before it takes a sequence number, and the session stays.
 	_, err = s.Invite(context.Background(), []byte("offer"))
@@ -367,17 +388,17 @@ func TestDialogSessionStrictRouteTransport(t *testing.T) {
 
 func TestDialogSessionMatches(t *testing.T) {
 	_, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
-	require.True(t, s.Matches(remoteRequest(sip.BYE, 11)))
+	require.True(t, s.Matches(remoteRequest(sip.BYE, 11, "")))
 
-	other := remoteRequest(sip.BYE, 11)
+	other := remoteRequest(sip.BYE, 11, "")
 	other.To().Params.Add("tag", "another-tag")
 	require.False(t, s.Matches(other))
 
-	other = remoteRequest(sip.BYE, 11)
+	other = remoteRequest(sip.BYE, 11, "")
 	other.From().Params.Add("tag", "another-tag")
 	require.False(t, s.Matches(other))
 
-	other = remoteRequest(sip.BYE, 11)
+	other = remoteRequest(sip.BYE, 11, "")
 	other.RemoveHeader("Call-ID")
 	callID := sip.CallIDHeader("call-2")
 	other.AppendHeader(&callID)
@@ -386,7 +407,7 @@ func TestDialogSessionMatches(t *testing.T) {
 
 func TestDialogSessionHandleBye(t *testing.T) {
 	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
-	req := remoteRequest(sip.BYE, 11)
+	req := remoteRequest(sip.BYE, 11, "")
 	req.AppendHeader(sip.NewHeader("Reason", `Q.850;cause=16;text="Normal call clearing"`))
 	tx := newTestServerTx(h, req)
 	s.HandleBye(req, tx)
@@ -776,4 +797,240 @@ func TestDialogSessionInviteDialogGone(t *testing.T) {
 	require.ErrorIs(t, s.Bye(context.Background(), nil), ErrDialogEnded)
 	// No BYE went out: only the INVITE took a sequence number.
 	require.Equal(t, uint32(4), s.Dialog().NextLocalCSeq)
+}
+
+// A re-INVITE of the remote side is answered with the result of OnOffer, and
+// the dialog takes the new descriptions, sequence number and remote target.
+func TestDialogSessionHandleInvite(t *testing.T) {
+	rec := &sessionDialogs{}
+	var offered []byte
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{
+		Handler: rec,
+		OnOffer: func(offer []byte) ([]byte, error) {
+			offered = offer
+			return []byte("local-answer"), nil
+		},
+	})
+	req := remoteRequest(sip.INVITE, 11, "remote-offer")
+	req.AppendHeader(&sip.ContactHeader{Address: sip.Uri{User: "callee", Host: "203.0.113.30", Port: 5090}})
+	tx := newTestServerTx(h, req)
+	s.HandleInvite(req, tx)
+
+	res := tx.WaitResponseTimeout(t, dialogTestTimeout)
+	require.Equal(t, sip.StatusOK, res.StatusCode)
+	require.Equal(t, "local-answer", string(res.Body()))
+	require.NotNil(t, res.Contact())
+	require.Equal(t, "remote-offer", string(offered))
+
+	d := s.Dialog()
+	require.Equal(t, uint32(11), d.RemoteCSeq)
+	require.Equal(t, "remote-offer", string(d.RemoteSDP))
+	require.Equal(t, "local-answer", string(d.LocalSDP))
+	require.Equal(t, "sip:callee@203.0.113.30:5090", d.RemoteTarget)
+	require.Equal(t, []*Dialog{d}, rec.all())
+
+	// The ACK gets no response.
+	ack := remoteRequest(sip.ACK, 11, "")
+	ackTx := newTestServerTx(h, ack)
+	s.HandleAck(ack, ackTx)
+	select {
+	case res := <-ackTx.responses:
+		t.Fatalf("unexpected response to ACK: %v", res)
+	default:
+	}
+}
+
+// An INVITE without an offer is answered with the description this side sent
+// last, without a call of OnOffer, and changes no description.
+func TestDialogSessionHandleInviteKeepsSession(t *testing.T) {
+	h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{
+		OnOffer: func([]byte) ([]byte, error) {
+			t.Error("OnOffer was called without an offer")
+			return nil, nil
+		},
+	})
+	req := remoteRequest(sip.INVITE, 11, "")
+	tx := newTestServerTx(h, req)
+	s.HandleInvite(req, tx)
+	res := tx.WaitResponseTimeout(t, dialogTestTimeout)
+	require.Equal(t, sip.StatusOK, res.StatusCode)
+	require.Equal(t, "local-sdp", string(res.Body()))
+	d := s.Dialog()
+	require.Equal(t, uint32(11), d.RemoteCSeq)
+	require.Equal(t, "local-sdp", string(d.LocalSDP))
+	require.Equal(t, "remote-sdp", string(d.RemoteSDP))
+}
+
+func TestDialogSessionHandleInviteRejects(t *testing.T) {
+	t.Run("sequence number not above the last one", func(t *testing.T) {
+		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+		for _, cseq := range []uint32{9, 10} {
+			req := remoteRequest(sip.INVITE, cseq, "remote-offer")
+			tx := newTestServerTx(h, req)
+			s.HandleInvite(req, tx)
+			require.Equal(t, sip.StatusInternalServerError, tx.WaitResponseTimeout(t, dialogTestTimeout).StatusCode)
+		}
+		require.Equal(t, uint32(10), s.Dialog().RemoteCSeq)
+		require.Equal(t, "remote-sdp", string(s.Dialog().RemoteSDP))
+	})
+	t.Run("another INVITE of the remote side in progress", func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{
+			OnOffer: func([]byte) ([]byte, error) {
+				close(entered)
+				<-release
+				return []byte("local-answer"), nil
+			},
+		})
+		first := remoteRequest(sip.INVITE, 11, "remote-offer")
+		firstTx := newTestServerTx(h, first)
+		go s.HandleInvite(first, firstTx)
+		<-entered
+
+		second := remoteRequest(sip.INVITE, 12, "remote-offer-2")
+		secondTx := newTestServerTx(h, second)
+		s.HandleInvite(second, secondTx)
+		res := secondTx.WaitResponseTimeout(t, dialogTestTimeout)
+		require.Equal(t, sip.StatusInternalServerError, res.StatusCode)
+		require.NotNil(t, res.GetHeader("Retry-After"))
+		_, err := s.Invite(context.Background(), []byte("offer"))
+		require.ErrorIs(t, err, ErrRequestPending)
+
+		close(release)
+		require.Equal(t, sip.StatusOK, firstTx.WaitResponseTimeout(t, dialogTestTimeout).StatusCode)
+	})
+	t.Run("offer not supported", func(t *testing.T) {
+		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{
+			OnOffer: func([]byte) ([]byte, error) { return nil, SDPError{Err: errors.New("no audio")} },
+		})
+		req := remoteRequest(sip.INVITE, 11, "remote-offer")
+		tx := newTestServerTx(h, req)
+		s.HandleInvite(req, tx)
+		require.Equal(t, sip.StatusNotAcceptableHere, tx.WaitResponseTimeout(t, dialogTestTimeout).StatusCode)
+		d := s.Dialog()
+		require.Equal(t, uint32(10), d.RemoteCSeq)
+		require.Equal(t, "remote-sdp", string(d.RemoteSDP))
+	})
+	t.Run("offer fails", func(t *testing.T) {
+		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{
+			OnOffer: func([]byte) ([]byte, error) { return nil, errors.New("port closed") },
+		})
+		req := remoteRequest(sip.INVITE, 11, "remote-offer")
+		tx := newTestServerTx(h, req)
+		s.HandleInvite(req, tx)
+		require.Equal(t, sip.StatusInternalServerError, tx.WaitResponseTimeout(t, dialogTestTimeout).StatusCode)
+	})
+	// The parser quotes a malformed a=crypto value in its error, with the key.
+	t.Run("the log has no key", func(t *testing.T) {
+		const key = "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"
+		parseErr := fmt.Errorf("cannot parse crypto key %q: invalid lifetime", "inline:"+key+"|2^x")
+		for _, err := range []error{SDPError{Err: parseErr}, parseErr} {
+			var logged strings.Builder
+			h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{
+				Log:     logger.LogRLogger(funcr.New(func(_, args string) { logged.WriteString(args) }, funcr.Options{})),
+				OnOffer: func([]byte) ([]byte, error) { return nil, err },
+			})
+			req := remoteRequest(sip.INVITE, 11, "remote-offer")
+			s.HandleInvite(req, newTestServerTx(h, req))
+			require.Contains(t, logged.String(), "inline:REDACTED")
+			require.NotContains(t, logged.String(), key)
+		}
+	})
+	t.Run("own INVITE in progress", func(t *testing.T) {
+		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+		res := startSessionInvite(s, "offer")
+		tr := h.WaitTransaction(t, dialogTestTimeout, "local-tag", "")
+
+		req := remoteRequest(sip.INVITE, 11, "remote-offer")
+		tx := newTestServerTx(h, req)
+		s.HandleInvite(req, tx)
+		require.Equal(t, statusRequestPending, tx.WaitResponseTimeout(t, dialogTestTimeout).StatusCode)
+		_, err := s.Invite(context.Background(), []byte("offer"))
+		require.ErrorIs(t, err, ErrRequestPending)
+
+		require.NoError(t, tr.transaction.SendResponse(sip.NewResponseFromRequest(tr.req, sip.StatusOK, "OK", []byte("answer"))))
+		require.NoError(t, waitSessionInvite(t, res).err)
+	})
+	t.Run("after the dialog ended", func(t *testing.T) {
+		h, s := newTestDialogSession(t, testDialog(), DialogSessionOptions{})
+		bye := remoteRequest(sip.BYE, 11, "")
+		s.HandleBye(bye, newTestServerTx(h, bye))
+		req := remoteRequest(sip.INVITE, 12, "remote-offer")
+		tx := newTestServerTx(h, req)
+		s.HandleInvite(req, tx)
+		require.Equal(t, sip.StatusCallTransactionDoesNotExists, tx.WaitResponseTimeout(t, dialogTestTimeout).StatusCode)
+	})
+}
+
+// A port that continues a session keeps the origin of the session in its
+// offers and answers, and raises the version by one for each.
+func TestMediaPortContinuesSession(t *testing.T) {
+	last := []byte("v=0\r\no=- 4242 4250 IN IP4 198.51.100.7\r\ns=LiveKit\r\nc=IN IP4 198.51.100.7\r\nt=0 0\r\nm=audio 10000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
+	want := testSDPOrigin(t, last)
+
+	_, err := NewMediaPort(logger.NewTestLogger(t), newTestCallMonitor(t), &MediaOptions{LastLocalSDP: []byte("not sdp")}, RoomSampleRate)
+	require.Error(t, err)
+
+	mp, err := NewMediaPort(logger.NewTestLogger(t), newTestCallMonitor(t), &MediaOptions{
+		IP:           netip.MustParseAddr("203.0.113.5"),
+		LastLocalSDP: last,
+	}, RoomSampleRate)
+	require.NoError(t, err)
+	t.Cleanup(mp.Close)
+
+	offer, err := mp.GenerateOffer()
+	require.NoError(t, err)
+	want.SessionVersion = 4251
+	require.Equal(t, want, testSDPOrigin(t, offer))
+
+	// The same pending offer is returned again without a new version.
+	again, err := mp.GenerateOffer()
+	require.NoError(t, err)
+	require.Equal(t, offer, again)
+
+	// An answer to the remote side's offer continues the same session.
+	remoteOffer, err := newTestMediaPort(t, "").GenerateOffer()
+	require.NoError(t, err)
+	answer, err := mp.GenerateAnswer(remoteOffer)
+	require.NoError(t, err)
+	want.SessionVersion = 4252
+	require.Equal(t, want, testSDPOrigin(t, answer))
+
+	// The local description after an answer of the remote side continues it too.
+	mp2, err := NewMediaPort(logger.NewTestLogger(t), newTestCallMonitor(t), &MediaOptions{
+		IP:           netip.MustParseAddr("203.0.113.5"),
+		LastLocalSDP: last,
+	}, RoomSampleRate)
+	require.NoError(t, err)
+	t.Cleanup(mp2.Close)
+	offer, err = mp2.GenerateOffer()
+	require.NoError(t, err)
+	remoteAnswer, err := newTestMediaPort(t, "").GenerateAnswer(offer)
+	require.NoError(t, err)
+	require.NoError(t, mp2.ProcessAnswer(remoteAnswer))
+	local, err := mp2.GetLocalSDP()
+	require.NoError(t, err)
+	require.Equal(t, want, testSDPOrigin(t, local))
+}
+
+// A port of a new session keeps the origin of its first description.
+func TestMediaPortKeepsOrigin(t *testing.T) {
+	mp := newTestMediaPort(t, "")
+	offer, err := mp.GenerateOffer()
+	require.NoError(t, err)
+	want := testSDPOrigin(t, offer)
+
+	remoteOffer, err := newTestMediaPort(t, "").GenerateOffer()
+	require.NoError(t, err)
+	answer, err := mp.GenerateAnswer(remoteOffer)
+	require.NoError(t, err)
+	want.SessionVersion++
+	require.Equal(t, want, testSDPOrigin(t, answer))
+}
+
+func testSDPOrigin(t *testing.T, data []byte) psdp.Origin {
+	t.Helper()
+	var desc psdp.SessionDescription
+	require.NoError(t, desc.Unmarshal(data))
+	return desc.Origin
 }
