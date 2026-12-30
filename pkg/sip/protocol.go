@@ -15,6 +15,7 @@
 package sip
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -179,6 +180,64 @@ func statusName(status int) string {
 		return fmt.Sprintf("%d-%s", status, strings.ReplaceAll(name, " ", ""))
 	}
 	return fmt.Sprintf("status-%d", status)
+}
+
+// sdpOriginFields returns the space-separated fields of the first o= line of
+// an SDP body, or false when there is no parsable origin line.
+func sdpOriginFields(data []byte) ([]string, bool) {
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if !bytes.HasPrefix(line, []byte("o=")) {
+			continue
+		}
+		fields := strings.Split(string(line), " ")
+		if len(fields) < 3 {
+			return nil, false
+		}
+		return fields, true
+	}
+	return nil, false
+}
+
+// advanceAnswerVersion rewrites the o= line of next so that it keeps the
+// session id of prev and advances the session version of prev by one. SDP
+// generation derives both from the offer, so an answer that changed (a new
+// codec, for example) can otherwise repeat the previous o= line, and a peer
+// following RFC 6337 §5.2.5 may treat the description as unchanged. next is
+// returned as-is when either body has no parsable o= line.
+func advanceAnswerVersion(prev, next []byte) []byte {
+	prevFields, ok := sdpOriginFields(prev)
+	if !ok {
+		return next
+	}
+	version, err := strconv.ParseUint(prevFields[2], 10, 64)
+	if err != nil {
+		return next
+	}
+	nextFields, ok := sdpOriginFields(next)
+	if !ok {
+		return next
+	}
+	nextFields[1] = prevFields[1]
+	nextFields[2] = strconv.FormatUint(version+1, 10)
+	origin := strings.Join(nextFields, " ")
+
+	// SDP bodies start with v=, so the origin line is never the first line.
+	lineStart := bytes.Index(next, []byte("\no="))
+	if lineStart < 0 {
+		return next
+	}
+	lineStart++
+	rest := next[lineStart:]
+	lineLen := bytes.IndexAny(rest, "\r\n")
+	if lineLen < 0 {
+		lineLen = len(rest)
+	}
+	patched := make([]byte, 0, len(next)+len(origin))
+	patched = append(patched, next[:lineStart]...)
+	patched = append(patched, origin...)
+	patched = append(patched, rest[lineLen:]...)
+	return patched
 }
 
 // Sentinel errors emitted on outbound dial failure paths so callers can match

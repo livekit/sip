@@ -613,7 +613,10 @@ func (c *outboundCall) dialSIP(ctx context.Context) error {
 	return nil
 }
 
-func (c *outboundCall) updateRemoteFromSDP(body []byte) error {
+// updateRemoteFromSDP applies a re-INVITE offer to the call's media port and
+// returns the SDP answer negotiated from it. An empty answer means the call
+// has no media port yet.
+func (c *outboundCall) updateRemoteFromSDP(body []byte) ([]byte, error) {
 	var mp MediaPort
 
 	c.mu.Lock()
@@ -621,10 +624,9 @@ func (c *outboundCall) updateRemoteFromSDP(body []byte) error {
 	c.mu.Unlock()
 
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := mp.GenerateAnswer(body)
-	return err
+	return mp.GenerateAnswer(body)
 }
 
 func (c *outboundCall) connectMedia() {
