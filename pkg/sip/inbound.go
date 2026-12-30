@@ -658,7 +658,7 @@ func (cm *callManager) processInvite(req *sip.Request, tx sip.ServerTransaction)
 		case sip.StatusOK:
 			// No issue encountered. Proceed with call setup. Don't send 200 here.
 		default: // Any kind of resposne we need to send
-			res := newResponse(req, status.Code, status.Status, nil)
+			res := newResponse(cc.invite, status.Code, status.Status, nil)
 			if authHeader != nil {
 				res.AppendHeader(authHeader)
 			}
@@ -2217,6 +2217,7 @@ func (c *inboundCall) transferCall(ctx context.Context, transferTo string, heade
 
 // TODO(alexfish): Move this into manager.go
 func (cm *callManager) newInbound(invite *sip.Request, inviteTx sip.ServerTransaction, src netip.AddrPort, sipInviteAt time.Time) (*sipInbound, error) {
+	invite = invite.Clone()
 	sipCallIDHdr := invite.CallID()
 	if sipCallIDHdr == nil {
 		return nil, errors.New("no Call-ID header in INVITE")

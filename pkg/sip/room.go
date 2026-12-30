@@ -457,6 +457,7 @@ func (r *Room) Connect(ctx context.Context, conf *config.Config, rconf RoomConfi
 		lksdk.WithPreferredRegion(rconf.PreferredRegion),
 	)
 	if err != nil {
+		room.Disconnect()
 		return err
 	}
 	r.room.Store(room)
