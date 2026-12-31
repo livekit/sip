@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -168,6 +169,9 @@ type Config struct {
 		// InboundWaitACK forces SIP to wait for an ACK to 200 OK before proceeding with the call.
 		InboundWaitACK bool `yaml:"inbound_wait_ack"`
 	} `yaml:"experimental"`
+
+	// unknownFields describes the fields NewConfig found but does not support. Init logs them.
+	unknownFields []string
 }
 
 func NewConfig(confString string) (*Config, error) {
@@ -182,6 +186,7 @@ func NewConfig(confString string) (*Config, error) {
 		if err := yaml.Unmarshal([]byte(confString), conf); err != nil {
 			return nil, errors.ErrCouldNotParseConfig(err)
 		}
+		conf.unknownFields = findUnknownFields(confString)
 	}
 
 	if conf.Redis == nil {
@@ -189,6 +194,18 @@ func NewConfig(confString string) (*Config, error) {
 	}
 
 	return conf, nil
+}
+
+// findUnknownFields returns a description of each field in confString that Config does not define.
+// It must only be called with a config that parses without errors. The descriptions have the line
+// and the name of the field, but not its value, so they are safe to log.
+func findUnknownFields(confString string) []string {
+	dec := yaml.NewDecoder(strings.NewReader(confString))
+	dec.KnownFields(true)
+	if err, ok := dec.Decode(&Config{}).(*yaml.TypeError); ok {
+		return err.Errors
+	}
+	return nil
 }
 
 func (c *Config) Init() error {
@@ -230,6 +247,10 @@ func (c *Config) Init() error {
 
 	if err := c.InitLogger(); err != nil {
 		return err
+	}
+
+	if len(c.unknownFields) != 0 {
+		logger.Warnw("ignoring unknown fields in config", nil, "fields", c.unknownFields)
 	}
 
 	if c.UseExternalIP && c.NAT1To1IP != "" {
