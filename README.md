@@ -59,7 +59,8 @@ redis:
 # optional fields
 health_port: if used, will open an http port for health checks
 prometheus_port: port used to collect prometheus metrics. Used for autoscaling
-log_level: debug, info, warn, or error (default info)
+logging:
+  level: debug, info, warn, or error (default info)
 sip_port: port to listen and send SIP traffic (default 5060)
 rtp_port: port to listen and send RTP traffic (default 10000-20000)
 allow_private_destinations: allow SIP requests to private and loopback addresses. Required if SIP peers are on a private network (default false)
@@ -186,7 +187,8 @@ mage build
 To run against a local LiveKit server, a redis server must be running locally. All servers must be configured to communicate over localhost. Create a file named `config.yaml` with the following content:
 
 ```yaml
-log_level: debug
+logging:
+  level: debug
 api_key: <your-api-key>
 api_secret: <your-api-secret>
 ws_url: ws://localhost:7880
@@ -207,7 +209,8 @@ To run against a local LiveKit server, a Redis server must be running locally. T
 Create a file named `config.yaml` with the following content:
 
 ```yaml
-log_level: debug
+logging:
+  level: debug
 api_key: <your-api-key>
 api_secret: <your-api-secret>
 ws_url: ws://host.docker.internal:7880 (or ws://172.17.0.1:7880 on linux)
